@@ -1,0 +1,10 @@
+{
+  "name": "heddle-vm-probe",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Loads a Heddle-produced .sb3 into the real Scratch VM and checks it runs.",
+  "main": "probe.js",
+  "dependencies": {
+    "scratch-vm": "^5.0.0"
+  }
+}

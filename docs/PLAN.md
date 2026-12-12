@@ -10,8 +10,15 @@ Status: accepted 2026-12-12. Phase: M2 in progress.
 | M1 syntax | done | lossless CST, error recovery, idempotent formatter; 36 tests |
 | M2 resolution | done | module graph, imports, types, names, arity; 20 tests |
 | M2 type checking | done | bidirectional expression typing; 8 dedicated tests |
-| M2 effects | next | effect inference and const-eval |
-| M3 codegen | next | MIR and `.sb3` emission |
+| M2 effects | deferred | needed for legal inlining, so it lands with M5 |
+| M3 codegen | in progress | block graph emission; verified end-to-end in the real VM |
+
+### M3 scope note
+
+The M3 emitter walks the typed syntax tree straight into the block graph and skips a
+standalone MIR. The block graph *is* the IR while nothing rewrites it. `heddle-ir` becomes
+the optimizer's representation in M5, when passes need to rewrite scripts rather than emit
+them once. Recording this here so the deviation from RFC-0001 is a decision, not drift.
 
 ## Vision
 

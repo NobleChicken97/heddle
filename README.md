@@ -7,11 +7,12 @@ You write typed Heddle source. Heddle emits smaller, faster `.sb3` than hand-bui
 blocks, and it can prove it — every optimization is measured against a real Scratch VM,
 and every build is byte-for-byte reproducible.
 
-> **Status: M2 — type checking.** Lexer, parser, and canonical formatter (M1) and
-> module import plus type resolution (M2) are in. `heddle check` resolves modules,
-> imports, declared types, and names across files; `heddle fmt` rewrites source
-> canonically. Code generation (M3) is next. See [`docs/PLAN.md`](docs/PLAN.md) for the
-> phase gates.
+> **Status: M3 — code generation.** Lexer, parser, and canonical formatter (M1), module
+> import plus type resolution (M2), and a working `.sb3` pipeline (M3) are in. `heddle
+> check` resolves modules, imports, declared types, and names across files; `heddle fmt`
+> rewrites source canonically; `heddle build` emits a Scratch project that runs in the
+> real VM. Functions, structs, lists, and source maps are the next slice. See
+> [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why
 

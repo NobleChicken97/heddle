@@ -6,9 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Heddle code generation: MIR to Scratch project.json."
+description = "Lowering from Heddle to Scratch 3 blocks."
 
 [dependencies]
+heddle-hir = { path = "../heddle-hir" }
+heddle-sb3 = { path = "../heddle-sb3" }
+heddle-syntax = { path = "../heddle-syntax" }
+serde_json = "1.0.157"
 
 [lints]
 workspace = true

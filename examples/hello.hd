@@ -1,0 +1,13 @@
+//! Small end-to-end sample. Everything here is lowered today.
+
+sprite Cat {
+    costume "costume1"
+
+    when flag {
+        say("hello from heddle")
+        forever {
+            change_x(2.0)
+            wait(0.05)
+        }
+    }
+}

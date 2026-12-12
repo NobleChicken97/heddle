@@ -4,8 +4,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use heddle_codegen::compile;
 use heddle_driver::{LineIndex, SourceFile, collect_sources, formatted};
 use heddle_hir::{Source as HirSource, analyze};
+use heddle_syntax::parse;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -26,7 +28,8 @@ fn main() -> ExitCode {
         }
         Some("check") => cmd_check(&args[1..]),
         Some("fmt") => cmd_fmt(&args[1..]),
-        Some("build" | "test" | "bench" | "decompile" | "diff" | "new" | "add") => {
+        Some("build") => cmd_build(&args[1..]),
+        Some("test" | "bench" | "decompile" | "diff" | "new" | "add") => {
             let command = args.first().map_or("", String::as_str);
             eprintln!("heddle: `{command}` is not implemented yet (see docs/PLAN.md)");
             ExitCode::from(NOT_IMPLEMENTED)
@@ -48,13 +51,112 @@ fn print_help() {
     println!("  check       parse and type-check files, reporting diagnostics");
     println!("  fmt         rewrite files in canonical format");
     println!("    --check   report files that would change, without writing");
+    println!("  build       compile to an .sb3");
+    println!("    --out     output path (default dist/heddle.sb3)");
     println!();
     println!("planned:");
-    println!("  build       compile the current package to an .sb3");
     println!("  test        run the test suite against a real Scratch VM");
     println!("  bench       report block count and measured cost");
     println!("  decompile   turn an .sb3 into Heddle source");
     println!("  diff        block-level diff of two projects");
+}
+
+fn cmd_build(args: &[String]) -> ExitCode {
+    let mut out = PathBuf::from("dist/heddle.sb3");
+    let mut roots = Vec::new();
+    let mut index = 0;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--out" | "-o" => {
+                if let Some(value) = args.get(index + 1) {
+                    out = PathBuf::from(value);
+                    index += 1;
+                }
+            }
+            other => roots.push(other.to_owned()),
+        }
+        index += 1;
+    }
+
+    let files = match collect(&roots) {
+        Ok(files) => files,
+        Err(message) => {
+            eprintln!("heddle: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if files.is_empty() {
+        eprintln!("heddle: no .hd files found");
+        return ExitCode::FAILURE;
+    }
+
+    let mut sources = Vec::new();
+    for path in &files {
+        match SourceFile::read(path) {
+            Ok(file) => sources.push(file),
+            Err(error) => {
+                eprintln!("{}: {error}", path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let hir_sources: Vec<HirSource<'_>> = sources
+        .iter()
+        .map(|file| HirSource {
+            path: file.path.to_str().unwrap_or("?"),
+            text: &file.text,
+        })
+        .collect();
+
+    let analysis = analyze(&hir_sources);
+    if !analysis.diagnostics.is_empty() {
+        for diagnostic in &analysis.diagnostics {
+            let file = &sources[diagnostic.file];
+            let (line, column) =
+                LineIndex::new(&file.text).line_col(&file.text, diagnostic.span.start());
+            println!(
+                "{}:{line}:{column}: error: {}",
+                file.path.display(),
+                diagnostic.message
+            );
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let parses: Vec<heddle_syntax::Parse> = sources.iter().map(|file| parse(&file.text)).collect();
+    let output = compile(&analysis.project, &parses);
+
+    if !output.diagnostics.is_empty() {
+        for diagnostic in &output.diagnostics {
+            let file = &sources[diagnostic.file];
+            let (line, column) =
+                LineIndex::new(&file.text).line_col(&file.text, diagnostic.span.start());
+            println!(
+                "{}:{line}:{column}: error: {}",
+                file.path.display(),
+                diagnostic.message
+            );
+        }
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(parent) = out.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Err(error) = output.sb3.write(&out) {
+        eprintln!("{}: {error}", out.display());
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "wrote {} ({} blocks, {} targets)",
+        out.display(),
+        output.blocks,
+        output.sb3.project.targets.len()
+    );
+    ExitCode::SUCCESS
 }
 
 fn collect(args: &[String]) -> Result<Vec<PathBuf>, String> {
