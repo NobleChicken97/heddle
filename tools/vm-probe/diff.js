@@ -24,6 +24,16 @@ for (let i = 0; i < args.length; i += 1) {
 const steps = numberOption('--steps', 60);
 const normalise = args.includes('--normalise');
 
+// `wait` reads the wall clock. Advance a fake clock by one frame per step so both builds
+// see identical time; `vm.start()` is deliberately not used, because its interval competes
+// with the manual stepping loop.
+let clock = 0;
+Date.now = () => clock;
+if (global.performance && typeof global.performance.now === 'function') {
+  global.performance.now = () => clock;
+}
+const frameMs = 1000 / 30;
+
 const ignore = new Set(
   (option('--ignore') || '')
     .split(',')
@@ -47,21 +57,20 @@ function numberOption(flag, fallback) {
 }
 
 async function open(file) {
+  clock = 0;
   const vm = new VirtualMachine();
   vm.attachStorage(new ScratchStorage());
   await vm.loadProject(fs.readFileSync(file));
-  vm.start();
-  vm.greenFlag();
   return vm;
 }
 
-// Step both machines in lockstep. Running them sequentially lets `wait` observe different
-// wall-clock time in each run; alternating within one iteration keeps them on the same
-// timeline without freezing the clock (which starves the VM's scheduling).
 async function runPair(leftFile, rightFile) {
   const left = await open(leftFile);
   const right = await open(rightFile);
+  left.greenFlag();
+  right.greenFlag();
   for (let i = 0; i < steps; i += 1) {
+    clock += frameMs;
     left.runtime._step();
     right.runtime._step();
   }
