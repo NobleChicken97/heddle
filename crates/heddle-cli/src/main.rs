@@ -1,14 +1,15 @@
 //! The `heddle` command line tool.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use heddle_codegen::{Options, compile_with};
+use heddle_codegen::{Options, Stats, compile_with};
 use heddle_driver::{LineIndex, SourceFile, collect_sources, formatted};
 use heddle_hir::{Source as HirSource, analyze};
 use heddle_sb3::{Sb3, decompile_bytes, diff_projects};
 use heddle_syntax::parse;
+use heddle_vmt::Trace;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -33,6 +34,7 @@ fn main() -> ExitCode {
         Some("decompile") => cmd_decompile(&args[1..]),
         Some("diff") => cmd_diff(&args[1..]),
         Some("build") => cmd_build(&args[1..]),
+        Some("run") => cmd_run(&args[1..]),
         Some("test" | "new" | "add") => {
             let command = args.first().map_or("", String::as_str);
             eprintln!("heddle: `{command}` is not implemented yet (see docs/PLAN.md)");
@@ -59,6 +61,9 @@ fn print_help() {
     println!("  build       compile to an .sb3");
     println!("    --out     output path (default dist/heddle.sb3)");
     println!("    --no-opt  disable constant folding and algebraic identities");
+    println!("  run         execute a built project in the headless Scratch VM");
+    println!("    --steps   runtime steps to execute (default 60)");
+    println!("    --json    print the observed state as JSON");
     println!("  bench       compare optimised and unoptimised block counts");
     println!("  decompile   turn an .sb3 back into Heddle source");
     println!("    --out     write to a file instead of stdout");
@@ -88,16 +93,64 @@ fn cmd_build(args: &[String]) -> ExitCode {
         index += 1;
     }
 
-    let files = match collect(&roots) {
+    let built = match build_project(&roots, optimize) {
+        Ok(built) => built,
+        Err(code) => return code,
+    };
+
+    if let Some(parent) = out.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Err(error) = built.sb3.write(&out) {
+        eprintln!("{}: {error}", out.display());
+        return ExitCode::FAILURE;
+    }
+
+    let map_path = PathBuf::from(format!("{}.map.json", out.display()));
+    if let Err(error) = fs::write(&map_path, &built.map_json) {
+        eprintln!("{}: {error}", map_path.display());
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "wrote {} ({} blocks, {} targets; {} folded, {} simplified, {} inlined)",
+        out.display(),
+        built.blocks,
+        built.sb3.project.targets.len(),
+        built.stats.folded,
+        built.stats.simplified,
+        built.stats.inlined
+    );
+    ExitCode::SUCCESS
+}
+
+/// A compiled project, before anything is written to disk.
+struct Built {
+    /// The project, ready to write.
+    sb3: Sb3,
+    /// The source map, already serialised.
+    map_json: String,
+    /// Number of blocks emitted.
+    blocks: usize,
+    /// What the optimizer did.
+    stats: Stats,
+}
+
+/// Collects, analyses and compiles sources into a project without writing anything.
+///
+/// Diagnostics are printed here so `build` and `run` report them identically; callers only
+/// decide what to do with a finished project or exit on the returned code.
+fn build_project(roots: &[String], optimize: bool) -> Result<Built, ExitCode> {
+    let files = match collect(roots) {
         Ok(files) => files,
         Err(message) => {
             eprintln!("heddle: {message}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     if files.is_empty() {
         eprintln!("heddle: no .hd files found");
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
 
     let mut sources = Vec::new();
@@ -106,7 +159,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
             Ok(file) => sources.push(file),
             Err(error) => {
                 eprintln!("{}: {error}", path.display());
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         }
     }
@@ -131,7 +184,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 diagnostic.message
             );
         }
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
 
     let parses: Vec<heddle_syntax::Parse> = sources.iter().map(|file| parse(&file.text)).collect();
@@ -148,37 +201,145 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 diagnostic.message
             );
         }
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
 
-    if let Some(parent) = out.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Err(error) = output.sb3.write(&out) {
-        eprintln!("{}: {error}", out.display());
-        return ExitCode::FAILURE;
-    }
-
-    let map_path = PathBuf::from(format!("{}.map.json", out.display()));
-    let files: Vec<String> = sources
+    let map_files: Vec<String> = sources
         .iter()
         .map(|file| file.path.display().to_string())
         .collect();
-    if let Err(error) = fs::write(&map_path, output.map.to_json(&files)) {
-        eprintln!("{}: {error}", map_path.display());
-        return ExitCode::FAILURE;
+
+    Ok(Built {
+        sb3: output.sb3,
+        map_json: output.map.to_json(&map_files),
+        blocks: output.blocks,
+        stats: output.stats,
+    })
+}
+
+/// Command `run`: execute a project and report what the VM observed.
+fn cmd_run(args: &[String]) -> ExitCode {
+    let mut input: Option<PathBuf> = None;
+    let mut steps = heddle_vmt::DEFAULT_STEPS;
+    let mut json = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--steps" | "-n" => match args.get(index + 1).map(|value| value.parse::<u32>()) {
+                Some(Ok(parsed)) => {
+                    steps = parsed;
+                    index += 1;
+                }
+                Some(Err(_)) => {
+                    eprintln!("heddle: --steps expects a whole number of runtime steps");
+                    return ExitCode::FAILURE;
+                }
+                None => {
+                    eprintln!("heddle: --steps expects a value");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--json" => json = true,
+            other if !other.starts_with('-') => input = Some(PathBuf::from(other)),
+            other => {
+                eprintln!("heddle: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+        index += 1;
     }
 
-    println!(
-        "wrote {} ({} blocks, {} targets; {} folded, {} simplified, {} inlined)",
-        out.display(),
-        output.blocks,
-        output.sb3.project.targets.len(),
-        output.stats.folded,
-        output.stats.simplified,
-        output.stats.inlined
-    );
+    let Some(input) = input else {
+        eprintln!("usage: heddle run <file.sb3|file.hd> [--steps N] [--json]");
+        return ExitCode::FAILURE;
+    };
+
+    let project = match project_bytes(&input) {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+
+    let trace = match heddle_vmt::run(&project, steps) {
+        Ok(trace) => trace,
+        Err(error) => {
+            eprintln!("heddle: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json {
+        return match trace.to_json() {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("heddle: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    print_trace(&trace);
     ExitCode::SUCCESS
+}
+
+/// The bytes to run: an `.sb3` is read as-is, Heddle source is compiled first.
+///
+/// Source is compiled from the file's parent directory, which is exactly what
+/// `heddle build <dir>` compiles, so `run` executes the project `build` would produce.
+fn project_bytes(path: &Path) -> Result<Vec<u8>, ExitCode> {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+
+    if extension == Some("sb3") {
+        return fs::read(path).map_err(|error| {
+            eprintln!("{}: {error}", path.display());
+            ExitCode::FAILURE
+        });
+    }
+
+    let root = if path.is_dir() {
+        path
+    } else if extension == Some("hd") {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    } else {
+        eprintln!(
+            "heddle: `{}` is not a directory, an .hd file or an .sb3 project",
+            path.display()
+        );
+        return Err(ExitCode::FAILURE);
+    };
+
+    let built = build_project(&[root.display().to_string()], true)?;
+    built.sb3.to_bytes().map_err(|error| {
+        eprintln!("heddle: could not encode the project: {error}");
+        ExitCode::FAILURE
+    })
+}
+
+/// Prints a trace the way a human reads it: one target at a time.
+fn print_trace(trace: &Trace) {
+    if trace.targets.is_empty() {
+        println!("no targets");
+        return;
+    }
+
+    for (name, target) in &trace.targets {
+        println!("{name}");
+        for (variable, value) in &target.variables {
+            println!("  {variable} = {value}");
+        }
+        for (list, values) in &target.lists {
+            println!("  {list} = [{}]", values.join(", "));
+        }
+        println!(
+            "  position ({}, {}), direction {}",
+            target.x, target.y, target.direction
+        );
+    }
 }
 
 fn cmd_bench(args: &[String]) -> ExitCode {

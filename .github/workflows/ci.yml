@@ -116,6 +116,13 @@ jobs:
             --sprite Comparer \
             --expect-var result=3
 
+      - name: the CLI runs a project headlessly
+        run: |
+          cargo run -q -p heddle-cli -- run dist/hello.sb3 --steps 30 --json > dist/trace.json
+          grep -q '"targets"' dist/trace.json
+          grep -q '"Folder"' dist/trace.json
+          grep -q '"label": "heddle"' dist/trace.json
+
       - name: the optimiser preserves behaviour
         run: |
           cargo run -q -p heddle-cli -- build examples --out dist/raw.sb3 --no-opt

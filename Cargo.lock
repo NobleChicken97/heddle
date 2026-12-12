@@ -71,6 +71,7 @@ dependencies = [
  "heddle-hir",
  "heddle-sb3",
  "heddle-syntax",
+ "heddle-vmt",
 ]
 
 [[package]]
@@ -138,6 +139,10 @@ dependencies = [
 [[package]]
 name = "heddle-vmt"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "indexmap"

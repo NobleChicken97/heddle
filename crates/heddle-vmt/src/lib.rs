@@ -1,3 +1,353 @@
-//! Headless Scratch VM harness for compiling and testing projects.
+//! Headless execution of compiled projects.
 //!
-//! Scaffolding only: see `docs/RFC-0001-architecture.md` for the design.
+//! The real Scratch VM is the only authority on what a project does, so this crate drives
+//! the Node harness in `tools/vm-probe` rather than reimplementing the VM. The Rust side
+//! marshals the project bytes to a temporary file, runs one fixed number of runtime steps,
+//! and brings the observable state back as typed data.
+//!
+//! A capability that only exists as a one-off shell script is not shipped; this crate is
+//! what makes "run the project and look at the state" available to the CLI and to tests.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+/// Environment variable naming the directory that holds the Node harness.
+///
+/// When set it is authoritative: a stale value is an error, never a silent fallback to
+/// the workspace copy.
+pub const HEDDLE_VM_DIR: &str = "HEDDLE_VM_DIR";
+
+/// Steps run when the caller does not ask for a specific count.
+pub const DEFAULT_STEPS: u32 = 60;
+
+/// The harness script this crate runs, inside [`harness_dir`].
+const HARNESS: &str = "run.js";
+
+/// Observable state of one target after a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TargetTrace {
+    /// Named variables, rendered as strings because that is what the VM stores.
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
+    /// Named lists, each element rendered as a string.
+    #[serde(default)]
+    pub lists: BTreeMap<String, Vec<String>>,
+    /// Stage position on the x axis.
+    #[serde(default)]
+    pub x: f64,
+    /// Stage position on the y axis.
+    #[serde(default)]
+    pub y: f64,
+    /// Facing, in Scratch's degrees.
+    #[serde(default = "default_direction")]
+    pub direction: f64,
+}
+
+/// State of every target after a run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Trace {
+    /// One entry per target, keyed by name; the stage is suffixed ` [stage]`.
+    #[serde(default)]
+    pub targets: BTreeMap<String, TargetTrace>,
+}
+
+impl Trace {
+    /// Encodes the trace as JSON, the same shape [`run`] parses back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmtError::Encode`] if the trace cannot be written as JSON.
+    pub fn to_json(&self) -> Result<String, VmtError> {
+        serde_json::to_string_pretty(self).map_err(|source| VmtError::Encode { source })
+    }
+}
+
+/// Why a run did not produce a [`Trace`].
+#[derive(Debug)]
+pub enum VmtError {
+    /// No directory holding the harness script could be found.
+    HarnessNotFound {
+        /// Every location that was checked, in order.
+        searched: Vec<PathBuf>,
+    },
+    /// A temporary file could not be written, so the run never started.
+    Temporary {
+        /// The file that could not be written.
+        path: PathBuf,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
+    /// The `node` process could not be started at all.
+    NodeMissing {
+        /// The underlying I/O error from spawning.
+        source: std::io::Error,
+    },
+    /// `node` started but exited non-zero, so there is no trace to trust.
+    NodeFailed {
+        /// Process exit code, or `None` when the process was killed by a signal.
+        status: Option<i32>,
+        /// Everything the harness wrote to stderr, trimmed.
+        stderr: String,
+    },
+    /// The harness exited cleanly but printed something that is not a [`Trace`].
+    Json {
+        /// What the harness printed.
+        stdout: String,
+        /// Why that is not a trace.
+        source: serde_json::Error,
+    },
+    /// A trace could not be encoded back to JSON.
+    Encode {
+        /// The underlying serialization error.
+        source: serde_json::Error,
+    },
+}
+
+impl fmt::Display for VmtError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HarnessNotFound { searched } => {
+                let places: Vec<String> =
+                    searched.iter().map(|p| p.display().to_string()).collect();
+                write!(
+                    formatter,
+                    "cannot find the Scratch VM harness `{HARNESS}`; looked in: {}. \
+                     Set {HEDDLE_VM_DIR} to the directory that holds it (see tools/vm-probe)",
+                    places.join(", ")
+                )
+            }
+            Self::Temporary { path, source } => {
+                write!(formatter, "{}: {source}", path.display())
+            }
+            Self::NodeMissing { source } => write!(
+                formatter,
+                "could not start `node` ({source}); install Node.js and put it on PATH"
+            ),
+            Self::NodeFailed { status, stderr } => {
+                let status = status.map_or_else(|| "signal".to_owned(), |code| code.to_string());
+                if stderr.is_empty() {
+                    write!(
+                        formatter,
+                        "the Scratch VM harness failed (exit status {status})"
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "the Scratch VM harness failed (exit status {status}):\n{stderr}"
+                    )
+                }
+            }
+            Self::Json { stdout, source } => write!(
+                formatter,
+                "the Scratch VM harness printed invalid JSON ({source}); stdout was:\n{stdout}"
+            ),
+            Self::Encode { source } => write!(formatter, "could not encode the trace: {source}"),
+        }
+    }
+}
+
+impl Error for VmtError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Temporary { source, .. } | Self::NodeMissing { source } => Some(source),
+            Self::Json { source, .. } | Self::Encode { source } => Some(source),
+            Self::HarnessNotFound { .. } | Self::NodeFailed { .. } => None,
+        }
+    }
+}
+
+/// Runs `project` for `steps` runtime steps and reports the resulting state.
+///
+/// # Errors
+///
+/// Returns [`VmtError`] when the harness cannot be found, `node` cannot be started or
+/// fails, or the harness prints something that is not a [`Trace`]. Pass at least one step:
+/// a project observed before its first step has not run.
+pub fn run(project: &[u8], steps: u32) -> Result<Trace, VmtError> {
+    let harness = harness_dir()?;
+    run_in(&harness, project, steps)
+}
+
+/// Runs `project` against a specific harness directory, bypassing [`harness_dir`].
+///
+/// Split out so the resolution logic can be tested on any machine, with or without Node.
+fn run_in(harness: &Path, project: &[u8], steps: u32) -> Result<Trace, VmtError> {
+    let path = scratch_path();
+    fs::write(&path, project).map_err(|source| VmtError::Temporary {
+        path: path.clone(),
+        source,
+    })?;
+
+    let output = Command::new("node")
+        .arg(harness.join(HARNESS))
+        .arg(&path)
+        .arg(steps.to_string())
+        .output();
+
+    // The temp file is scaffolding, not output: clean it up whether or not node ran.
+    let _ = fs::remove_file(&path);
+
+    let output = output.map_err(|source| VmtError::NodeMissing { source })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(VmtError::NodeFailed {
+            status: output.status.code(),
+            stderr: stderr.trim_end().to_owned(),
+        });
+    }
+
+    serde_json::from_str(stdout.trim()).map_err(|source| VmtError::Json { stdout, source })
+}
+
+/// Directory holding the Node harness.
+///
+/// [`HEDDLE_VM_DIR`] wins when set; otherwise the workspace's `tools/vm-probe` is used.
+///
+/// # Errors
+///
+/// Returns [`VmtError::HarnessNotFound`] when no checked directory holds the harness.
+pub fn harness_dir() -> Result<PathBuf, VmtError> {
+    match std::env::var_os(HEDDLE_VM_DIR) {
+        Some(dir) => resolve_harness(Some(Path::new(&dir))),
+        None => resolve_harness(None),
+    }
+}
+
+/// Resolves the harness directory, optionally from an explicit override.
+///
+/// Reading the environment is kept out of this function so the failure path is testable
+/// without mutating process-global state (`std::env::set_var` is `unsafe` in edition 2024
+/// and this workspace denies `unsafe_code`).
+fn resolve_harness(override_dir: Option<&Path>) -> Result<PathBuf, VmtError> {
+    let candidates = match override_dir {
+        Some(dir) => vec![dir.to_path_buf()],
+        None => vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/vm-probe")],
+    };
+
+    let mut searched = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if candidate.join(HARNESS).is_file() {
+            return Ok(candidate);
+        }
+        searched.push(candidate);
+    }
+
+    Err(VmtError::HarnessNotFound { searched })
+}
+
+/// A unique scratch path for one run.
+///
+/// `process::id` plus a process-local counter keeps concurrent runs from colliding without
+/// consulting the clock, so two runs never depend on timing to find their own file.
+fn scratch_path() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("heddle-vmt-{}-{serial}.sb3", std::process::id()))
+}
+
+/// Scratch's default facing, used when a harness omits the field.
+fn default_direction() -> f64 {
+    90.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"{
+        "targets": {
+            "Cat": {
+                "variables": { "score": "3" },
+                "lists": { "items": ["a", "b"] },
+                "x": 12.5,
+                "y": -3.0,
+                "direction": 90.0
+            },
+            "Stage [stage]": {
+                "variables": {},
+                "lists": {},
+                "x": 0.0,
+                "y": 0.0,
+                "direction": 90.0
+            }
+        }
+    }"#;
+
+    #[test]
+    fn parses_harness_output() {
+        let trace: Trace = serde_json::from_str(SAMPLE).expect("sample trace parses");
+
+        assert_eq!(trace.targets.len(), 2);
+
+        let cat = trace.targets.get("Cat").expect("Cat is present");
+        assert_eq!(cat.variables.get("score"), Some(&"3".to_owned()));
+        assert_eq!(
+            cat.lists.get("items"),
+            Some(&vec!["a".to_owned(), "b".to_owned()])
+        );
+        assert!((cat.x - 12.5).abs() < f64::EPSILON);
+        assert!((cat.y + 3.0).abs() < f64::EPSILON);
+
+        let stage = trace
+            .targets
+            .get("Stage [stage]")
+            .expect("stage is present");
+        assert!(stage.variables.is_empty());
+    }
+
+    #[test]
+    fn missing_position_defaults_to_the_stage_origin() {
+        let trace: Trace = serde_json::from_str(r#"{"targets":{"Cat":{"variables":{}}}}"#)
+            .expect("sparse trace parses");
+
+        let cat = trace.targets.get("Cat").expect("Cat is present");
+        assert!((cat.x - 0.0).abs() < f64::EPSILON);
+        assert!((cat.direction - 90.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn empty_output_is_not_a_trace() {
+        // A harness that printed nothing must be an error, not an empty success.
+        assert!(serde_json::from_str::<Trace>("").is_err());
+    }
+
+    #[test]
+    fn round_trips_through_json() {
+        let trace: Trace = serde_json::from_str(SAMPLE).expect("sample trace parses");
+        let encoded = trace.to_json().expect("trace encodes");
+        let decoded: Trace = serde_json::from_str(&encoded).expect("encoded trace parses");
+        assert_eq!(trace, decoded);
+    }
+
+    #[test]
+    fn bogus_harness_dir_is_the_documented_error() {
+        let error = resolve_harness(Some(Path::new("heddle-no-such-harness")))
+            .expect_err("a missing harness must be an error");
+
+        assert!(matches!(error, VmtError::HarnessNotFound { .. }));
+        let message = error.to_string();
+        assert!(message.contains(HEDDLE_VM_DIR), "{message}");
+        assert!(message.contains("heddle-no-such-harness"), "{message}");
+    }
+
+    #[test]
+    fn workspace_harness_is_found_when_no_override_is_given() {
+        // The repository ships tools/vm-probe/run.js, so resolution must succeed here.
+        let directory = resolve_harness(None).expect("workspace harness resolves");
+        assert!(directory.join(HARNESS).is_file());
+    }
+
+    #[test]
+    fn scratch_paths_are_unique() {
+        assert_ne!(scratch_path(), scratch_path());
+    }
+}
