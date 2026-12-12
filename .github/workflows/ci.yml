@@ -115,6 +115,15 @@ jobs:
           cargo run -q -p heddle-cli -- build examples --out dist/raw.sb3 --no-opt
           node tools/vm-probe/diff.js dist/hello.sb3 dist/raw.sb3 --steps 60
 
+      - name: decompile then recompile preserves behaviour
+        run: |
+          for name in hello bounce inventory particles strings function optimize; do
+            cargo run -q -p heddle-cli -- build "examples/$name.hd" --out "dist/rt-$name.sb3"
+            cargo run -q -p heddle-cli -- decompile "dist/rt-$name.sb3" --out "dist/rt-$name.hd"
+            cargo run -q -p heddle-cli -- build "dist/rt-$name.hd" --out "dist/rt-$name-2.sb3"
+            node tools/vm-probe/diff.js "dist/rt-$name.sb3" "dist/rt-$name-2.sb3" --steps 40 --normalise
+          done
+
       - uses: actions/upload-artifact@v4
         with:
           name: hello-sb3

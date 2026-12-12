@@ -6,6 +6,7 @@
 //! byte-identical file.
 
 pub mod assets;
+pub mod decompile;
 pub mod model;
 
 use std::collections::BTreeMap;
@@ -16,6 +17,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 pub use assets::default_costume;
+pub use decompile::{Decompiled, decompile_bytes, decompile_project};
 pub use model::{Block, Costume, Id, List, Meta, Project, Target, Variable};
 
 /// A project plus the asset bytes that travel with it.

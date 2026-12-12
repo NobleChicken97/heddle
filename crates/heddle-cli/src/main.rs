@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use heddle_codegen::{Options, compile_with};
 use heddle_driver::{LineIndex, SourceFile, collect_sources, formatted};
 use heddle_hir::{Source as HirSource, analyze};
+use heddle_sb3::decompile_bytes;
 use heddle_syntax::parse;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -29,8 +30,9 @@ fn main() -> ExitCode {
         Some("check") => cmd_check(&args[1..]),
         Some("fmt") => cmd_fmt(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
+        Some("decompile") => cmd_decompile(&args[1..]),
         Some("build") => cmd_build(&args[1..]),
-        Some("test" | "decompile" | "diff" | "new" | "add") => {
+        Some("test" | "diff" | "new" | "add") => {
             let command = args.first().map_or("", String::as_str);
             eprintln!("heddle: `{command}` is not implemented yet (see docs/PLAN.md)");
             ExitCode::from(NOT_IMPLEMENTED)
@@ -56,10 +58,11 @@ fn print_help() {
     println!("    --out     output path (default dist/heddle.sb3)");
     println!("    --no-opt  disable constant folding and algebraic identities");
     println!("  bench       compare optimised and unoptimised block counts");
+    println!("  decompile   turn an .sb3 back into Heddle source");
+    println!("    --out     write to a file instead of stdout");
     println!();
     println!("planned:");
     println!("  test        run the test suite against a real Scratch VM");
-    println!("  decompile   turn an .sb3 into Heddle source");
     println!("  diff        block-level diff of two projects");
 }
 
@@ -278,6 +281,66 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             "{:<24} {:>8} {:>8} {:>7.1}% {:>7} {:>8}",
             "total", total_blocks, total_raw, saved, total_folded, total_simplified
         );
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn cmd_decompile(args: &[String]) -> ExitCode {
+    let mut input: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--out" | "-o" => {
+                if let Some(value) = args.get(index + 1) {
+                    out = Some(PathBuf::from(value));
+                    index += 1;
+                }
+            }
+            other => input = Some(PathBuf::from(other)),
+        }
+        index += 1;
+    }
+
+    let Some(input) = input else {
+        eprintln!("usage: heddle decompile <file.sb3> [--out path]");
+        return ExitCode::FAILURE;
+    };
+
+    let bytes = match fs::read(&input) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("{}: {error}", input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let decompiled = match decompile_bytes(&bytes) {
+        Ok(decompiled) => decompiled,
+        Err(error) => {
+            eprintln!("{}: {error}", input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    for warning in &decompiled.warnings {
+        eprintln!("warning: {warning}");
+    }
+
+    match out {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Err(error) = fs::write(&path, &decompiled.source) {
+                eprintln!("{}: {error}", path.display());
+                return ExitCode::FAILURE;
+            }
+            println!("wrote {}", path.display());
+        }
+        None => print!("{}", decompiled.source),
     }
 
     ExitCode::SUCCESS

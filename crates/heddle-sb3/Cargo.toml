@@ -14,5 +14,8 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
 
+[dev-dependencies]
+heddle-syntax = { path = "../heddle-syntax" }
+
 [lints]
 workspace = true

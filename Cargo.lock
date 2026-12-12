@@ -69,6 +69,7 @@ dependencies = [
  "heddle-codegen",
  "heddle-driver",
  "heddle-hir",
+ "heddle-sb3",
  "heddle-syntax",
 ]
 
@@ -120,6 +121,7 @@ version = "0.1.0"
 name = "heddle-sb3"
 version = "0.1.0"
 dependencies = [
+ "heddle-syntax",
  "md5",
  "serde",
  "serde_json",

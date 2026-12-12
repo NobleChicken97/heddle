@@ -1,7 +1,7 @@
 // Differential test: run two .sb3 files in the real Scratch VM and compare the
 // observable state after the same number of steps.
 //
-// usage: node diff.js a.sb3 b.sb3 [--steps 60] [--ignore name,name]
+// usage: node diff.js a.sb3 b.sb3 [--steps 60] [--ignore name,name] [--normalise]
 //
 // This is the evidence behind "the optimizer preserves semantics": build once with
 // the optimizer, once without, and require identical variables, lists and sprite state.
@@ -22,6 +22,7 @@ for (let i = 0; i < args.length; i += 1) {
   files.push(args[i]);
 }
 const steps = numberOption('--steps', 60);
+const normalise = args.includes('--normalise');
 const ignore = new Set(
   (option('--ignore') || '')
     .split(',')
@@ -66,10 +67,11 @@ function capture(vm) {
     const state = { variables: {}, x: target.x, y: target.y, direction: target.direction, costume: target.currentCostume };
     for (const id of Object.keys(target.variables)) {
       const variable = target.variables[id];
+      const name = normalise ? variable.name.replace(/[^A-Za-z0-9_]/g, '_') : variable.name;
       if (variable.type === 'list') {
-        state.variables[`list ${variable.name}`] = variable.value.map(String);
+        state.variables[`list ${name}`] = variable.value.map(String);
       } else {
-        state.variables[`var ${variable.name}`] = String(variable.value);
+        state.variables[`var ${name}`] = String(variable.value);
       }
     }
     targets[key] = state;

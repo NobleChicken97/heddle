@@ -461,7 +461,11 @@ impl Compiler<'_> {
         let has_stage = self.project.sprites.iter().any(|sprite| sprite.is_stage);
 
         if has_stage {
-            self.targets.push(Target::stage());
+            // A stage with no costume is not a valid sb3; start with a placeholder and
+            // let `costume` declarations rename it.
+            let mut stage = Target::stage();
+            self.attach_costume(&mut stage, "backdrop1");
+            self.targets.push(stage);
         } else {
             let mut stage = Target::stage();
             self.attach_costume(&mut stage, "backdrop1");
@@ -3605,6 +3609,50 @@ mod tests {
         );
         let json = serde_json::to_string(&out.sb3.project).expect("json");
         assert!(json.contains("\"heddle\""), "the joined literal is missing");
+    }
+
+    #[test]
+    fn decompiled_source_parses_and_recompiles() {
+        let src = "sprite Cat { var n: f64 = 0 when flag { repeat 3 { n += 1.0 } if n > 2.0 { say(\"big\") } } }";
+        let out = build(src);
+        let bytes = out.sb3.to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+
+        let parsed = parse(&decompiled.source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{}",
+            parsed.errors(),
+            decompiled.source
+        );
+
+        let analysis = analyze(&[Source {
+            path: "round.hd",
+            text: &decompiled.source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{}",
+            analysis.diagnostics,
+            decompiled.source
+        );
+
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(&decompiled.source)],
+            Options { optimize: true },
+        );
+        assert!(rebuilt.ok(), "{:?}", rebuilt.diagnostics);
+    }
+
+    #[test]
+    fn an_explicit_stage_always_has_a_costume() {
+        let out = build("stage { costume \"title\" }\nsprite Cat { when flag { say(1.0) } }");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let stage = &out.sb3.project.targets[0];
+        assert!(stage.is_stage);
+        assert_eq!(stage.costumes.len(), 1);
+        assert_eq!(stage.costumes[0].name, "title");
     }
 
     #[test]
