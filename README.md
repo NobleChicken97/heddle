@@ -19,11 +19,13 @@ and every build is byte-for-byte reproducible.
 > with zero-based indexing, string joins and letter access, value-returning functions,
 > and a source map beside every build. The emitter also folds constants, applies algebraic
 > identities, removes constant branches, inlines small procedures and drops definitions
-> nothing calls; `heddle bench` reports the block reduction. `heddle decompile` turns an
-> `.sb3` back into Heddle source, including procedures and return values, and every example
-> round-trips through build → decompile → build with a differential VM check. `heddle diff`
-> compares two projects structurally. The block-graph optimizer and `heddle run` are next.
-> See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
+> nothing calls; `heddle bench` reports the block reduction. `heddle check --effects` prints
+> each function's inferred effects (`pure / yield / mutate / volatile / spawn`). `heddle
+> decompile` turns an `.sb3` back into Heddle source, including procedures and return
+> values, and every example round-trips through build → decompile → build with a
+> differential VM check. `heddle diff` compares two projects structurally. The block-graph
+> optimizer and `heddle run` are next. See [`docs/PLAN.md`](docs/PLAN.md) for the phase
+> gates.
 
 ## Why
 

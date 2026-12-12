@@ -10,7 +10,7 @@ Status: accepted 2026-12-12. Phase: M2 in progress.
 | M1 syntax | done | lossless CST, error recovery, idempotent formatter; 36 tests |
 | M2 resolution | done | module graph, imports, types, names, arity; 20 tests |
 | M2 type checking | done | bidirectional expression typing; 8 dedicated tests |
-| M2 effects | deferred | needed for legal inlining, so it lands with M5 |
+| M2 effects | done | `pure / yield / mutate / volatile / spawn` inferred from bodies and propagated over the call graph with a fixpoint; `heddle check --effects` prints them |
 | M3 codegen | in progress | handlers, procedures, locals, struct scalarisation, struct-of-arrays lists, string ops, returning functions, source maps, `!=`/`<=`/`>=` and `as` casts; VM-verified |
 | M5 optimizer, step 1 | done | constant folding, algebraic identities, constant-branch elimination; `heddle bench` reports 9.2% fewer blocks on the example corpus; optimised and unoptimised builds are differentially tested in the VM |
 | M5 optimizer, step 2 | done | inlines unit, non-warp, non-recursive procedures with no `return`, then prunes uncalled definitions and their prototypes; see ADR-0005 |
