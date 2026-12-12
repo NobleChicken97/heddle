@@ -53,6 +53,7 @@ fn print_help() {
     println!();
     println!("commands:");
     println!("  check       parse and type-check files, reporting diagnostics");
+    println!("    --effects list each function's inferred effects");
     println!("  fmt         rewrite files in canonical format");
     println!("    --check   report files that would change, without writing");
     println!("  build       compile to an .sb3");
@@ -406,7 +407,14 @@ fn collect(args: &[String]) -> Result<Vec<PathBuf>, String> {
 }
 
 fn cmd_check(args: &[String]) -> ExitCode {
-    let files = match collect(args) {
+    let show_effects = args.iter().any(|arg| arg == "--effects");
+    let roots: Vec<String> = args
+        .iter()
+        .filter(|arg| !arg.starts_with("--"))
+        .cloned()
+        .collect();
+
+    let files = match collect(&roots) {
         Ok(files) => files,
         Err(message) => {
             eprintln!("heddle: {message}");
@@ -439,6 +447,19 @@ fn cmd_check(args: &[String]) -> ExitCode {
         .collect();
 
     let analysis = analyze(&sources);
+
+    if show_effects && !analysis.project.fns.is_empty() {
+        for function in &analysis.project.fns {
+            println!(
+                "{}::{}  {}",
+                function.module.name(),
+                function.name,
+                function.effects.label()
+            );
+        }
+        println!();
+    }
+
     let mut errors = 0_usize;
 
     for diagnostic in &analysis.diagnostics {

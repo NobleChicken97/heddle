@@ -14,7 +14,7 @@ use std::path::Path;
 
 use heddle_syntax::{Span, SyntaxKind as K, SyntaxNode, SyntaxToken, parse};
 
-pub use ty::Ty;
+pub use ty::{Effects, Ty};
 
 /// A file handed to the analyser.
 #[derive(Debug, Clone, Copy)]
@@ -147,6 +147,8 @@ pub struct FnDef {
     pub ret: Ty,
     /// Whether the body runs without screen refresh.
     pub warp: bool,
+    /// What the function does, inferred after checking.
+    pub effects: Effects,
     /// Where it is declared.
     pub span: Span,
 }
@@ -440,7 +442,141 @@ pub fn analyze(sources: &[Source<'_>]) -> Analysis {
         );
     }
 
+    infer_effects(&mut analysis.project, &roots, &file_module);
+
     analysis
+}
+
+struct EffectSeed {
+    base: Effects,
+    callees: Vec<FnId>,
+    has_loop: bool,
+}
+
+fn infer_effects(
+    project: &mut Project,
+    roots: &[(usize, SyntaxNode)],
+    _file_module: &[Option<usize>],
+) {
+    let mut seeds: Vec<EffectSeed> = Vec::with_capacity(project.fns.len());
+
+    for def in &project.fns {
+        let module_index = project
+            .modules
+            .iter()
+            .position(|module| module.path == def.module);
+        let mut seed = EffectSeed {
+            base: Effects::default(),
+            callees: Vec::new(),
+            has_loop: false,
+        };
+
+        if let Some(module_index) = module_index {
+            let file = project.modules[module_index].file;
+            if let Some((_, root)) = roots.iter().find(|(index, _)| *index == file) {
+                if let Some(node) = find_fn(root, &def.name) {
+                    if let Some(body) = node.children().find(|child| child.kind() == K::Block) {
+                        scan_body(project, module_index, &body, &mut seed);
+                    }
+                }
+            }
+        }
+
+        // A loop yields once per iteration unless the function is warp.
+        if seed.has_loop && !def.warp {
+            seed.base.yields = true;
+        }
+        seeds.push(seed);
+    }
+
+    let mut effects: Vec<Effects> = seeds.iter().map(|seed| seed.base).collect();
+    for _ in 0..=project.fns.len() {
+        let mut changed = false;
+        for (index, seed) in seeds.iter().enumerate() {
+            let mut merged = seed.base;
+            for callee in &seed.callees {
+                merged.merge(effects[callee.index()]);
+            }
+            if merged != effects[index] {
+                effects[index] = merged;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (index, def) in project.fns.iter_mut().enumerate() {
+        def.effects = effects[index];
+    }
+}
+
+fn find_fn(root: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
+    root.descendants().find(|node| {
+        node.kind() == K::FnDef
+            && node
+                .children_with_tokens()
+                .filter_map(|element| element.into_token())
+                .find(|token| token.kind() == K::Ident)
+                .is_some_and(|token| token.text() == name)
+    })
+}
+
+fn scan_body(project: &Project, module_index: usize, body: &SyntaxNode, seed: &mut EffectSeed) {
+    for node in body.descendants() {
+        match node.kind() {
+            K::AssignStmt => seed.base.mutates = true,
+            K::WhileExpr | K::ForeverExpr | K::RepeatExpr | K::ForExpr => seed.has_loop = true,
+            K::CallExpr => {
+                let Some(name) = called_name(&node) else {
+                    continue;
+                };
+                if let Some(Def::Fn(id)) = project.modules[module_index].lookup(&name) {
+                    seed.callees.push(id);
+                } else {
+                    seed.base.merge(builtin_effects(&name));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn called_name(call: &SyntaxNode) -> Option<String> {
+    let callee = call.children().next()?;
+    if callee.kind() != K::PathExpr {
+        return None;
+    }
+    callee
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == K::Ident)
+        .last()
+        .map(|token| token.text().to_owned())
+}
+
+fn builtin_effects(name: &str) -> Effects {
+    let mut effects = Effects::default();
+    match name {
+        "wait" | "broadcast_and_wait" | "wait_until" => {
+            effects.yields = true;
+            effects.mutates = true;
+        }
+        "broadcast" | "create_clone" => {
+            effects.spawns = true;
+            effects.mutates = true;
+        }
+        "mouse_x" | "mouse_y" | "timer" | "answer" | "loudness" | "key_pressed" | "touching"
+        | "x" | "y" | "direction" | "costume_number" | "costume_name" | "days_since_2000"
+        | "random" => effects.volatile = true,
+        "say" | "think" | "move" | "turn" | "turn_left" | "goto" | "set_x" | "set_y"
+        | "change_x" | "change_y" | "show" | "hide" | "switch_costume" | "next_costume"
+        | "set_direction" | "play_sound" | "add_to" | "delete_at" | "clear_list" | "stop_all"
+        | "delete_clone" => effects.mutates = true,
+        _ => {}
+    }
+    effects
 }
 
 fn stem_of(path: &str) -> String {
@@ -650,6 +786,7 @@ fn register_fn(
         params: Vec::new(),
         ret: Ty::Unit,
         warp,
+        effects: Effects::default(),
         span,
     });
     declare(
@@ -1138,5 +1275,75 @@ mod tests {
             found.iter().any(|m| m.contains("`f64` cannot be indexed")),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn infers_effects_and_propagates_them() {
+        let analysis = analyze(&[Source {
+            path: "effects.hd",
+            text: "fn pure_add(a: f64, b: f64) -> f64 { a + b }\nfn mover() { change_x(1.0) }\nfn waiter() { wait(0.1) }\nfn caller() { mover() waiter() }\nfn reader() -> f64 { x() }\n",
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+
+        let find = |name: &str| {
+            analysis
+                .project
+                .fns
+                .iter()
+                .find(|def| def.name == name)
+                .expect(name)
+                .effects
+        };
+
+        assert!(find("pure_add").is_pure());
+        assert!(find("mover").mutates && !find("mover").yields);
+        assert!(find("waiter").yields);
+        assert!(find("caller").yields && find("caller").mutates);
+        assert!(find("reader").volatile && !find("reader").mutates);
+    }
+
+    #[test]
+    fn warp_loops_do_not_yield() {
+        let analysis = analyze(&[Source {
+            path: "warp.hd",
+            text: "warp fn spin() { repeat 3 { change_x(1.0) } }\nfn slow() { repeat 3 { change_x(1.0) } }\n",
+        }]);
+        let find = |name: &str| {
+            analysis
+                .project
+                .fns
+                .iter()
+                .find(|def| def.name == name)
+                .expect(name)
+                .effects
+        };
+        assert!(!find("spin").yields && find("spin").mutates);
+        assert!(find("slow").yields);
+    }
+
+    #[test]
+    fn recursive_effects_converge() {
+        let analysis = analyze(&[Source {
+            path: "rec.hd",
+            text: "fn a() { b() }\nfn b() { a() }\nfn c() { wait(0.1) }\nfn d() { c() }\n",
+        }]);
+        let find = |name: &str| {
+            analysis
+                .project
+                .fns
+                .iter()
+                .find(|def| def.name == name)
+                .expect(name)
+                .effects
+        };
+        assert!(
+            find("a").is_pure(),
+            "mutual recursion with no effects is pure"
+        );
+        assert!(find("d").yields, "effects propagate through a chain");
     }
 }
