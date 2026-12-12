@@ -226,12 +226,16 @@ fn needs_space(
             | SyntaxKind::RBracket
             | SyntaxKind::Comma
             | SyntaxKind::Semi
-            | SyntaxKind::Dot
             | SyntaxKind::DotDot
             | SyntaxKind::ColonColon
             | SyntaxKind::Colon
     ) {
         return false;
+    }
+
+    // A field access hugs its dot; a struct literal is a value and keeps its spacing.
+    if current == SyntaxKind::Dot {
+        return current_parent == SyntaxKind::StructLitExpr;
     }
 
     // A call hugs its argument list; a parenthesised expression does not.
@@ -333,7 +337,14 @@ mod tests {
     #[test]
     fn keeps_struct_literals_inline() {
         let out = format("fn f(){let v=.{x:1.0,y:2.0}}");
-        assert!(out.contains(".{ x: 1.0, y: 2.0 }"), "{out:?}");
+        assert!(out.contains("= .{ x: 1.0, y: 2.0 }"), "{out:?}");
+    }
+
+    #[test]
+    fn keeps_a_space_before_a_struct_literal() {
+        let out = format("fn f(){let v:Vec2=.{x:1.0}}");
+        assert!(out.contains("= .{"), "{out:?}");
+        assert!(!out.contains("=."), "{out:?}");
     }
 
     #[test]
