@@ -192,6 +192,19 @@ pub struct SpriteDef {
     pub span: Span,
 }
 
+/// A `test "name" { ... }` block.
+#[derive(Debug, Clone)]
+pub struct TestDef {
+    /// Name as written between the quotes.
+    pub name: String,
+    /// Declaring module.
+    pub module: ModulePath,
+    /// Index of the file that declares it.
+    pub file: usize,
+    /// Where it is declared.
+    pub span: Span,
+}
+
 /// One compilation module.
 #[derive(Debug, Clone)]
 pub struct Module {
@@ -237,6 +250,8 @@ pub struct Project {
     pub globals: Vec<GlobalDef>,
     /// Sprites and stages.
     pub sprites: Vec<SpriteDef>,
+    /// `test` blocks, in file and source order.
+    pub tests: Vec<TestDef>,
 }
 
 impl Project {
@@ -335,6 +350,9 @@ pub const BUILTINS: &[&str] = &[
     "letter_at",
     "to_number",
     "to_string",
+    "assert",
+    "assert_eq",
+    "assert_ne",
 ];
 
 /// Analyses every source, resolving modules, items, imports, and names.
@@ -391,6 +409,20 @@ pub fn analyze(sources: &[Source<'_>]) -> Analysis {
             continue;
         };
         register_items(
+            root,
+            module_index,
+            &mut analysis.project,
+            *index,
+            &mut analysis.diagnostics,
+        );
+    }
+
+    // Pass 1b: collect `test` blocks so the runner can name and locate them.
+    for (index, root) in &roots {
+        let Some(module_index) = file_module[*index] else {
+            continue;
+        };
+        collect_tests(
             root,
             module_index,
             &mut analysis.project,
@@ -627,6 +659,17 @@ pub(crate) fn type_ref_of(node: &SyntaxNode) -> Option<SyntaxNode> {
     node.children().find(|child| child.kind() == K::TypeRef)
 }
 
+/// Strips the surrounding quotes from a string token, matching the codegen's reading so a
+/// test name means the same thing on both sides of the pipeline.
+fn unquote(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn declare(
     module: &mut Module,
     file: usize,
@@ -762,6 +805,51 @@ fn register_item(
             }
         }
         _ => {}
+    }
+}
+
+fn collect_tests(
+    root: &SyntaxNode,
+    module_index: usize,
+    project: &mut Project,
+    file: usize,
+    diagnostics: &mut Vec<HirDiagnostic>,
+) {
+    let module = project.modules[module_index].path.clone();
+    for node in root.descendants() {
+        if node.kind() != K::TestDef {
+            continue;
+        }
+        let inside_sprite = node
+            .ancestors()
+            .any(|ancestor| matches!(ancestor.kind(), K::SpriteDef | K::StageDef));
+        if !inside_sprite {
+            diagnostics.push(HirDiagnostic {
+                file,
+                span: span_of(&node),
+                message: "a test block must be declared inside a sprite or the stage".to_owned(),
+            });
+            continue;
+        }
+        let Some(name) = node
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .find(|token| token.kind() == K::Str)
+            .map(|token| unquote(token.text()))
+        else {
+            diagnostics.push(HirDiagnostic {
+                file,
+                span: span_of(&node),
+                message: "a test block needs a name string".to_owned(),
+            });
+            continue;
+        };
+        project.tests.push(TestDef {
+            name,
+            module: module.clone(),
+            file,
+            span: span_of(&node),
+        });
     }
 }
 
@@ -1163,6 +1251,50 @@ mod tests {
             "module a\nsprite P {\n    var speed: f64 = 1.0\n    when flag {\n        speed += 1.0\n    }\n}\n",
         )]);
         assert_eq!(found, Vec::<String>::new());
+    }
+
+    #[test]
+    fn tests_are_collected_with_their_names() {
+        let sources = [Source {
+            path: "a.hd",
+            text: "module a\nsprite P {\n    test \"adds\" {\n        assert_eq(1 + 1, 2)\n    }\n    test \"doubles\" {\n        assert(true)\n    }\n}\n",
+        }];
+        let analysis = analyze(&sources);
+        assert_eq!(analysis.diagnostics, Vec::new());
+        let names: Vec<&str> = analysis
+            .project
+            .tests
+            .iter()
+            .map(|test| test.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["adds", "doubles"]);
+    }
+
+    #[test]
+    fn a_test_body_type_checks_like_a_handler() {
+        // `assert` needs a boolean; a number is a type error, not a silent pass.
+        let found = messages(&[(
+            "a.hd",
+            "module a\nsprite P {\n    test \"bad\" {\n        assert(1)\n    }\n}\n",
+        )]);
+        assert!(
+            found.iter().any(|m| m.contains("expected `bool`, found")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_top_level_test_is_diagnosed() {
+        let found = messages(&[(
+            "a.hd",
+            "module a\ntest \"outside\" {\n    assert(true)\n}\n",
+        )]);
+        assert!(
+            found
+                .iter()
+                .any(|m| m.contains("must be declared inside a sprite or the stage")),
+            "{found:?}"
+        );
     }
 
     #[test]

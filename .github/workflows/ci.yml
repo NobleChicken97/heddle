@@ -83,9 +83,9 @@ jobs:
           cache-dependency-path: tools/vm-probe/package-lock.json
 
       - name: the repository's own sources are valid
-        run: cargo run -q -p heddle-cli -- check std examples
+        run: cargo run -q -p heddle-cli -- check std examples tests/fixtures
       - name: the repository's own sources are formatted
-        run: cargo run -q -p heddle-cli -- fmt --check std examples
+        run: cargo run -q -p heddle-cli -- fmt --check std examples tests/fixtures
 
       - name: build every example
         run: cargo run -q -p heddle-cli -- build examples --out dist/hello.sb3
@@ -122,6 +122,17 @@ jobs:
           grep -q '"targets"' dist/trace.json
           grep -q '"Folder"' dist/trace.json
           grep -q '"label": "heddle"' dist/trace.json
+
+      - name: source-level tests pass in the real VM
+        run: |
+          cargo run -q -p heddle-cli -- test tests/fixtures/pass --steps 60
+
+      - name: a failing test exits non-zero
+        run: |
+          if cargo run -q -p heddle-cli -- test tests/fixtures/fail --steps 60; then
+            echo "expected the failing fixture to fail"
+            exit 1
+          fi
 
       - name: the optimiser preserves behaviour
         run: |

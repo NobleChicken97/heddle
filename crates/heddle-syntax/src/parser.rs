@@ -121,6 +121,27 @@ impl<'src> Parser<'src> {
         self.current() == kind
     }
 
+    /// Text of the current non-trivia token, or `""` at end of input.
+    fn current_text(&self) -> &'src str {
+        self.tokens
+            .iter()
+            .skip(self.pos)
+            .find(|token| !token.kind.is_trivia())
+            .map_or("", |token| token.text(self.src))
+    }
+
+    /// Whether the cursor is on a `test "name" { ... }` item.
+    ///
+    /// `test` is a contextual keyword: it stays an [`Ident`](TokenKind::Ident) so existing
+    /// code that uses `test` as a name keeps parsing. The shape is only a test block when a
+    /// string literal and an opening brace follow.
+    fn looks_like_test(&self) -> bool {
+        self.at(TokenKind::Ident)
+            && self.current_text() == "test"
+            && self.nth(1) == TokenKind::Str
+            && self.nth(2) == TokenKind::LBrace
+    }
+
     fn eat_trivia(&mut self) {
         while let Some(token) = self.tokens.get(self.pos) {
             if !token.kind.is_trivia() {
@@ -239,8 +260,12 @@ impl<'src> Parser<'src> {
             TokenKind::Costume => self.costume_decl(),
             TokenKind::When => self.handler_def(),
             _ => {
-                self.error_bump();
-                return;
+                if self.looks_like_test() {
+                    self.test_def();
+                } else {
+                    self.error_bump();
+                    return;
+                }
             }
         }
 
@@ -484,8 +509,12 @@ impl<'src> Parser<'src> {
             TokenKind::Struct => self.struct_def(),
             TokenKind::Enum => self.enum_def(),
             _ => {
-                self.error_bump();
-                return;
+                if self.looks_like_test() {
+                    self.test_def();
+                } else {
+                    self.error_bump();
+                    return;
+                }
             }
         }
 
@@ -514,6 +543,19 @@ impl<'src> Parser<'src> {
             self.error_expected(TokenKind::LBrace);
         }
 
+        self.finish();
+    }
+
+    fn test_def(&mut self) {
+        self.start(SyntaxKind::TestDef);
+        // Consume the contextual `test` keyword and its name.
+        self.bump();
+        self.expect(TokenKind::Str);
+        if self.at(TokenKind::LBrace) {
+            self.block();
+        } else {
+            self.error_expected(TokenKind::LBrace);
+        }
         self.finish();
     }
 
@@ -1054,6 +1096,51 @@ sprite Player {
                 .filter(|node| node.kind() == SyntaxKind::HandlerDef)
                 .count(),
             4
+        );
+    }
+
+    #[test]
+    fn test_blocks_parse_inside_and_outside_a_sprite() {
+        let src = r#"
+test "module level" { assert(true) }
+
+sprite Cat {
+    test "inside" {
+        assert_eq(1 + 1, 2)
+    }
+}
+"#;
+        let parsed = parse(src);
+        assert!(parsed.ok(), "{:?}", parsed.errors());
+        assert_eq!(text_of(src), src);
+        let tests: Vec<_> = parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::TestDef)
+            .collect();
+        assert_eq!(tests.len(), 2);
+        // The name is a string literal, so an identifier named `test` stays usable.
+        assert!(
+            tests
+                .iter()
+                .all(|node| node.children_with_tokens().any(|element| element
+                    .as_token()
+                    .is_some_and(|token| token.kind() == SyntaxKind::Str)))
+        );
+    }
+
+    #[test]
+    fn a_plain_identifier_named_test_is_not_a_test_block() {
+        // `test` only introduces a block when a string and a brace follow, so a call to a
+        // function named `test` keeps parsing.
+        let src = "fn f() { test(1) }\n";
+        let parsed = parse(src);
+        assert!(parsed.ok(), "{:?}", parsed.errors());
+        assert!(
+            !parsed
+                .syntax()
+                .descendants()
+                .any(|node| node.kind() == SyntaxKind::TestDef)
         );
     }
 

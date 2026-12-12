@@ -1,0 +1,17 @@
+//! Source-level tests. `heddle test` compiles only the `test` blocks and runs them in
+//! the real Scratch VM, so assertions live with the code instead of in probe scripts.
+
+sprite Cat {
+    fn double(n: f64) -> f64 {
+        n * 2.0
+    }
+
+    test "double doubles" {
+        assert_eq(double(21.0), 42.0)
+    }
+
+    test "comparisons and arithmetic" {
+        let n: f64 = 5.0
+        assert(n >= 5.0 && n != 4.0)
+    }
+}

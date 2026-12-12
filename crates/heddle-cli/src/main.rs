@@ -35,7 +35,8 @@ fn main() -> ExitCode {
         Some("diff") => cmd_diff(&args[1..]),
         Some("build") => cmd_build(&args[1..]),
         Some("run") => cmd_run(&args[1..]),
-        Some("test" | "new" | "add") => {
+        Some("test") => cmd_test(&args[1..]),
+        Some("new" | "add") => {
             let command = args.first().map_or("", String::as_str);
             eprintln!("heddle: `{command}` is not implemented yet (see docs/PLAN.md)");
             ExitCode::from(NOT_IMPLEMENTED)
@@ -64,13 +65,16 @@ fn print_help() {
     println!("  run         execute a built project in the headless Scratch VM");
     println!("    --steps   runtime steps to execute (default 60)");
     println!("    --json    print the observed state as JSON");
+    println!("  test        compile only the `test` blocks and run them in the VM");
+    println!("    --steps   runtime steps to execute (default 60)");
     println!("  bench       compare optimised and unoptimised block counts");
     println!("  decompile   turn an .sb3 back into Heddle source");
     println!("    --out     write to a file instead of stdout");
     println!("  diff        compare two .sb3 projects structurally");
     println!();
     println!("planned:");
-    println!("  test        run the test suite against a real Scratch VM");
+    println!("  new         scaffold a project");
+    println!("  add         add a dependency");
 }
 
 fn cmd_build(args: &[String]) -> ExitCode {
@@ -93,7 +97,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         index += 1;
     }
 
-    let built = match build_project(&roots, optimize) {
+    let built = match build_project(&roots, optimize, false) {
         Ok(built) => built,
         Err(code) => return code,
     };
@@ -134,13 +138,16 @@ struct Built {
     blocks: usize,
     /// What the optimizer did.
     stats: Stats,
+    /// Names of the `test` blocks, in source order.
+    tests: Vec<String>,
 }
 
 /// Collects, analyses and compiles sources into a project without writing anything.
 ///
-/// Diagnostics are printed here so `build` and `run` report them identically; callers only
-/// decide what to do with a finished project or exit on the returned code.
-fn build_project(roots: &[String], optimize: bool) -> Result<Built, ExitCode> {
+/// Diagnostics are printed here so `build`, `run` and `test` report them identically;
+/// callers only decide what to do with a finished project or exit on the returned code.
+/// `test_mode` compiles only the `test` blocks and the assertion harness.
+fn build_project(roots: &[String], optimize: bool, test_mode: bool) -> Result<Built, ExitCode> {
     let files = match collect(roots) {
         Ok(files) => files,
         Err(message) => {
@@ -188,7 +195,14 @@ fn build_project(roots: &[String], optimize: bool) -> Result<Built, ExitCode> {
     }
 
     let parses: Vec<heddle_syntax::Parse> = sources.iter().map(|file| parse(&file.text)).collect();
-    let output = compile_with(&analysis.project, &parses, Options { optimize });
+    let output = compile_with(
+        &analysis.project,
+        &parses,
+        Options {
+            optimize,
+            test_mode,
+        },
+    );
 
     if !output.diagnostics.is_empty() {
         for diagnostic in &output.diagnostics {
@@ -214,6 +228,12 @@ fn build_project(roots: &[String], optimize: bool) -> Result<Built, ExitCode> {
         map_json: output.map.to_json(&map_files),
         blocks: output.blocks,
         stats: output.stats,
+        tests: analysis
+            .project
+            .tests
+            .iter()
+            .map(|test| test.name.clone())
+            .collect(),
     })
 }
 
@@ -313,7 +333,7 @@ fn project_bytes(path: &Path) -> Result<Vec<u8>, ExitCode> {
         return Err(ExitCode::FAILURE);
     };
 
-    let built = build_project(&[root.display().to_string()], true)?;
+    let built = build_project(&[root.display().to_string()], true, false)?;
     built.sb3.to_bytes().map_err(|error| {
         eprintln!("heddle: could not encode the project: {error}");
         ExitCode::FAILURE
@@ -339,6 +359,153 @@ fn print_trace(trace: &Trace) {
             "  position ({}, {}), direction {}",
             target.x, target.y, target.direction
         );
+    }
+}
+
+/// The outcome of a test run, derived from the VM trace.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TestReport {
+    /// Tests that ran and recorded no failure.
+    passed: Vec<String>,
+    /// Tests that ran but recorded at least one failed assertion.
+    failed: Vec<String>,
+    /// Tests declared in source that never started.
+    missed: Vec<String>,
+}
+
+/// Reads the harness lists out of a trace.
+///
+/// `expected` is the list of `test` block names the source declared. A test that never
+/// appears in `heddle_tests_run` is reported as missed, not passed, so a test that crashes
+/// or loops forever cannot pass silently.
+fn interpret_tests(expected: &[String], trace: &Trace) -> TestReport {
+    let stage = trace.targets.get("Stage [stage]");
+    let ran: std::collections::BTreeSet<String> = stage
+        .and_then(|target| target.lists.get("heddle_tests_run"))
+        .map(|names| names.iter().cloned().collect())
+        .unwrap_or_default();
+    let failed_names: std::collections::BTreeSet<String> = stage
+        .and_then(|target| target.lists.get("heddle_tests_failed"))
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    entry
+                        .split_once(": ")
+                        .map_or_else(|| entry.clone(), |(name, _)| name.to_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut report = TestReport::default();
+    for name in expected {
+        if !ran.contains(name) {
+            report.missed.push(name.clone());
+        } else if failed_names.contains(name) {
+            report.failed.push(name.clone());
+        } else {
+            report.passed.push(name.clone());
+        }
+    }
+    report
+}
+
+/// Command `test`: compile only the `test` blocks and run them in the headless VM.
+fn cmd_test(args: &[String]) -> ExitCode {
+    let mut steps = heddle_vmt::DEFAULT_STEPS;
+    let mut roots: Vec<String> = Vec::new();
+    let mut index = 0;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--steps" | "-n" => match args.get(index + 1).map(|value| value.parse::<u32>()) {
+                Some(Ok(parsed)) => {
+                    steps = parsed;
+                    index += 1;
+                }
+                Some(Err(_)) => {
+                    eprintln!("heddle: --steps expects a whole number of runtime steps");
+                    return ExitCode::FAILURE;
+                }
+                None => {
+                    eprintln!("heddle: --steps expects a value");
+                    return ExitCode::FAILURE;
+                }
+            },
+            other if !other.starts_with('-') => roots.push(other.to_owned()),
+            other => {
+                eprintln!("heddle: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+        index += 1;
+    }
+
+    if roots.is_empty() {
+        eprintln!("usage: heddle test <path...> [--steps N]");
+        return ExitCode::FAILURE;
+    }
+
+    let built = match build_project(&roots, true, true) {
+        Ok(built) => built,
+        Err(code) => return code,
+    };
+
+    if built.tests.is_empty() {
+        println!("no tests found");
+        return ExitCode::SUCCESS;
+    }
+
+    let bytes = match built.sb3.to_bytes() {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("heddle: could not encode the project: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let trace = match heddle_vmt::run(&bytes, steps) {
+        Ok(trace) => trace,
+        Err(error) => {
+            eprintln!("heddle: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let report = interpret_tests(&built.tests, &trace);
+    for name in &report.passed {
+        println!("  ok    {name}");
+    }
+    for name in &report.failed {
+        println!("  FAIL  {name}");
+    }
+    for name in &report.missed {
+        println!("  MISS  {name} (did not run)");
+    }
+    if let Some(entries) = trace
+        .targets
+        .get("Stage [stage]")
+        .and_then(|stage| stage.lists.get("heddle_tests_failed"))
+    {
+        for entry in entries {
+            println!("        {entry}");
+        }
+    }
+
+    println!(
+        "ran {} of {}: {} passed, {} failed, {} missed",
+        report.passed.len() + report.failed.len(),
+        built.tests.len(),
+        report.passed.len(),
+        report.failed.len(),
+        report.missed.len()
+    );
+
+    if report.failed.is_empty() && report.missed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -407,8 +574,22 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 
         let parses: Vec<heddle_syntax::Parse> =
             sources.iter().map(|file| parse(&file.text)).collect();
-        let optimised = compile_with(&analysis.project, &parses, Options { optimize: true });
-        let raw = compile_with(&analysis.project, &parses, Options { optimize: false });
+        let optimised = compile_with(
+            &analysis.project,
+            &parses,
+            Options {
+                optimize: true,
+                test_mode: false,
+            },
+        );
+        let raw = compile_with(
+            &analysis.project,
+            &parses,
+            Options {
+                optimize: false,
+                test_mode: false,
+            },
+        );
         if !optimised.diagnostics.is_empty() {
             eprintln!("heddle: {root}: code generation failed");
             return ExitCode::FAILURE;
@@ -701,4 +882,65 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
         println!("{} file(s) already formatted", files.len());
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interpret_tests;
+    use heddle_vmt::{TargetTrace, Trace};
+    use std::collections::BTreeMap;
+
+    fn stage(run: &[&str], failed: &[&str]) -> Trace {
+        let mut lists = BTreeMap::new();
+        lists.insert(
+            "heddle_tests_run".to_owned(),
+            run.iter().map(|name| (*name).to_owned()).collect(),
+        );
+        lists.insert(
+            "heddle_tests_failed".to_owned(),
+            failed.iter().map(|name| (*name).to_owned()).collect(),
+        );
+        let target = TargetTrace {
+            variables: BTreeMap::new(),
+            lists,
+            x: 0.0,
+            y: 0.0,
+            direction: 90.0,
+        };
+        let mut targets = BTreeMap::new();
+        targets.insert("Stage [stage]".to_owned(), target);
+        Trace { targets }
+    }
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn interpret_reports_pass_fail_and_missed() {
+        let expected = names(&["a", "b", "c"]);
+        let trace = stage(&["a", "b"], &["b: assert_eq failed"]);
+        let report = interpret_tests(&expected, &trace);
+        assert_eq!(report.passed, names(&["a"]));
+        assert_eq!(report.failed, names(&["b"]));
+        assert_eq!(report.missed, names(&["c"]));
+    }
+
+    #[test]
+    fn interpret_passes_when_nothing_is_logged() {
+        let expected = names(&["only"]);
+        let report = interpret_tests(&expected, &stage(&["only"], &[]));
+        assert_eq!(report.passed, expected);
+        assert!(report.failed.is_empty());
+        assert!(report.missed.is_empty());
+    }
+
+    #[test]
+    fn interpret_treats_an_empty_trace_as_missed() {
+        let expected = names(&["x"]);
+        let report = interpret_tests(&expected, &Trace::default());
+        assert_eq!(report.missed, expected);
+        assert!(report.passed.is_empty());
+        assert!(report.failed.is_empty());
+    }
 }

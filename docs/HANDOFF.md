@@ -1,6 +1,6 @@
 # Session handoff
 
-Last updated: 2026-12-12 (evening, Europe/London).
+Last updated: 2026-12-13 (Europe/London).
 
 This file is the resume point. It records what is true right now, what was verified how,
 and what to do next. Keep it short enough to read first and specific enough to act on.
@@ -23,11 +23,12 @@ heddle check std examples     # resolves modules/imports/types, reports spans
 heddle fmt [--check] std      # canonical formatting, idempotent
 heddle build examples --out dist/hello.sb3
 heddle run dist/hello.sb3 --steps 30      # headless trace: variables, lists, position
+heddle test tests/fixtures/pass           # compile + run `test` blocks in the real VM
 heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 123 tests: 37 syntax, 23 hir, 36 codegen, 13 sb3, 7 vmt, 7 driver.
+- 135 tests: 40 syntax, 26 hir, 39 codegen, 3 cli, 13 sb3, 7 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -35,7 +36,8 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ## CI
 
 - Pipeline: `.github/workflows/ci.yml` (rustfmt, clippy, test matrix linux/macos/windows
-  plus MSRV 1.85, e2e build + determinism + real VM, rustdoc, weekly schedule).
+  plus MSRV 1.85, e2e build + determinism + real VM + `heddle test` (pass fixture green,
+  fail fixture non-zero), rustdoc, weekly schedule).
 - Release: `.github/workflows/release.yml` on `v*` tags.
 - First run [49005316721](https://github.com/NobleChicken97/heddle/actions/runs/49005316721)
   was 7/8 green: every job passed except `test (ubuntu-latest, 1.85)`.
@@ -54,6 +56,18 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **`heddle test`**: a `test "name" { ... }` block (contextual keyword, so `test` stays a
+  usable name) inside a `sprite` or `stage`, with `assert(cond)`, `assert_eq(a, b)` and
+  `assert_ne(a, b)`. `Options { test_mode }` compiles only the tests: each becomes a
+  green-flag script that appends its name to the global `heddle_tests_run` list and its
+  failures to `heddle_tests_failed` (stage globals, deliberately outside the `__heddle_`
+  temporary prefix so the headless trace reports them). `heddle test` builds that project,
+  runs it through `heddle-vmt`, and reports `ok / FAIL / MISS` per test; a declared test
+  that never started is a *miss*, not a pass, so a crashed or looping test cannot pass
+  silently. `tests/fixtures/pass` is green and `tests/fixtures/fail` exits non-zero in CI.
+  Limits for v1: tests must be inside a sprite/stage (a top-level `test` is diagnosed),
+  assertions must sit directly in the test body (not in a called function), and the run is
+  a fixed step count (`--steps`, default 60), so tests should be synchronous.
 - Optimizer step 1 in `heddle-codegen` (the `heddle-opt` crate is still empty):
   constant folding over arithmetic, comparisons, logical operators and text joins;
   algebraic identities (`x+0`, `x*1`, `x/1`, `x-0`); constant-branch elimination.
@@ -105,28 +119,30 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **`heddle test`**: a `test` block in source and a runner over `heddle-vmt`, so assertions
-   live with the code instead of in probe scripts.
-2. **Loop-invariant hoisting: deferred to MIR.** A design review of the direct-CST emitter
+1. **Loop-invariant hoisting: deferred to MIR.** A design review of the direct-CST emitter
    found a two-phase identity problem (names must be analysed before scopes exist, ids
    substituted after) and a blunt purity rule that would reject most real loops. A narrow
    v1 is possible, but a silent miscompile is the wrong trade before `heddle-ir` has a
    def-use graph. Record an ADR when it lands.
-3. The inliner should consume `Effects` next (today it uses a syntax scan for `return`).
-4. Decompiler round 2: preserve struct-of-arrays structure instead of flattening to scalar
+2. The inliner should consume `Effects` next (today it uses a syntax scan for `return`).
+3. Decompiler round 2: preserve struct-of-arrays structure instead of flattening to scalar
    lists; block-level `heddle diff` already exists.
+4. `heddle test` follow-ups: allow `assert*` inside procedures a test calls (carry the test
+   name through the call), and let a test declare its own expected steps instead of a fixed
+   `--steps`.
 
 ## Known gaps
 
 - Transformations still live in the emitter; there is no MIR rewrite pass yet.
 - Hoisting deferred (see above); no dead-variable elimination.
-- No `heddle test` yet (`heddle run` exists).
+- `heddle test`: tests live inside a sprite/stage, assertions must be directly in the test
+  body, and the run uses a fixed step count (tests should be synchronous).
 - Structs: chained field access (`a.b.c`), struct params/returns, and sprite-level
   `var v: Vec2` bindings are diagnosed rather than lowered.
 - Packed lists: `delete_at` and `contains` are diagnosed; nested struct fields fall back
   to numbers.
 - Module-level functions are copied into every sprite.
-- No decompiler, no `heddle test`/`run`, no LSP, no package manager, no MCP.
+- No LSP, no package manager, no MCP.
 - `axis()` and a few `BUILTINS` names still have no lowering.
 - Custom-block name collisions across modules are not handled.
 

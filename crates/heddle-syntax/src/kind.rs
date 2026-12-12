@@ -65,7 +65,7 @@ define_kinds! {
     // Items.
     File, Item, ModuleDecl, UseDecl, StructDef, StructFieldList, StructField,
     EnumDef, EnumVariantList, EnumVariant, FnDef, ParamList, Param, TypeRef,
-    Path, VarDecl, GlobalDecl, CostumeDecl, HandlerDef, SpriteDef, StageDef,
+    Path, VarDecl, GlobalDecl, CostumeDecl, HandlerDef, SpriteDef, StageDef, TestDef,
 
     // Statements.
     Block, LetStmt, ReturnStmt, ExprStmt, AssignStmt,

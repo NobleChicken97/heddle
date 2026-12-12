@@ -10,7 +10,8 @@ You write typed Heddle source. Heddle emits smaller, faster `.sb3` than hand-bui
 blocks, and it can prove it — every optimization is measured against a real Scratch VM,
 and every build is byte-for-byte reproducible.
 
-> **Status: M3 — code generation.** Lexer, parser, and canonical formatter (M1), module
+> **Status: M3 — code generation, plus a headless runner and source-level tests.**
+> Lexer, parser, and canonical formatter (M1), module
 > import plus type resolution (M2), and a working `.sb3` pipeline (M3) are in. `heddle
 > check` resolves modules, imports, declared types, and names across files; `heddle fmt`
 > rewrites source canonically; `heddle build` emits a Scratch project that runs in the
@@ -23,9 +24,10 @@ and every build is byte-for-byte reproducible.
 > each function's inferred effects (`pure / yield / mutate / volatile / spawn`). `heddle
 > decompile` turns an `.sb3` back into Heddle source, including procedures and return
 > values, and every example round-trips through build → decompile → build with a
-> differential VM check. `heddle diff` compares two projects structurally. The block-graph
-> optimizer and `heddle run` are next. See [`docs/PLAN.md`](docs/PLAN.md) for the phase
-> gates.
+> differential VM check. `heddle diff` compares two projects structurally. `heddle run`
+> executes a project headlessly through the real VM, and `heddle test` compiles `test`
+> blocks and runs their assertions there. The block-graph optimizer is next. See
+> [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why
 
@@ -59,6 +61,7 @@ crates/
   heddle-vmt       headless scratch-vm harness
   heddle-mcp       MCP server
 std/               the standard library, written in Heddle
+tests/fixtures/    source-level tests run by `heddle test`
 docs/              plan, RFCs, decision records
 ```
 
@@ -76,6 +79,7 @@ cargo test --workspace
 cargo run -p heddle-cli -- --version
 cargo run -p heddle-cli -- check std examples
 cargo run -p heddle-cli -- build examples --out dist/hello.sb3
+cargo run -p heddle-cli -- test tests/fixtures/pass
 ```
 
 `heddle build` writes the project and a source map beside it

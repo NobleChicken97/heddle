@@ -80,11 +80,18 @@ pub struct Output {
 pub struct Options {
     /// Fold constants, apply algebraic identities, and drop constant branches.
     pub optimize: bool,
+    /// Emit the `test` blocks (with the assertion harness) and nothing else.
+    ///
+    /// A normal build ignores `test` blocks; `heddle test` uses this to run only the tests.
+    pub test_mode: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { optimize: true }
+        Self {
+            optimize: true,
+            test_mode: false,
+        }
     }
 }
 
@@ -148,6 +155,10 @@ pub fn compile_with(
         sprite_targets: Vec::new(),
         fn_defs: BTreeMap::new(),
         inlining: Vec::new(),
+        test_mode: options.test_mode,
+        in_test: None,
+        test_run: None,
+        test_log: None,
     };
     compiler.run();
 
@@ -470,6 +481,10 @@ struct Compiler<'a> {
     sprite_targets: Vec<usize>,
     fn_defs: BTreeMap<String, (usize, SyntaxNode)>,
     inlining: Vec<String>,
+    test_mode: bool,
+    in_test: Option<String>,
+    test_run: Option<ListInfo>,
+    test_log: Option<ListInfo>,
 }
 
 impl Compiler<'_> {
@@ -477,6 +492,9 @@ impl Compiler<'_> {
         self.create_targets();
         self.collect_variables();
         self.collect_global_lists();
+        if self.test_mode {
+            self.install_test_harness();
+        }
         self.emit_scripts();
         if self.optimize {
             self.prune_uncalled_procedures();
@@ -657,8 +675,16 @@ impl Compiler<'_> {
             self.emit_function(file, function, &mut y);
         }
 
+        if self.test_mode {
+            for item in node.children() {
+                if item.kind() == SyntaxKind::TestDef {
+                    self.emit_test_script(file, &item, &mut y);
+                }
+            }
+        }
+
         for item in node.children() {
-            if item.kind() != SyntaxKind::HandlerDef {
+            if self.test_mode || item.kind() != SyntaxKind::HandlerDef {
                 continue;
             }
             let Some((opcode, inputs, fields)) = self.hat_for(file, &item) else {
@@ -1671,6 +1697,11 @@ impl Compiler<'_> {
         let args = call_args(call);
         let mut inputs = BTreeMap::new();
         let mut fields = BTreeMap::new();
+
+        if matches!(callee, "assert" | "assert_eq" | "assert_ne") {
+            self.emit_assertion(file, call, callee, chain);
+            return;
+        }
 
         if let Some(sig) = self.fns.get(callee).cloned() {
             if self.try_inline(file, call, callee, &sig, chain) {
@@ -2853,6 +2884,166 @@ impl Compiler<'_> {
         }
     }
 
+    // ---- tests ----------------------------------------------------------------
+
+    /// Number of `test` blocks across every source file.
+    fn test_count(&self) -> usize {
+        self.files
+            .iter()
+            .map(|parsed| {
+                parsed
+                    .syntax()
+                    .descendants()
+                    .filter(|node| node.kind() == SyntaxKind::TestDef)
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Creates the two stage lists a test run writes to.
+    ///
+    /// `heddle_tests_run` records which tests started; `heddle_tests_failed` records each
+    /// failed assertion. They are globals on the stage so any sprite's test can append to
+    /// them. The names avoid the `__heddle_` temporary prefix on purpose: the headless trace
+    /// filters that prefix, and the runner has to read these back.
+    fn install_test_harness(&mut self) {
+        if self.test_count() == 0 {
+            return;
+        }
+        let run_id = format!("l{}", hash_hex("Stage:heddle_tests_run"));
+        let failed_id = format!("l{}", hash_hex("Stage:heddle_tests_failed"));
+        if let Some(stage) = self.targets.first_mut() {
+            stage
+                .lists
+                .insert(run_id.clone(), ("heddle_tests_run".to_owned(), Vec::new()));
+            stage.lists.insert(
+                failed_id.clone(),
+                ("heddle_tests_failed".to_owned(), Vec::new()),
+            );
+        }
+        self.test_run = Some(ListInfo::scalar(
+            "heddle_tests_run".to_owned(),
+            run_id,
+            ValTy::Text,
+        ));
+        self.test_log = Some(ListInfo::scalar(
+            "heddle_tests_failed".to_owned(),
+            failed_id,
+            ValTy::Text,
+        ));
+    }
+
+    /// Emits one `test` block as a green-flag script.
+    fn emit_test_script(&mut self, file: usize, node: &SyntaxNode, y: &mut i64) {
+        let Some(name) = test_name(node) else {
+            self.report(file, node, "a test block needs a name string");
+            return;
+        };
+        self.set_span(node);
+        let hat = Block::hat("event_whenflagclicked", 0, *y);
+        let hat_id = self.push_block(hat);
+        *y += 200;
+
+        let mut chain = Chain {
+            first: Some(hat_id.clone()),
+            last: Some(hat_id),
+        };
+
+        // Record that the test started, so one that never finishes is still visible.
+        if let Some(run) = self.test_run.clone() {
+            let mut add = Block::new("data_addtolist");
+            add.fields
+                .insert("LIST".to_owned(), json!([run.name, run.id]));
+            add.inputs.insert("ITEM".to_owned(), input::text(&name));
+            self.push(&mut chain, add);
+        }
+
+        self.in_test = Some(name);
+        if let Some(body) = node
+            .children()
+            .find(|child| child.kind() == SyntaxKind::Block)
+        {
+            self.emit_statements(file, &body, &mut chain, None);
+        }
+        self.in_test = None;
+    }
+
+    /// Emits an `assert`/`assert_eq`/`assert_ne` statement as a failure-only check.
+    fn emit_assertion(&mut self, file: usize, call: &SyntaxNode, callee: &str, chain: &mut Chain) {
+        let Some(name) = self.in_test.clone() else {
+            self.report(file, call, "assertions are only valid inside a test block");
+            return;
+        };
+        let args = call_args(call);
+        let fail_condition = match callee {
+            "assert" => {
+                let Some(argument) = args.first() else {
+                    self.report(file, call, "`assert` needs a condition");
+                    return;
+                };
+                let condition = self.lower_value(file, argument);
+                let mut not = Block::new("operator_not");
+                not.inputs.insert("OPERAND".to_owned(), condition.input);
+                let id = self.push_block(not);
+                input::block(&id)
+            }
+            "assert_eq" | "assert_ne" => {
+                let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
+                    self.report(file, call, format!("`{callee}` needs two arguments"));
+                    return;
+                };
+                let left = self.lower_value(file, left);
+                let right = self.lower_value(file, right);
+                let mut equals = Block::new("operator_equals");
+                equals.inputs.insert("OPERAND1".to_owned(), left.input);
+                equals.inputs.insert("OPERAND2".to_owned(), right.input);
+                let equals_id = self.push_block(equals);
+                if callee == "assert_eq" {
+                    let mut not = Block::new("operator_not");
+                    not.inputs
+                        .insert("OPERAND".to_owned(), input::block(&equals_id));
+                    let id = self.push_block(not);
+                    input::block(&id)
+                } else {
+                    input::block(&equals_id)
+                }
+            }
+            _ => return,
+        };
+
+        self.emit_test_failure(chain, fail_condition, &format!("{name}: {callee} failed"));
+    }
+
+    /// Emits `if <condition> { add_to(heddle_tests_failed, message) }`.
+    fn emit_test_failure(&mut self, chain: &mut Chain, condition: Value, message: &str) {
+        let Some(log) = self.test_log.clone() else {
+            return;
+        };
+
+        let mut block = Block::new("control_if");
+        block.inputs.insert("CONDITION".to_owned(), condition);
+        let if_id = self.push(chain, block);
+
+        let mut inner = Chain {
+            first: None,
+            last: None,
+        };
+        let mut add = Block::new("data_addtolist");
+        add.fields
+            .insert("LIST".to_owned(), json!([log.name, log.id]));
+        add.inputs.insert("ITEM".to_owned(), input::text(message));
+        self.push(&mut inner, add);
+
+        if let Some(first) = inner.first {
+            if let Some(target) = self.targets.get_mut(self.active) {
+                if let Some(entry) = target.blocks.get_mut(&first) {
+                    entry.parent = Some(if_id.clone());
+                }
+            }
+            self.set_input(&if_id, "SUBSTACK", input::substack(&first));
+        }
+    }
+
     /// Reads `list<Struct>` and returns the struct's fields as columns.
     fn list_struct_element(&self, node: &SyntaxNode) -> Option<Vec<(String, ValTy)>> {
         let type_ref = node
@@ -3298,6 +3489,13 @@ fn direct_token(node: &SyntaxNode, kind: SyntaxKind) -> Option<heddle_syntax::Sy
         .find(|token| token.kind() == kind)
 }
 
+fn test_name(node: &SyntaxNode) -> Option<String> {
+    node.children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == SyntaxKind::Str)
+        .map(|token| unquote(token.text()))
+}
+
 fn unquote(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
@@ -3430,7 +3628,29 @@ mod tests {
             path: "main.hd",
             text: src,
         }]);
-        compile_with(&analysis.project, &[parse(src)], Options { optimize })
+        compile_with(
+            &analysis.project,
+            &[parse(src)],
+            Options {
+                optimize,
+                test_mode: false,
+            },
+        )
+    }
+
+    fn build_in_test_mode(src: &str) -> super::Output {
+        let analysis = analyze(&[Source {
+            path: "main.hd",
+            text: src,
+        }]);
+        compile_with(
+            &analysis.project,
+            &[parse(src)],
+            Options {
+                optimize: true,
+                test_mode: true,
+            },
+        )
     }
 
     fn build(src: &str) -> super::Output {
@@ -4017,7 +4237,10 @@ mod tests {
         let rebuilt = compile_with(
             &analysis.project,
             &[parse(&decompiled.source)],
-            Options { optimize: true },
+            Options {
+                optimize: true,
+                test_mode: false,
+            },
         );
         assert!(rebuilt.ok(), "{:?}", rebuilt.diagnostics);
     }
@@ -4078,6 +4301,86 @@ mod tests {
         assert!(
             blocks.values().any(|block| block.opcode == "operator_add"),
             "unoptimised output must keep the add"
+        );
+    }
+
+    fn stage_lists(out: &super::Output) -> Vec<String> {
+        out.sb3.project.targets[0]
+            .lists
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_normal_build_ignores_test_blocks() {
+        let src = "sprite Cat { test \"works\" { assert(true) } when flag { say(1.0) } }";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        assert!(
+            stage_lists(&out).is_empty(),
+            "a normal build must not install the test harness"
+        );
+        // Only the `when flag` handler is a green-flag script; the test is not emitted.
+        let hats = sprite_blocks(&out)
+            .values()
+            .filter(|block| block.opcode == "event_whenflagclicked")
+            .count();
+        assert_eq!(hats, 1);
+    }
+
+    #[test]
+    fn test_mode_emits_the_harness_and_runs_only_tests() {
+        let src = "sprite Cat { test \"works\" { assert_eq(1 + 1, 2) } when flag { forever { say(1.0) } } }";
+        let out = build_in_test_mode(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        let lists = stage_lists(&out);
+        assert!(lists.contains(&"heddle_tests_run".to_owned()), "{lists:?}");
+        assert!(
+            lists.contains(&"heddle_tests_failed".to_owned()),
+            "{lists:?}"
+        );
+
+        let blocks = sprite_blocks(&out);
+        assert_eq!(
+            blocks
+                .values()
+                .filter(|block| block.opcode == "event_whenflagclicked")
+                .count(),
+            1,
+            "the test is the only green-flag script"
+        );
+        assert!(
+            !blocks
+                .values()
+                .any(|block| block.opcode == "control_forever"),
+            "test mode must not emit ordinary handlers"
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "operator_equals")
+        );
+        assert!(blocks.values().any(|block| block.opcode == "operator_not"));
+        assert!(blocks.values().any(|block| block.opcode == "control_if"));
+        let appends = blocks
+            .values()
+            .filter(|block| block.opcode == "data_addtolist")
+            .count();
+        assert!(appends >= 2, "expected a run marker and a failure log");
+    }
+
+    #[test]
+    fn an_assert_outside_a_test_is_a_diagnostic() {
+        let out = build("sprite Cat { when flag { assert(true) } }");
+        assert!(!out.ok());
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("only valid inside a test")),
+            "{:?}",
+            out.diagnostics
         );
     }
 }

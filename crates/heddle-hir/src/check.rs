@@ -64,6 +64,13 @@ pub(crate) fn check_bodies(
                                 Checker::new(project, module_index, file, diagnostics);
                             checker.check_handler(&child, &vars);
                         }
+                        K::TestDef => {
+                            // A test body is a block with the sprite's variables in scope,
+                            // exactly like a handler body.
+                            let mut checker =
+                                Checker::new(project, module_index, file, diagnostics);
+                            checker.check_handler(&child, &vars);
+                        }
                         K::VarDecl => {
                             let mut checker =
                                 Checker::new(project, module_index, file, diagnostics);
@@ -667,6 +674,19 @@ impl<'a> Checker<'a> {
             }
             "clear_list" => {
                 self.list_element_of(arguments.first());
+                Some(Ty::Unit)
+            }
+            "assert" => {
+                if let Some(argument) = arguments.first() {
+                    let ty = self.expr_ty(argument, Some(&Ty::Bool));
+                    self.require_bool(span_of(argument), &ty);
+                }
+                Some(Ty::Unit)
+            }
+            "assert_eq" | "assert_ne" => {
+                for argument in arguments {
+                    self.expr_ty(argument, None);
+                }
                 Some(Ty::Unit)
             }
             _ => None,

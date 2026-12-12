@@ -160,6 +160,7 @@ fn starts_line(kind: SyntaxKind) -> bool {
             | SyntaxKind::VarDecl
             | SyntaxKind::CostumeDecl
             | SyntaxKind::HandlerDef
+            | SyntaxKind::TestDef
             | SyntaxKind::LetStmt
             | SyntaxKind::ReturnStmt
             | SyntaxKind::ExprStmt
@@ -291,6 +292,7 @@ mod tests {
             "if a<b{1}else if a>b{-1}else{0}",
             "fn f(){for i in 0..10{f(i)}while ok(){step()}repeat 3{tick()}}",
             "fn f(){let x=[1,2,3]}",
+            "sprite Cat{test \"works\"{assert(1+1==2)}}",
             "// only a comment\n",
             "fn broken( { }",
         ]
@@ -332,6 +334,15 @@ mod tests {
     #[test]
     fn expands_a_compact_function() {
         assert_eq!(format("fn f(){1+2}"), "fn f() {\n    1 + 2\n}\n");
+    }
+
+    #[test]
+    fn formats_a_test_block_on_its_own_lines() {
+        let out = format("sprite Cat{test \"works\"{assert(1+1==2)}}");
+        assert_eq!(
+            out,
+            "sprite Cat {\n    test \"works\" {\n        assert(1 + 1 == 2)\n    }\n}\n"
+        );
     }
 
     #[test]
