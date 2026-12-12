@@ -41,7 +41,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   `unbounded_shifts` API, so it does not build on 1.85. Fix in the same session:
   `zip = { default-features = false, features = ["deflate"] }`. We only emit Deflated
   entries. This also drops bzip2, lzma, zstd and aes from the build.
-- The re-run for the head commit is the first thing to check on resume.
+- Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
+  for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
+  the real-VM e2e job.
+- Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
+  action majors to v5 when convenient; the warning is not a failure.
 
 ## Next slice (planned)
 
