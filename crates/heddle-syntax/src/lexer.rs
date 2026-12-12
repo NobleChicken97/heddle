@@ -79,8 +79,8 @@ impl Lexer<'_> {
         while let Some(c) = self.peek() {
             let start = self.pos;
 
-            if c.is_whitespace() {
-                self.eat_while(char::is_whitespace);
+            if c.is_whitespace() || c == '\u{feff}' {
+                self.eat_while(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
                 self.emit(TokenKind::Whitespace, start);
             } else if c == '/' && self.peek_at(1) == Some('/') {
                 self.eat_line_comment();
@@ -329,6 +329,30 @@ mod tests {
     fn empty_input_is_just_eof() {
         assert_eq!(kinds(""), vec![TokenKind::Eof]);
         assert_eq!(kinds("   \n\t "), vec![TokenKind::Eof]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_whitespace() {
+        let lexed = lex("\u{feff}fn f() {}");
+        assert!(lexed.errors.is_empty(), "{:?}", lexed.errors);
+        assert_eq!(lexed.tokens[0].kind, TokenKind::Whitespace);
+        assert_eq!(
+            lexed
+                .tokens
+                .iter()
+                .filter(|token| !token.kind.is_trivia())
+                .map(|token| token.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                TokenKind::Fn,
+                TokenKind::Ident,
+                TokenKind::LParen,
+                TokenKind::RParen,
+                TokenKind::LBrace,
+                TokenKind::RBrace,
+                TokenKind::Eof,
+            ]
+        );
     }
 
     #[test]

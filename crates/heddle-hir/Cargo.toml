@@ -6,9 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Heddle semantic analysis: name resolution, type inference, effects."
+description = "Heddle name resolution, type and effect inference."
 
 [dependencies]
+heddle-syntax = { path = "../heddle-syntax" }
 
 [lints]
 workspace = true

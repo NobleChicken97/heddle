@@ -25,6 +25,7 @@ name = "heddle-cli"
 version = "0.1.0"
 dependencies = [
  "heddle-driver",
+ "heddle-hir",
  "heddle-syntax",
 ]
 
@@ -42,6 +43,9 @@ dependencies = [
 [[package]]
 name = "heddle-hir"
 version = "0.1.0"
+dependencies = [
+ "heddle-syntax",
+]
 
 [[package]]
 name = "heddle-ir"

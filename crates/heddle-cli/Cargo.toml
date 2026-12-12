@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 heddle-driver = { path = "../heddle-driver" }
+heddle-hir = { path = "../heddle-hir" }
 heddle-syntax = { path = "../heddle-syntax" }
 
 [lints]

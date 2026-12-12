@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use heddle_driver::{LineIndex, SourceFile, collect_sources, formatted};
-use heddle_syntax::parse;
+use heddle_hir::{Source as HirSource, analyze};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -88,32 +88,48 @@ fn cmd_check(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let mut errors = 0_usize;
+    let mut sources_files = Vec::with_capacity(files.len());
     for path in &files {
-        let file = match SourceFile::read(path) {
-            Ok(file) => file,
+        match SourceFile::read(path) {
+            Ok(file) => sources_files.push(file),
             Err(error) => {
                 eprintln!("{}: {error}", path.display());
-                errors += 1;
-                continue;
+                return ExitCode::FAILURE;
             }
-        };
-
-        let parsed = parse(&file.text);
-        let index = LineIndex::new(&file.text);
-        for error in parsed.errors() {
-            let (line, column) = index.line_col(&file.text, error.span.start());
-            println!(
-                "{}:{line}:{column}: error: {}",
-                file.path.display(),
-                error.message
-            );
-            errors += 1;
         }
     }
 
+    let sources: Vec<HirSource<'_>> = sources_files
+        .iter()
+        .map(|file| HirSource {
+            path: file.path.to_str().unwrap_or(""),
+            text: &file.text,
+        })
+        .collect();
+
+    let analysis = analyze(&sources);
+    let mut errors = 0_usize;
+
+    for diagnostic in &analysis.diagnostics {
+        let Some(file) = sources_files.get(diagnostic.file) else {
+            continue;
+        };
+        let index = LineIndex::new(&file.text);
+        let (line, column) = index.line_col(&file.text, diagnostic.span.start());
+        println!(
+            "{}:{line}:{column}: error: {}",
+            file.path.display(),
+            diagnostic.message
+        );
+        errors += 1;
+    }
+
     if errors == 0 {
-        println!("checked {} file(s): no errors", files.len());
+        println!(
+            "checked {} file(s) across {} module(s): no errors",
+            files.len(),
+            analysis.project.modules.len()
+        );
         ExitCode::SUCCESS
     } else {
         eprintln!("{errors} error(s) across {} file(s)", files.len());
