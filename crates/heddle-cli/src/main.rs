@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use heddle_codegen::{Options, compile_with};
 use heddle_driver::{LineIndex, SourceFile, collect_sources, formatted};
 use heddle_hir::{Source as HirSource, analyze};
-use heddle_sb3::decompile_bytes;
+use heddle_sb3::{Sb3, decompile_bytes, diff_projects};
 use heddle_syntax::parse;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -31,8 +31,9 @@ fn main() -> ExitCode {
         Some("fmt") => cmd_fmt(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
         Some("decompile") => cmd_decompile(&args[1..]),
+        Some("diff") => cmd_diff(&args[1..]),
         Some("build") => cmd_build(&args[1..]),
-        Some("test" | "diff" | "new" | "add") => {
+        Some("test" | "new" | "add") => {
             let command = args.first().map_or("", String::as_str);
             eprintln!("heddle: `{command}` is not implemented yet (see docs/PLAN.md)");
             ExitCode::from(NOT_IMPLEMENTED)
@@ -60,10 +61,10 @@ fn print_help() {
     println!("  bench       compare optimised and unoptimised block counts");
     println!("  decompile   turn an .sb3 back into Heddle source");
     println!("    --out     write to a file instead of stdout");
+    println!("  diff        compare two .sb3 projects structurally");
     println!();
     println!("planned:");
     println!("  test        run the test suite against a real Scratch VM");
-    println!("  diff        block-level diff of two projects");
 }
 
 fn cmd_build(args: &[String]) -> ExitCode {
@@ -344,6 +345,46 @@ fn cmd_decompile(args: &[String]) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+fn read_project(path: &str) -> Result<Sb3, ExitCode> {
+    let bytes = fs::read(path).map_err(|error| {
+        eprintln!("{path}: {error}");
+        ExitCode::FAILURE
+    })?;
+    Sb3::from_bytes(&bytes).map_err(|error| {
+        eprintln!("{path}: {error}");
+        ExitCode::FAILURE
+    })
+}
+
+fn cmd_diff(args: &[String]) -> ExitCode {
+    let files: Vec<&String> = args.iter().filter(|arg| !arg.starts_with("--")).collect();
+    if files.len() != 2 {
+        eprintln!("usage: heddle diff <a.sb3> <b.sb3>");
+        return ExitCode::FAILURE;
+    }
+
+    let left = match read_project(files[0]) {
+        Ok(project) => project,
+        Err(code) => return code,
+    };
+    let right = match read_project(files[1]) {
+        Ok(project) => project,
+        Err(code) => return code,
+    };
+
+    let changes = diff_projects(&left.project, &right.project);
+    if changes.is_empty() {
+        println!("no structural differences");
+        return ExitCode::SUCCESS;
+    }
+
+    for change in &changes {
+        println!("{}", change.render());
+    }
+    eprintln!("{} difference(s)", changes.len());
+    ExitCode::FAILURE
 }
 
 fn collect(args: &[String]) -> Result<Vec<PathBuf>, String> {
