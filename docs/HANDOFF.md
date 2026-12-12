@@ -26,7 +26,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 111 tests: 37 syntax, 20 hir, 34 codegen, 13 sb3, 7 driver.
+- 113 tests: 37 syntax, 20 hir, 36 codegen, 13 sb3, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -84,6 +84,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - `heddle diff <a.sb3> <b.sb3>`: structural diff of targets, variables, lists, costumes and
   opcode multisets, with a diff-like exit code. CI proves identical builds match and
   optimised/raw builds differ.
+- **Optimizer step 2**: statement calls to unit, non-warp, non-recursive functions with no
+  `return` are inlined (arguments bound once into fresh variables), then any procedure
+  definition with no remaining call is pruned with its prototype and body. Corpus: 119 to
+  108 blocks (9.2%). Warp and returning functions are deliberately excluded. ADR-0005.
 - Two latent typing bugs the round-trip exposed: `!x` was marked numeric, so `!a && b`
   reported a non-boolean operand; and sprite variables were not in a typed handler scope,
   so `var b: bool` read as a number. `emit_body` now builds a scope of globals and sprite

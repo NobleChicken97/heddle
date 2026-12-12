@@ -18,12 +18,12 @@ and every build is byte-for-byte reproducible.
 > field, struct-of-arrays lists (`list<Vec2>` becomes one Scratch list per field), lists
 > with zero-based indexing, string joins and letter access, value-returning functions,
 > and a source map beside every build. The emitter also folds constants, applies algebraic
-> identities, and removes constant branches; `heddle bench` reports the block reduction.
-> `heddle decompile` turns an `.sb3` back into Heddle source, including procedures and
-> return values, and every example round-trips through build → decompile → build with a
-> differential VM check. `heddle diff` compares two projects structurally. The block-graph
-> optimizer and `heddle run` are next. See [`docs/PLAN.md`](docs/PLAN.md) for the phase
-> gates.
+> identities, removes constant branches, inlines small procedures and drops definitions
+> nothing calls; `heddle bench` reports the block reduction. `heddle decompile` turns an
+> `.sb3` back into Heddle source, including procedures and return values, and every example
+> round-trips through build → decompile → build with a differential VM check. `heddle diff`
+> compares two projects structurally. The block-graph optimizer and `heddle run` are next.
+> See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why
 
