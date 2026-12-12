@@ -36,7 +36,7 @@ pub enum TokenKind {
     If,
     Else,
     While,
-    Loop,
+    Forever,
     Repeat,
     For,
     In,
@@ -44,7 +44,7 @@ pub enum TokenKind {
     True,
     False,
     Mut,
-    Intrinsic,
+    Costume,
     Pub,
     As,
 
@@ -125,7 +125,7 @@ impl TokenKind {
                 | Self::If
                 | Self::Else
                 | Self::While
-                | Self::Loop
+                | Self::Forever
                 | Self::Repeat
                 | Self::For
                 | Self::In
@@ -133,7 +133,7 @@ impl TokenKind {
                 | Self::True
                 | Self::False
                 | Self::Mut
-                | Self::Intrinsic
+                | Self::Costume
                 | Self::Pub
                 | Self::As
         )
@@ -158,7 +158,7 @@ impl TokenKind {
             Self::If => "if",
             Self::Else => "else",
             Self::While => "while",
-            Self::Loop => "loop",
+            Self::Forever => "forever",
             Self::Repeat => "repeat",
             Self::For => "for",
             Self::In => "in",
@@ -166,7 +166,7 @@ impl TokenKind {
             Self::True => "true",
             Self::False => "false",
             Self::Mut => "mut",
-            Self::Intrinsic => "intrinsic",
+            Self::Costume => "costume",
             Self::Pub => "pub",
             Self::As => "as",
             Self::LBrace => "{",
@@ -226,7 +226,7 @@ impl TokenKind {
             "if" => Self::If,
             "else" => Self::Else,
             "while" => Self::While,
-            "loop" => Self::Loop,
+            "forever" => Self::Forever,
             "repeat" => Self::Repeat,
             "for" => Self::For,
             "in" => Self::In,
@@ -234,7 +234,7 @@ impl TokenKind {
             "true" => Self::True,
             "false" => Self::False,
             "mut" => Self::Mut,
-            "intrinsic" => Self::Intrinsic,
+            "costume" => Self::Costume,
             "pub" => Self::Pub,
             "as" => Self::As,
             _ => return None,

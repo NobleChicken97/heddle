@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Heddle source text: tokens, lossless CST, parser, formatter."
 
 [dependencies]
+rowan = "0.17.0"
 
 [lints]
 workspace = true
