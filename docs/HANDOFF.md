@@ -26,7 +26,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 106 tests: 37 syntax, 20 hir, 32 codegen, 10 sb3, 7 driver.
+- 111 tests: 37 syntax, 20 hir, 34 codegen, 13 sb3, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -78,6 +78,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   invalid sb3 (stages now always start with a backdrop costume), and hoisted string locals
   were typed as `f64` because their initial value is `0` (the decompiler now infers text
   from assignments).
+- Comparison and cast gaps closed: `!=`, `<=`, `>=` compose `equals`/`not` (Scratch has no
+  such reporters), and `as` lowers through Scratch coercions (join-with-empty, add-zero,
+  not-equal-to-zero). `examples/compare.hd` asserts `result = 3` in the VM.
+- `heddle diff <a.sb3> <b.sb3>`: structural diff of targets, variables, lists, costumes and
+  opcode multisets, with a diff-like exit code. CI proves identical builds match and
+  optimised/raw builds differ.
+- Two latent typing bugs the round-trip exposed: `!x` was marked numeric, so `!a && b`
+  reported a non-boolean operand; and sprite variables were not in a typed handler scope,
+  so `var b: bool` read as a number. `emit_body` now builds a scope of globals and sprite
+  variables with their declared types, and negation is boolean.
 
 ## Next slice (planned)
 

@@ -21,8 +21,9 @@ and every build is byte-for-byte reproducible.
 > identities, and removes constant branches; `heddle bench` reports the block reduction.
 > `heddle decompile` turns an `.sb3` back into Heddle source, including procedures and
 > return values, and every example round-trips through build → decompile → build with a
-> differential VM check. The block-graph optimizer and `heddle run` are next. See
-> [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
+> differential VM check. `heddle diff` compares two projects structurally. The block-graph
+> optimizer and `heddle run` are next. See [`docs/PLAN.md`](docs/PLAN.md) for the phase
+> gates.
 
 ## Why
 
