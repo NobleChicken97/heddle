@@ -329,6 +329,10 @@ pub const BUILTINS: &[&str] = &[
     "add_to",
     "delete_at",
     "clear_list",
+    "join",
+    "letter_at",
+    "to_number",
+    "to_string",
 ];
 
 /// Analyses every source, resolving modules, items, imports, and names.

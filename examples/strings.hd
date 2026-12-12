@@ -1,0 +1,10 @@
+//! String operations over Scratch's reporters.
+
+sprite Cat {
+    var result: str = ""
+
+    when flag {
+        result = join(letter_at("heddle", 1), to_string(42))
+        say(result)
+    }
+}

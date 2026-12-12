@@ -12,9 +12,10 @@ and every build is byte-for-byte reproducible.
 > check` resolves modules, imports, declared types, and names across files; `heddle fmt`
 > rewrites source canonically; `heddle build` emits a Scratch project that runs in the
 > real VM, with procedures, `let` locals, struct literals scalarised to one variable per
-> field, lists with zero-based indexing, value-returning functions, and a source map
-> beside every build. The decompiler and the optimizer are the next slices. See
-> [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
+> field, struct-of-arrays lists (`list<Vec2>` becomes one Scratch list per field), lists
+> with zero-based indexing, string joins and letter access, value-returning functions,
+> and a source map beside every build. The decompiler and the optimizer are the next
+> slices. See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why
 

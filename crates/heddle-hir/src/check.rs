@@ -615,6 +615,38 @@ impl<'a> Checker<'a> {
                 }
                 Some(Ty::I64)
             }
+            "join" => {
+                if let Some(argument) = arguments.first() {
+                    self.expr_ty(argument, Some(&Ty::Str));
+                }
+                if let Some(argument) = arguments.get(1) {
+                    self.expr_ty(argument, Some(&Ty::Str));
+                }
+                Some(Ty::Str)
+            }
+            "letter_at" => {
+                if let Some(argument) = arguments.first() {
+                    let ty = self.expr_ty(argument, Some(&Ty::Str));
+                    self.require_string(span_of(argument), &ty);
+                }
+                if let Some(argument) = arguments.get(1) {
+                    let ty = self.expr_ty(argument, Some(&Ty::I64));
+                    self.require_number(span_of(argument), &ty);
+                }
+                Some(Ty::Str)
+            }
+            "to_number" => {
+                if let Some(argument) = arguments.first() {
+                    self.expr_ty(argument, None);
+                }
+                Some(Ty::F64)
+            }
+            "to_string" => {
+                if let Some(argument) = arguments.first() {
+                    self.expr_ty(argument, None);
+                }
+                Some(Ty::Str)
+            }
             "contains" => {
                 let element = self.list_element_of(arguments.first());
                 self.check_list_item(arguments.get(1), element.as_ref());

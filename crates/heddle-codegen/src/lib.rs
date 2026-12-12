@@ -174,6 +174,49 @@ struct ListInfo {
     name: String,
     id: Id,
     elem: ValTy,
+    /// `Some` when the element is a struct, lowered struct-of-arrays: one Scratch list
+    /// per field instead of a list of lists.
+    packed: Option<Vec<PackedField>>,
+}
+
+impl ListInfo {
+    fn scalar(name: String, id: Id, elem: ValTy) -> Self {
+        Self {
+            name,
+            id,
+            elem,
+            packed: None,
+        }
+    }
+
+    fn is_packed(&self) -> bool {
+        self.packed.is_some()
+    }
+
+    /// The list that stands in for the whole collection: the only list when scalarised,
+    /// the first field when packed. Used by `length` and by emptiness checks.
+    fn primary(&self) -> (&str, &Id) {
+        match self.packed.as_ref().and_then(|fields| fields.first()) {
+            Some(field) => (&field.name, &field.id),
+            None => (&self.name, &self.id),
+        }
+    }
+
+    fn field(&self, name: &str) -> Option<&PackedField> {
+        self.packed
+            .as_ref()?
+            .iter()
+            .find(|field| field.field == name)
+    }
+}
+
+/// One column of a struct-of-arrays collection.
+#[derive(Debug, Clone)]
+struct PackedField {
+    field: String,
+    name: String,
+    id: Id,
+    ty: ValTy,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +240,13 @@ struct FnSig {
     args: Vec<ArgSig>,
     warp: bool,
     ret: Option<VarInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssignOp {
+    Set,
+    Add,
+    Sub,
 }
 
 #[derive(Debug, Default)]
@@ -360,7 +410,7 @@ impl Compiler<'_> {
         self.fns.clear();
         self.scopes.clear();
         self.target_lists.clear();
-        self.declare_target_lists(node);
+        self.declare_target_lists(file, node);
 
         let mut y = 0_i64;
         for item in node.children() {
@@ -642,6 +692,16 @@ impl Compiler<'_> {
                 continue;
             };
 
+            if let Some(fields) = self.list_struct_element(&statement) {
+                let unique = self.unique_list_name(&name);
+                let scope = self.active_name();
+                let info = self.add_packed_lists(&unique, &scope, false, &fields);
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(name, Binding::List(info));
+                }
+                continue;
+            }
+
             if let Some(elem) = declared_or_inferred_list_elem(&statement) {
                 let unique = self.unique_list_name(&name);
                 let id = self.local_list_id(&unique);
@@ -651,14 +711,7 @@ impl Compiler<'_> {
                         .insert(id.clone(), (unique.clone(), Vec::new()));
                 }
                 if let Some(scope) = self.scopes.last_mut() {
-                    scope.insert(
-                        name,
-                        Binding::List(ListInfo {
-                            name: unique,
-                            id,
-                            elem,
-                        }),
-                    );
+                    scope.insert(name, Binding::List(ListInfo::scalar(unique, id, elem)));
                 }
                 continue;
             }
@@ -962,13 +1015,24 @@ impl Compiler<'_> {
         }
 
         if lhs.kind() == SyntaxKind::FieldExpr {
-            let Some(base_node) = lhs
-                .children()
-                .find(|child| child.kind() == SyntaxKind::PathExpr)
-            else {
-                self.report(file, &lhs, "chained field assignment is not lowered yet");
+            let Some(base_node) = lhs.children().next() else {
                 return;
             };
+            if base_node.kind() == SyntaxKind::IndexExpr {
+                let op = if negate {
+                    AssignOp::Sub
+                } else if change {
+                    AssignOp::Add
+                } else {
+                    AssignOp::Set
+                };
+                self.assign_packed_field(file, &lhs, &base_node, &value, chain, op);
+                return;
+            }
+            if base_node.kind() != SyntaxKind::PathExpr {
+                self.report(file, &lhs, "chained field assignment is not lowered yet");
+                return;
+            }
             let Some(base) = single_ident(&base_node) else {
                 self.report(file, &lhs, "field assignment needs a simple name");
                 return;
@@ -1353,6 +1417,10 @@ impl Compiler<'_> {
                     self.report(file, call, "`add_to` needs a list as its first argument");
                     return;
                 };
+                if list.is_packed() {
+                    self.emit_packed_add(file, call, args.get(1), &list, chain);
+                    return;
+                }
                 fields.insert("LIST".to_owned(), json!([list.name, list.id]));
                 inputs.insert("ITEM".to_owned(), self.arg(file, args.get(1), 0.0));
                 "data_addtolist"
@@ -1362,6 +1430,14 @@ impl Compiler<'_> {
                     self.report(file, call, "`delete_at` needs a list as its first argument");
                     return;
                 };
+                if list.is_packed() {
+                    self.report(
+                        file,
+                        call,
+                        "`delete_at` is not lowered for a struct list yet",
+                    );
+                    return;
+                }
                 fields.insert("LIST".to_owned(), json!([list.name, list.id]));
                 let index = match args.get(1) {
                     Some(node) => self.list_index_input(file, node),
@@ -1375,6 +1451,16 @@ impl Compiler<'_> {
                     self.report(file, call, "`clear_list` needs a list argument");
                     return;
                 };
+                if let Some(packed) = list.packed.clone() {
+                    for field in &packed {
+                        let mut clear = Block::new("data_deletealloflist");
+                        clear
+                            .fields
+                            .insert("LIST".to_owned(), json!([field.name, field.id]));
+                        self.push(chain, clear);
+                    }
+                    return;
+                }
                 fields.insert("LIST".to_owned(), json!([list.name, list.id]));
                 "data_deletealloflist"
             }
@@ -1536,13 +1622,17 @@ impl Compiler<'_> {
     }
 
     fn lower_field(&mut self, file: usize, expr: &SyntaxNode) -> Lowered {
-        let Some(base_node) = expr
-            .children()
-            .find(|child| child.kind() == SyntaxKind::PathExpr)
-        else {
-            self.report(file, expr, "chained field access is not lowered yet");
+        let Some(base_node) = expr.children().next() else {
+            self.report(file, expr, "field access needs a base expression");
             return self.error_value();
         };
+        if base_node.kind() == SyntaxKind::IndexExpr {
+            return self.lower_packed_field(file, expr, &base_node);
+        }
+        if base_node.kind() != SyntaxKind::PathExpr {
+            self.report(file, expr, "chained field access is not lowered yet");
+            return self.error_value();
+        }
         let Some(base) = single_ident(&base_node) else {
             self.report(file, expr, "field access needs a simple name");
             return self.error_value();
@@ -1578,6 +1668,182 @@ impl Compiler<'_> {
             input: info.ty.wrap(&id),
             ty: info.ty,
         }
+    }
+
+    fn struct_literal_field(
+        &mut self,
+        file: usize,
+        literal: &SyntaxNode,
+        field: &str,
+    ) -> Option<Lowered> {
+        let list = literal
+            .children()
+            .find(|child| child.kind() == SyntaxKind::FieldInitList)?;
+        let init = list.children().find(|child| {
+            child.kind() == SyntaxKind::FieldInit
+                && direct_ident(child).is_some_and(|name| name == field)
+        })?;
+        self.field_value(file, &init)
+    }
+
+    /// Appends one record to a struct-of-arrays collection: one `add to list` per field,
+    /// in field order, so the columns stay aligned.
+    fn emit_packed_add(
+        &mut self,
+        file: usize,
+        call: &SyntaxNode,
+        value: Option<&SyntaxNode>,
+        info: &ListInfo,
+        chain: &mut Chain,
+    ) {
+        let Some(packed) = info.packed.clone() else {
+            return;
+        };
+
+        let literal = value.filter(|node| node.kind() == SyntaxKind::StructLitExpr);
+        let record =
+            value
+                .and_then(single_ident)
+                .and_then(|name| match self.lookup_binding(&name) {
+                    Some(Binding::Struct { fields }) => Some(fields),
+                    _ => None,
+                });
+
+        if literal.is_none() && record.is_none() {
+            self.report(
+                file,
+                call,
+                "add_to on a struct list needs a struct literal or a struct value",
+            );
+            return;
+        }
+
+        for field in &packed {
+            let lowered = if let Some(literal) = literal {
+                self.struct_literal_field(file, literal, &field.field)
+            } else if let Some(fields) = &record {
+                fields.get(&field.field).map(|var| {
+                    let id = self.variable_block(var);
+                    Lowered {
+                        input: var.ty.wrap(&id),
+                        ty: var.ty,
+                    }
+                })
+            } else {
+                None
+            };
+
+            let item = lowered.map_or_else(|| input::number(0.0), |lowered| lowered.input);
+            let mut add = Block::new("data_addtolist");
+            add.fields
+                .insert("LIST".to_owned(), json!([field.name, field.id]));
+            add.inputs.insert("ITEM".to_owned(), item);
+            self.push(chain, add);
+        }
+    }
+
+    /// Reads one column of a struct-of-arrays collection at a shared index.
+    fn lower_packed_field(
+        &mut self,
+        file: usize,
+        expr: &SyntaxNode,
+        index_expr: &SyntaxNode,
+    ) -> Lowered {
+        let Some(field_name) = direct_ident(expr) else {
+            self.report(file, expr, "field name is missing");
+            return self.error_value();
+        };
+        let mut parts = index_expr.children();
+        let (Some(base), Some(index_node)) = (parts.next(), parts.next()) else {
+            return self.error_value();
+        };
+        let Some(info) = self.list_ref(&base) else {
+            self.report(file, &base, "only a list variable can be indexed");
+            return self.error_value();
+        };
+        let Some(field) = info.field(&field_name).cloned() else {
+            self.report(
+                file,
+                expr,
+                format!("`{field_name}` is not a field of this struct list"),
+            );
+            return self.error_value();
+        };
+
+        let index = self.list_index_input(file, &index_node);
+        let mut block = Block::new("data_itemoflist");
+        block
+            .fields
+            .insert("LIST".to_owned(), json!([field.name, field.id]));
+        block.inputs.insert("INDEX".to_owned(), index);
+        let id = self.push_block(block);
+        Lowered {
+            input: field.ty.wrap(&id),
+            ty: field.ty,
+        }
+    }
+
+    /// Writes one column of a struct-of-arrays collection at a shared index.
+    fn assign_packed_field(
+        &mut self,
+        file: usize,
+        lhs: &SyntaxNode,
+        index_expr: &SyntaxNode,
+        value: &SyntaxNode,
+        chain: &mut Chain,
+        op: AssignOp,
+    ) {
+        let Some(field_name) = direct_ident(lhs) else {
+            self.report(file, lhs, "field name is missing");
+            return;
+        };
+        let mut parts = index_expr.children();
+        let (Some(base), Some(index_node)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        let Some(info) = self.list_ref(&base) else {
+            self.report(file, &base, "only a list variable can be indexed");
+            return;
+        };
+        let Some(field) = info.field(&field_name).cloned() else {
+            self.report(
+                file,
+                lhs,
+                format!("`{field_name}` is not a field of this struct list"),
+            );
+            return;
+        };
+
+        let index = self.list_index_input(file, &index_node);
+        let value = self.lower_value(file, value);
+        let item = if op == AssignOp::Set {
+            value.input
+        } else {
+            let mut get = Block::new("data_itemoflist");
+            get.fields
+                .insert("LIST".to_owned(), json!([field.name, field.id]));
+            get.inputs.insert("INDEX".to_owned(), index.clone());
+            let get_id = self.push_block(get);
+            let mut operation = Block::new(if op == AssignOp::Sub {
+                "operator_subtract"
+            } else {
+                "operator_add"
+            });
+            operation
+                .inputs
+                .insert("NUM1".to_owned(), ValTy::Num.wrap(&get_id));
+            operation.inputs.insert("NUM2".to_owned(), value.input);
+            let operation_id = self.push_block(operation);
+            ValTy::Num.wrap(&operation_id)
+        };
+
+        let mut block = Block::new("data_replaceitemoflist");
+        block
+            .fields
+            .insert("LIST".to_owned(), json!([field.name, field.id]));
+        block.inputs.insert("INDEX".to_owned(), index);
+        block.inputs.insert("ITEM".to_owned(), item);
+        self.push(chain, block);
     }
 
     fn lower_prefix(&mut self, file: usize, expr: &SyntaxNode) -> Lowered {
@@ -1723,10 +1989,12 @@ impl Compiler<'_> {
         match callee.as_str() {
             "length" => {
                 if let Some(list) = args.first().and_then(|arg| self.list_ref(arg)) {
+                    let (name, id) = {
+                        let (name, id) = list.primary();
+                        (name.to_owned(), id.clone())
+                    };
                     let mut block = Block::new("data_lengthoflist");
-                    block
-                        .fields
-                        .insert("LIST".to_owned(), json!([list.name, list.id]));
+                    block.fields.insert("LIST".to_owned(), json!([name, id]));
                     let id = self.push_block(block);
                     return Lowered {
                         input: ValTy::Num.wrap(&id),
@@ -1747,6 +2015,14 @@ impl Compiler<'_> {
                     self.report(file, call, "`contains` needs a list as its first argument");
                     return self.error_value();
                 };
+                if list.is_packed() {
+                    self.report(
+                        file,
+                        call,
+                        "`contains` is not defined for a struct list; compare a field",
+                    );
+                    return self.error_value();
+                }
                 let item = self.arg(file, args.get(1), 0.0);
                 let mut block = Block::new("data_listcontainsitem");
                 block
@@ -1757,6 +2033,70 @@ impl Compiler<'_> {
                 Lowered {
                     input: ValTy::Bool.wrap(&id),
                     ty: ValTy::Bool,
+                }
+            }
+            "join" => {
+                let left = args.first().map_or_else(
+                    || input::text(""),
+                    |node| self.lower_value(file, node).input,
+                );
+                let right = args.get(1).map_or_else(
+                    || input::text(""),
+                    |node| self.lower_value(file, node).input,
+                );
+                let mut block = Block::new("operator_join");
+                block.inputs.insert("STRING1".to_owned(), left);
+                block.inputs.insert("STRING2".to_owned(), right);
+                let id = self.push_block(block);
+                Lowered {
+                    input: ValTy::Text.wrap(&id),
+                    ty: ValTy::Text,
+                }
+            }
+            "letter_at" => {
+                let text = args.first().map_or_else(
+                    || input::text(""),
+                    |node| self.lower_value(file, node).input,
+                );
+                let letter = match args.get(1) {
+                    Some(node) => self.list_index_input(file, node),
+                    None => input::number(1.0),
+                };
+                let mut block = Block::new("operator_letter_of");
+                block.inputs.insert("LETTER".to_owned(), letter);
+                block.inputs.insert("STRING".to_owned(), text);
+                let id = self.push_block(block);
+                Lowered {
+                    input: ValTy::Text.wrap(&id),
+                    ty: ValTy::Text,
+                }
+            }
+            "to_number" => {
+                let value = args.first().map_or_else(
+                    || input::number(0.0),
+                    |node| self.lower_value(file, node).input,
+                );
+                let mut block = Block::new("operator_add");
+                block.inputs.insert("NUM1".to_owned(), value);
+                block.inputs.insert("NUM2".to_owned(), input::number(0.0));
+                let id = self.push_block(block);
+                Lowered {
+                    input: ValTy::Num.wrap(&id),
+                    ty: ValTy::Num,
+                }
+            }
+            "to_string" => {
+                let value = args.first().map_or_else(
+                    || input::text(""),
+                    |node| self.lower_value(file, node).input,
+                );
+                let mut block = Block::new("operator_join");
+                block.inputs.insert("STRING1".to_owned(), value);
+                block.inputs.insert("STRING2".to_owned(), input::text(""));
+                let id = self.push_block(block);
+                Lowered {
+                    input: ValTy::Text.wrap(&id),
+                    ty: ValTy::Text,
                 }
             }
             "x" => self.reporter("motion_xposition"),
@@ -1921,7 +2261,7 @@ impl Compiler<'_> {
             .map_or_else(String::new, |target| target.name.clone())
     }
 
-    fn declare_target_lists(&mut self, node: &SyntaxNode) {
+    fn declare_target_lists(&mut self, file: usize, node: &SyntaxNode) {
         let declarations: Vec<SyntaxNode> = node
             .children()
             .filter(|child| child.kind() == SyntaxKind::VarDecl)
@@ -1931,6 +2271,23 @@ impl Compiler<'_> {
             let Some(name) = direct_ident(&declaration) else {
                 continue;
             };
+            if let Some(fields) = self.list_struct_element(&declaration) {
+                let scope = self.active_name();
+                let info = self.add_packed_lists(&name, &scope, false, &fields);
+                self.target_lists.insert(name, info);
+                let non_empty = declaration
+                    .children()
+                    .find(|child| child.kind() == SyntaxKind::ArrayExpr)
+                    .is_some_and(|array| array.children().next().is_some());
+                if non_empty {
+                    self.report(
+                        file,
+                        &declaration,
+                        "a packed struct list starts empty; append with add_to",
+                    );
+                }
+                continue;
+            }
             let Some(elem) = list_decl_elem(&declaration) else {
                 continue;
             };
@@ -1940,13 +2297,14 @@ impl Compiler<'_> {
                 target.lists.insert(id.clone(), (name.clone(), elements));
             }
             self.target_lists
-                .insert(name.clone(), ListInfo { name, id, elem });
+                .insert(name.clone(), ListInfo::scalar(name, id, elem));
         }
     }
 
     fn collect_global_lists(&mut self) {
         let files = self.files;
-        let mut found: Vec<(String, ValTy, Vec<Value>)> = Vec::new();
+        let mut packed_found: Vec<(String, Vec<(String, ValTy)>)> = Vec::new();
+        let mut scalar_found: Vec<(String, ValTy, Vec<Value>)> = Vec::new();
 
         for parsed in files {
             for node in parsed.syntax().descendants() {
@@ -1956,20 +2314,91 @@ impl Compiler<'_> {
                 let Some(name) = direct_ident(&node) else {
                     continue;
                 };
+                if let Some(fields) = self.list_struct_element(&node) {
+                    packed_found.push((name, fields));
+                    continue;
+                }
                 let Some(elem) = list_decl_elem(&node) else {
                     continue;
                 };
-                found.push((name, elem, bake_elements(&node)));
+                scalar_found.push((name, elem, bake_elements(&node)));
             }
         }
 
-        for (name, elem, elements) in found {
+        for (name, fields) in packed_found {
+            let info = self.add_packed_lists(&name, "Stage", true, &fields);
+            self.global_lists.insert(name, info);
+        }
+
+        for (name, elem, elements) in scalar_found {
             let id = format!("l{}", hash_hex(&format!("Stage:{name}")));
             if let Some(stage) = self.targets.first_mut() {
                 stage.lists.insert(id.clone(), (name.clone(), elements));
             }
             self.global_lists
-                .insert(name.clone(), ListInfo { name, id, elem });
+                .insert(name.clone(), ListInfo::scalar(name, id, elem));
+        }
+    }
+
+    /// Reads `list<Struct>` and returns the struct's fields as columns.
+    fn list_struct_element(&self, node: &SyntaxNode) -> Option<Vec<(String, ValTy)>> {
+        let type_ref = node
+            .children()
+            .find(|child| child.kind() == SyntaxKind::TypeRef)?;
+        if direct_ident(&type_ref).as_deref() != Some("list") {
+            return None;
+        }
+        let inner = type_ref
+            .children()
+            .find(|child| child.kind() == SyntaxKind::TypeRef)?;
+        let name = direct_ident(&inner)?;
+        let definition = self
+            .project
+            .structs
+            .iter()
+            .find(|structure| structure.name == name)?;
+        let fields: Vec<(String, ValTy)> = definition
+            .fields
+            .iter()
+            .map(|field| (field.name.clone(), ty_of(&field.ty).unwrap_or(ValTy::Num)))
+            .collect();
+        (!fields.is_empty()).then_some(fields)
+    }
+
+    /// Creates one Scratch list per struct field and returns the packed handle.
+    fn add_packed_lists(
+        &mut self,
+        base: &str,
+        scope: &str,
+        stage: bool,
+        fields: &[(String, ValTy)],
+    ) -> ListInfo {
+        let mut packed = Vec::with_capacity(fields.len());
+        for (field, ty) in fields {
+            let name = format!("{base}.{field}");
+            let id = format!("l{}", hash_hex(&format!("{scope}:{name}")));
+            let target = if stage {
+                self.targets.first_mut()
+            } else {
+                self.targets.get_mut(self.active)
+            };
+            if let Some(target) = target {
+                target.lists.insert(id.clone(), (name.clone(), Vec::new()));
+            }
+            packed.push(PackedField {
+                field: field.clone(),
+                name,
+                id,
+                ty: *ty,
+            });
+        }
+
+        let first = packed.first().expect("caller checked for fields");
+        ListInfo {
+            name: base.to_owned(),
+            id: first.id.clone(),
+            elem: first.ty,
+            packed: Some(packed),
         }
     }
 
@@ -1980,6 +2409,28 @@ impl Compiler<'_> {
         info: &ListInfo,
         chain: &mut Chain,
     ) {
+        if let Some(packed) = info.packed.clone() {
+            for field in &packed {
+                let mut clear = Block::new("data_deletealloflist");
+                clear
+                    .fields
+                    .insert("LIST".to_owned(), json!([field.name, field.id]));
+                self.push(chain, clear);
+            }
+            let non_empty = statement
+                .children()
+                .find(|child| child.kind() == SyntaxKind::ArrayExpr)
+                .is_some_and(|array| array.children().next().is_some());
+            if non_empty {
+                self.report(
+                    file,
+                    statement,
+                    "a packed struct list starts empty; append with add_to",
+                );
+            }
+            return;
+        }
+
         let mut clear = Block::new("data_deletealloflist");
         clear
             .fields
@@ -2025,6 +2476,10 @@ impl Compiler<'_> {
             self.report(file, &base, "only a whole list variable can be indexed yet");
             return self.error_value();
         };
+        if info.is_packed() {
+            self.report(file, expr, "index into a struct list, then read a field");
+            return self.error_value();
+        }
         let index = self.list_index_input(file, &index_node);
 
         let mut block = Block::new("data_itemoflist");
@@ -2442,6 +2897,92 @@ mod tests {
 
     fn sprite_blocks(out: &super::Output) -> &std::collections::BTreeMap<String, super::Block> {
         &out.sb3.project.targets[1].blocks
+    }
+
+    #[test]
+    fn lowers_string_operations() {
+        let out = build(
+            "sprite Cat {\n    var s: str = \"\"\n    when flag {\n        s = join(\"a\", letter_at(\"heddle\", 1))\n        s = to_string(to_number(\"42\"))\n    }\n}\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        for opcode in ["operator_join", "operator_letter_of", "operator_add"] {
+            assert!(
+                blocks.values().any(|block| block.opcode == opcode),
+                "missing {opcode}"
+            );
+        }
+    }
+
+    #[test]
+    fn packs_struct_lists_into_one_list_per_field() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var bullets: list<Vec2> = []\n    when flag {\n        add_to(bullets, .{ x: 1.0, y: 2.0 })\n        add_to(bullets, .{ x: 3.0, y: 4.0 })\n        bullets[0].x = 10.0\n        say(bullets[0].y + length(bullets))\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        let target = &out.sb3.project.targets[1];
+        let mut names: Vec<String> = target
+            .lists
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["bullets.x", "bullets.y"]);
+        assert!(target.lists.values().all(|(_, items)| items.is_empty()));
+
+        let blocks = sprite_blocks(&out);
+        assert_eq!(
+            blocks
+                .values()
+                .filter(|block| block.opcode == "data_addtolist")
+                .count(),
+            4,
+            "two records, one add per column"
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "data_replaceitemoflist")
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "data_itemoflist")
+        );
+
+        let columns: std::collections::BTreeSet<String> = blocks
+            .values()
+            .filter(|block| block.opcode == "data_addtolist")
+            .filter_map(|block| block.fields.get("LIST"))
+            .filter_map(|value| value.get(0))
+            .filter_map(|value| value.as_str())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(columns.len(), 2, "appends must touch both columns");
+    }
+
+    #[test]
+    fn rejects_an_initialised_packed_list() {
+        let out = build(
+            "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var bullets: list<Vec2> = [.{ x: 1.0, y: 2.0 }]\n    when flag { say(1.0) }\n}\n",
+        );
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("starts empty")),
+            "{:?}",
+            out.diagnostics
+        );
+    }
+
+    #[test]
+    fn unpacked_lists_keep_their_single_column() {
+        let out = build(
+            "sprite Cat {\n    var xs: list<f64> = []\n    when flag { add_to(xs, 1.0) }\n}\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let target = &out.sb3.project.targets[1];
+        assert_eq!(target.lists.len(), 1);
     }
 
     #[test]

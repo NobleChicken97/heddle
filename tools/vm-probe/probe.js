@@ -17,7 +17,10 @@ async function main() {
   const args = process.argv.slice(2);
   const file = args[0] || path.join(__dirname, '..', '..', 'dist', 'hello.sb3');
   const expectX = args.includes('--expect-x-increase');
-  const expectedList = option(args, '--expect-list');
+  const expectedLists = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--expect-list') expectedLists.push(args[i + 1] || '');
+  }
   const expectedSprite = option(args, '--sprite') || 'Cat';
   const expectedVars = [];
   for (let i = 0; i < args.length; i++) {
@@ -82,7 +85,7 @@ async function main() {
     console.log(`${name} matches ${value}`);
   }
 
-  if (expectedList) {
+  for (const expectedList of expectedLists) {
     const [name, values] = expectedList.split('=');
     const list = Object.values(cat.variables || {}).find(
       v => v.type === 'list' && v.name === name

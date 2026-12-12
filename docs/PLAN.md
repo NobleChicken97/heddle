@@ -11,7 +11,21 @@ Status: accepted 2026-12-12. Phase: M2 in progress.
 | M2 resolution | done | module graph, imports, types, names, arity; 20 tests |
 | M2 type checking | done | bidirectional expression typing; 8 dedicated tests |
 | M2 effects | deferred | needed for legal inlining, so it lands with M5 |
-| M3 codegen | in progress | handlers, procedures, locals, struct scalarisation, lists (zero-based), returning functions, source maps; VM-verified |
+| M3 codegen | in progress | handlers, procedures, locals, struct scalarisation, struct-of-arrays lists, string ops, returning functions, source maps; VM-verified |
+
+### M3 struct-of-arrays
+
+`list<Struct>` is lowered to one Scratch list per field (`bullets.x`, `bullets.y`)
+instead of a list of lists. A field read, `bullets[i].x`, becomes one `item of list` on
+the `x` column; without packing it would be an item-of-list followed by a second lookup.
+`add_to` appends one item to every column in field order, which is what keeps rows
+aligned. `length` reads the first column.
+
+Limits, stated rather than hidden: the collection starts empty (its initialiser must be
+`[]`); `delete_at` and `contains` on a packed list are diagnosed, because their row
+semantics need a design decision (delete from every column; does `contains` mean "any
+row matches" or "any cell matches"?). Nested struct fields currently fall back to the
+number column.
 
 ### M3 list semantics
 
