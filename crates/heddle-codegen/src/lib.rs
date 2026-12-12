@@ -1585,7 +1585,7 @@ impl Compiler<'_> {
         let mut scope = BTreeMap::new();
         for (arg_sig, arg_node) in sig.args.iter().zip(args.iter()) {
             let value = self.lower_value(file, arg_node);
-            let unique = self.unique_var_name(&format!("{}_arg", arg_sig.name));
+            let unique = self.unique_var_name(&format!("__heddle_arg_{}", arg_sig.name));
             let id = self.local_var_id(&unique);
             if let Some(target) = self.targets.get_mut(self.active) {
                 target

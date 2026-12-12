@@ -23,6 +23,7 @@ for (let i = 0; i < args.length; i += 1) {
 }
 const steps = numberOption('--steps', 60);
 const normalise = args.includes('--normalise');
+
 const ignore = new Set(
   (option('--ignore') || '')
     .split(',')
@@ -45,18 +46,29 @@ function numberOption(flag, fallback) {
   return Number.isFinite(value) ? value : fallback;
 }
 
-async function run(file) {
+async function open(file) {
   const vm = new VirtualMachine();
   vm.attachStorage(new ScratchStorage());
   await vm.loadProject(fs.readFileSync(file));
   vm.start();
   vm.greenFlag();
+  return vm;
+}
+
+// Step both machines in lockstep. Running them sequentially lets `wait` observe different
+// wall-clock time in each run; alternating within one iteration keeps them on the same
+// timeline without freezing the clock (which starves the VM's scheduling).
+async function runPair(leftFile, rightFile) {
+  const left = await open(leftFile);
+  const right = await open(rightFile);
   for (let i = 0; i < steps; i += 1) {
-    vm.runtime._step();
+    left.runtime._step();
+    right.runtime._step();
   }
-  const snapshot = capture(vm);
-  vm.stopAll();
-  return snapshot;
+  const snapshots = [capture(left), capture(right)];
+  left.stopAll();
+  right.stopAll();
+  return snapshots;
 }
 
 function capture(vm) {
@@ -67,6 +79,8 @@ function capture(vm) {
     const state = { variables: {}, x: target.x, y: target.y, direction: target.direction, costume: target.currentCostume };
     for (const id of Object.keys(target.variables)) {
       const variable = target.variables[id];
+      // Compiler temporaries (inlining arguments) are not program state.
+      if (variable.name.startsWith('__heddle_')) continue;
       const name = normalise ? variable.name.replace(/[^A-Za-z0-9_]/g, '_') : variable.name;
       if (variable.type === 'list') {
         state.variables[`list ${name}`] = variable.value.map(String);
@@ -105,8 +119,7 @@ function diff(expected, actual, path, out) {
 
 (async () => {
   const [expectedFile, actualFile] = files;
-  const expected = await run(expectedFile);
-  const actual = await run(actualFile);
+  const [expected, actual] = await runPair(expectedFile, actualFile);
 
   const differences = [];
   diff(expected, actual, '', differences);
