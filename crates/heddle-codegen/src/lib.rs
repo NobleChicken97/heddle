@@ -800,6 +800,7 @@ impl Compiler<'_> {
             SyntaxKind::RepeatExpr => self.emit_loop(file, expr, chain, "control_repeat"),
             SyntaxKind::ForeverExpr => self.emit_loop(file, expr, chain, "control_forever"),
             SyntaxKind::WhileExpr => self.emit_loop(file, expr, chain, "control_repeat_until"),
+            SyntaxKind::ForExpr => self.emit_for(file, expr, chain),
             SyntaxKind::BlockExpr => {
                 if let Some(body) = expr.children().find(|c| c.kind() == SyntaxKind::Block) {
                     self.emit_statements(file, &body, chain);
@@ -929,6 +930,110 @@ impl Compiler<'_> {
         }
     }
 
+    fn emit_for(&mut self, file: usize, expr: &SyntaxNode, chain: &mut Chain) {
+        let Some(var_name) = direct_ident(expr) else {
+            self.report(file, expr, "`for` needs a loop variable");
+            return;
+        };
+        let Some(range) = expr
+            .children()
+            .find(|child| child.kind() == SyntaxKind::BinaryExpr)
+        else {
+            self.report(
+                file,
+                expr,
+                "`for` over anything but a range is not lowered yet",
+            );
+            return;
+        };
+        if direct_token(&range, SyntaxKind::DotDot).is_none() {
+            self.report(file, expr, "`for` needs a range like `0..10`");
+            return;
+        }
+
+        let mut parts = range.children();
+        let (Some(start), Some(end)) = (parts.next(), parts.next()) else {
+            return;
+        };
+
+        let info = self.loop_variable(&var_name);
+
+        let start_value = self.lower_value(file, &start);
+        let mut set = Block::new("data_setvariableto");
+        set.fields
+            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+        set.inputs.insert("VALUE".to_owned(), start_value.input);
+        self.push(chain, set);
+
+        let end_value = self.lower_value(file, &end);
+        let current = {
+            let mut block = Block::new("data_variable");
+            block
+                .fields
+                .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+            let id = self.push_block(block);
+            input::over_number(&id)
+        };
+        let mut difference = Block::new("operator_subtract");
+        difference.inputs.insert("NUM1".to_owned(), end_value.input);
+        difference.inputs.insert("NUM2".to_owned(), current);
+        let difference_id = self.push_block(difference);
+
+        let mut repeat = Block::new("control_repeat");
+        repeat
+            .inputs
+            .insert("TIMES".to_owned(), input::over_number(&difference_id));
+        let repeat_id = self.push(chain, repeat);
+
+        let mut body_chain = Chain {
+            first: None,
+            last: None,
+        };
+        if let Some(body) = expr
+            .children()
+            .find(|child| child.kind() == SyntaxKind::Block)
+        {
+            self.emit_statements(file, &body, &mut body_chain);
+        }
+
+        let mut step = Block::new("data_changevariableby");
+        step.fields
+            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+        step.inputs.insert("VALUE".to_owned(), input::number(1.0));
+        self.push(&mut body_chain, step);
+
+        if let Some(first) = body_chain.first.clone() {
+            if let Some(target) = self.targets.get_mut(self.active) {
+                if let Some(block) = target.blocks.get_mut(&first) {
+                    block.parent = Some(repeat_id.clone());
+                }
+            }
+            self.set_input(&repeat_id, "SUBSTACK", input::substack(&first));
+        }
+    }
+
+    fn loop_variable(&mut self, name: &str) -> VarInfo {
+        if let Some(Binding::Var(info)) = self.lookup_binding(name) {
+            return info;
+        }
+        let unique = self.unique_var_name(name);
+        let id = self.local_var_id(&unique);
+        if let Some(target) = self.targets.get_mut(self.active) {
+            target
+                .variables
+                .insert(id.clone(), (unique.clone(), Value::from(0)));
+        }
+        let info = VarInfo {
+            name: unique,
+            id,
+            ty: ValTy::Num,
+        };
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_owned(), Binding::Var(info.clone()));
+        }
+        info
+    }
+
     fn emit_call_statement(
         &mut self,
         file: usize,
@@ -1007,8 +1112,17 @@ impl Compiler<'_> {
             }
             "show" => "looks_show",
             "hide" => "looks_hide",
+            "next_costume" => "looks_nextcostume",
+            "set_direction" => {
+                inputs.insert("DIRECTION".to_owned(), self.arg(file, args.first(), 90.0));
+                "motion_pointindirection"
+            }
+            "turn_left" => {
+                inputs.insert("DEGREES".to_owned(), self.arg(file, args.first(), 15.0));
+                "motion_turnleft"
+            }
             "delete_clone" => "control_delete_this_clone",
-            "stop_all" => "control_stop",
+            "stop_all" | "stop_this_script" => "control_stop",
             "broadcast" | "broadcast_and_wait" => {
                 let name = args
                     .first()
@@ -1028,12 +1142,12 @@ impl Compiler<'_> {
                     .map(|arg| unquote(arg.text().to_string().as_str()))
                     .unwrap_or_else(|| "costume1".to_owned());
                 let menu = self.menu("looks_costume", "COSTUME", &name);
-                inputs.insert("COSTUME".to_owned(), input::block(&menu));
+                inputs.insert("COSTUME".to_owned(), input::menu(&menu));
                 "looks_switchcostumeto"
             }
             "create_clone" => {
                 let menu = self.menu("control_create_clone_of_menu", "CLONE_OPTION", "_myself_");
-                inputs.insert("CLONE_OPTION".to_owned(), input::block(&menu));
+                inputs.insert("CLONE_OPTION".to_owned(), input::menu(&menu));
                 "control_create_clone_of"
             }
             other => {
@@ -1045,9 +1159,14 @@ impl Compiler<'_> {
         let mut block = Block::new(opcode);
         block.inputs = inputs;
         if opcode == "control_stop" {
+            let option = if callee == "stop_this_script" {
+                "this script"
+            } else {
+                "all"
+            };
             block
                 .fields
-                .insert("STOP_OPTION".to_owned(), json!(["all"]));
+                .insert("STOP_OPTION".to_owned(), json!([option]));
             block.mutation = Some(json!({"tagName":"mutation","children":[],"hasnext":"false"}));
         }
         self.push(chain, block);
@@ -1344,6 +1463,86 @@ impl Compiler<'_> {
         }
 
         match callee.as_str() {
+            "x" => self.reporter("motion_xposition"),
+            "y" => self.reporter("motion_yposition"),
+            "direction" => self.reporter("motion_direction"),
+            "mouse_x" => self.reporter("sensing_mousex"),
+            "mouse_y" => self.reporter("sensing_mousey"),
+            "timer" => self.reporter("sensing_timer"),
+            "answer" => self.reporter("sensing_answer"),
+            "loudness" => self.reporter("sensing_loudness"),
+            "days_since_2000" => self.reporter("sensing_dayssince2000"),
+            "costume_number" => {
+                let mut block = Block::new("looks_costumenumbername");
+                block
+                    .fields
+                    .insert("NUMBER_NAME".to_owned(), json!(["number"]));
+                let id = self.push_block(block);
+                Lowered {
+                    input: ValTy::Num.wrap(&id),
+                    ty: ValTy::Num,
+                }
+            }
+            "costume_name" => {
+                let mut block = Block::new("looks_costumenumbername");
+                block
+                    .fields
+                    .insert("NUMBER_NAME".to_owned(), json!(["name"]));
+                let id = self.push_block(block);
+                Lowered {
+                    input: ValTy::Text.wrap(&id),
+                    ty: ValTy::Text,
+                }
+            }
+            "random" => {
+                let from = self.arg(file, args.first(), 1.0);
+                let to = self.arg(file, args.get(1), 10.0);
+                let mut block = Block::new("operator_random");
+                block.inputs.insert("FROM".to_owned(), from);
+                block.inputs.insert("TO".to_owned(), to);
+                let id = self.push_block(block);
+                Lowered {
+                    input: ValTy::Num.wrap(&id),
+                    ty: ValTy::Num,
+                }
+            }
+            "key_pressed" => {
+                let key = args
+                    .first()
+                    .map(|arg| unquote(arg.text().to_string().as_str()))
+                    .unwrap_or_else(|| "space".to_owned());
+                let menu = self.menu("sensing_keyoptions", "KEY_OPTION", &normalise_key(&key));
+                let mut block = Block::new("sensing_keypressed");
+                block
+                    .inputs
+                    .insert("KEY_OPTION".to_owned(), input::menu(&menu));
+                let id = self.push_block(block);
+                Lowered {
+                    input: ValTy::Bool.wrap(&id),
+                    ty: ValTy::Bool,
+                }
+            }
+            "touching" => {
+                let target = args
+                    .first()
+                    .map(|arg| unquote(arg.text().to_string().as_str()))
+                    .unwrap_or_else(|| "_edge_".to_owned());
+                let option = match target.as_str() {
+                    "edge" => "_edge_",
+                    "mouse" => "_mouse_",
+                    other => other,
+                };
+                let menu = self.menu("sensing_touchingobjectmenu", "TOUCHINGOBJECTMENU", option);
+                let mut block = Block::new("sensing_touchingobject");
+                block
+                    .inputs
+                    .insert("TOUCHINGOBJECTMENU".to_owned(), input::menu(&menu));
+                let id = self.push_block(block);
+                Lowered {
+                    input: ValTy::Bool.wrap(&id),
+                    ty: ValTy::Bool,
+                }
+            }
             "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "ln" | "log" | "floor"
             | "ceil" | "abs" | "round" => {
                 let value = match args.first() {
@@ -1363,6 +1562,14 @@ impl Compiler<'_> {
                 self.report(file, call, format!("call to `{other}` is not lowered yet"));
                 self.error_value()
             }
+        }
+    }
+
+    fn reporter(&mut self, opcode: &str) -> Lowered {
+        let id = self.push_block(Block::new(opcode));
+        Lowered {
+            input: ValTy::Num.wrap(&id),
+            ty: ValTy::Num,
         }
     }
 
@@ -1548,6 +1755,16 @@ fn param_type(param: &SyntaxNode) -> ValTy {
         Some("str") => ValTy::Text,
         Some("bool") => ValTy::Bool,
         _ => ValTy::Num,
+    }
+}
+
+fn normalise_key(key: &str) -> String {
+    match key {
+        "left" => "left arrow".to_owned(),
+        "right" => "right arrow".to_owned(),
+        "up" => "up arrow".to_owned(),
+        "down" => "down arrow".to_owned(),
+        other => other.to_ascii_lowercase(),
     }
 }
 
@@ -1785,6 +2002,39 @@ mod tests {
                 .values()
                 .any(|block| block.opcode == "motion_changexby")
         );
+    }
+
+    #[test]
+    fn desugars_for_ranges_to_repeat() {
+        let src = "sprite Cat { when flag { for i in 0..10 { change_x(1.0) } } }";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert!(blocks.values().any(|b| b.opcode == "control_repeat"));
+        assert!(blocks.values().any(|b| b.opcode == "data_changevariableby"));
+        assert!(
+            out.sb3.project.targets[1]
+                .variables
+                .values()
+                .any(|(name, _)| name == "i")
+        );
+    }
+
+    #[test]
+    fn lowers_sensing_reporters() {
+        let src =
+            "sprite Cat { when flag { if x() > 0.0 { set_x(0.0) } say(key_pressed(\"left\")) } }";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert!(blocks.values().any(|b| b.opcode == "motion_xposition"));
+        assert!(blocks.values().any(|b| b.opcode == "sensing_keypressed"));
+        assert!(blocks.values().any(|b| {
+            b.opcode == "sensing_keyoptions"
+                && b.fields
+                    .get("KEY_OPTION")
+                    .is_some_and(|v| v[0] == "left arrow")
+        }));
     }
 
     #[test]

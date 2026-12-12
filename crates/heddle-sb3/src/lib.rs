@@ -198,6 +198,12 @@ pub mod input {
         json!([2, block])
     }
 
+    /// A menu reporter referenced by a shadowed input, for example a costume name.
+    #[must_use]
+    pub fn menu(block: &str) -> Value {
+        json!([1, block])
+    }
+
     /// A broadcast input.
     #[must_use]
     pub fn broadcast(name: &str, id: &str) -> Value {

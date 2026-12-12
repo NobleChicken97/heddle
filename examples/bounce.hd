@@ -1,4 +1,5 @@
-//! Struct literal scalarisation: `step.x` becomes one Scratch variable.
+//! Struct scalarisation plus a sensing reporter: `step.x` is one Scratch variable,
+//! `x()` is the sprite's own x position.
 
 struct Vec2 {
     x: f64
@@ -12,6 +13,9 @@ sprite Cat {
         let step: Vec2 = .{ x: 2.0, y: 0.0 }
         forever {
             change_x(step.x)
+            if x() > 200.0 {
+                set_x(-200.0)
+            }
             wait(0.05)
         }
     }

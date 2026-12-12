@@ -313,6 +313,17 @@ pub const BUILTINS: &[&str] = &[
     "key_pressed",
     "say",
     "think",
+    "x",
+    "y",
+    "mouse_x",
+    "mouse_y",
+    "costume_number",
+    "costume_name",
+    "days_since_2000",
+    "next_costume",
+    "set_direction",
+    "turn_left",
+    "stop_this_script",
 ];
 
 /// Analyses every source, resolving modules, items, imports, and names.
@@ -929,9 +940,9 @@ mod tests {
 
     #[test]
     fn reports_an_unknown_name() {
-        let found = messages(&[("a.hd", "module a\nfn f() {\n    let x = y\n}\n")]);
+        let found = messages(&[("a.hd", "module a\nfn f() {\n    let x = zzz\n}\n")]);
         assert!(
-            found.iter().any(|m| m.contains("cannot find `y`")),
+            found.iter().any(|m| m.contains("cannot find `zzz`")),
             "{found:?}"
         );
     }
