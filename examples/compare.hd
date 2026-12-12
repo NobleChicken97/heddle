@@ -1,0 +1,23 @@
+//! Comparisons Scratch has no single block for, and casts.
+//!
+//! `!=`, `<=` and `>=` are composed from equals/not; `as` reinterprets through
+//! Scratch's own coercions (join with the empty string, numeric add with zero,
+//! not-equal-to-zero for truth). The probe checks the runtime value, not the blocks.
+
+sprite Comparer {
+    var result: f64 = 0
+
+    when flag {
+        let n: f64 = 5.0
+
+        if n >= 5.0 && n <= 10.0 && n != 4.0 {
+            result += 1.0
+        }
+        if n as str == "5" {
+            result += 1.0
+        }
+        if n as bool {
+            result += 1.0
+        }
+    }
+}

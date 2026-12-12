@@ -200,6 +200,22 @@ fn ty_of(ty: &Ty) -> Option<ValTy> {
     }
 }
 
+/// The scalar type of a `var name: T` declaration, or `None` for lists.
+fn declared_scalar_type(node: &SyntaxNode) -> Option<ValTy> {
+    let ty = node
+        .children()
+        .find(|child| child.kind() == SyntaxKind::TypeRef)?;
+    let name = direct_ident(&ty)?;
+    if name == "list" {
+        return None;
+    }
+    Some(match name.as_str() {
+        "str" => ValTy::Text,
+        "bool" => ValTy::Bool,
+        _ => ValTy::Num,
+    })
+}
+
 /// The primitive payload of `[1, [type, value]]`, if the input is a literal.
 fn primitive_input(input: &Value) -> Option<&Vec<Value>> {
     let array = input.as_array()?;
@@ -273,6 +289,9 @@ fn fold(opcode: &str, left: &Lowered, right: &Lowered) -> Option<Lowered> {
             "operator_lt" => Some(bool_literal(a < b)),
             "operator_gt" => Some(bool_literal(a > b)),
             "operator_equals" => Some(bool_literal(a == b)),
+            "operator_not_equal" => Some(bool_literal(a != b)),
+            "operator_le" => Some(bool_literal(a <= b)),
+            "operator_ge" => Some(bool_literal(a >= b)),
             _ => None,
         };
     }
@@ -576,6 +595,29 @@ impl Compiler<'_> {
         self.scopes.clear();
         self.target_lists.clear();
         self.declare_target_lists(file, node);
+
+        // Globals and sprite variables are in scope for every handler and procedure here.
+        let mut variables: BTreeMap<String, Binding> = self
+            .globals
+            .iter()
+            .map(|(name, info)| (name.clone(), Binding::Var(info.clone())))
+            .collect();
+        if let Some(target_name) = self.targets.get(target).map(|target| target.name.clone()) {
+            for declaration in node
+                .children()
+                .filter(|child| child.kind() == SyntaxKind::VarDecl)
+            {
+                let Some(name) = direct_ident(&declaration) else {
+                    continue;
+                };
+                let Some(ty) = declared_scalar_type(&declaration) else {
+                    continue;
+                };
+                let id = format!("v{}", hash_hex(&format!("{target_name}:{name}")));
+                variables.insert(name.clone(), Binding::Var(VarInfo { name, id, ty }));
+            }
+        }
+        self.scopes.push(variables);
 
         let mut y = 0_i64;
         for item in node.children() {
@@ -2055,13 +2097,39 @@ impl Compiler<'_> {
             block.inputs.insert("NUM2".to_owned(), inner.input);
         }
         let id = self.push_block(block);
-        Lowered {
-            input: ValTy::Num.wrap(&id),
-            ty: ValTy::Num,
+        if opcode == "operator_not" {
+            Lowered {
+                input: ValTy::Bool.wrap(&id),
+                ty: ValTy::Bool,
+            }
+        } else {
+            Lowered {
+                input: ValTy::Num.wrap(&id),
+                ty: ValTy::Num,
+            }
         }
     }
 
     fn lower_binary(&mut self, file: usize, expr: &SyntaxNode) -> Lowered {
+        // `value as Type` has an expression and a type, not two expressions.
+        if direct_token(expr, SyntaxKind::As).is_some() {
+            let mut children = expr.children();
+            let Some(value) = children.next() else {
+                return self.error_value();
+            };
+            let lowered = self.lower_value(file, &value);
+            let ty = children
+                .find(|child| child.kind() == SyntaxKind::TypeRef)
+                .as_ref()
+                .and_then(direct_ident)
+                .map_or(ValTy::Num, |name| match name.as_str() {
+                    "str" => ValTy::Text,
+                    "bool" => ValTy::Bool,
+                    _ => ValTy::Num,
+                });
+            return self.coerce(lowered, ty);
+        }
+
         let mut operands = expr.children();
         let (Some(left), Some(right)) = (operands.next(), operands.next()) else {
             return self.error_value();
@@ -2085,6 +2153,12 @@ impl Compiler<'_> {
             "operator_lt"
         } else if direct_token(expr, SyntaxKind::Gt).is_some() {
             "operator_gt"
+        } else if direct_token(expr, SyntaxKind::NotEq).is_some() {
+            "operator_not_equal"
+        } else if direct_token(expr, SyntaxKind::Le).is_some() {
+            "operator_le"
+        } else if direct_token(expr, SyntaxKind::Ge).is_some() {
+            "operator_ge"
         } else if direct_token(expr, SyntaxKind::AmpAmp).is_some() {
             "operator_and"
         } else if direct_token(expr, SyntaxKind::PipePipe).is_some() {
@@ -2102,7 +2176,14 @@ impl Compiler<'_> {
 
         let ty = if matches!(
             opcode,
-            "operator_and" | "operator_or" | "operator_equals" | "operator_lt" | "operator_gt"
+            "operator_and"
+                | "operator_or"
+                | "operator_equals"
+                | "operator_lt"
+                | "operator_gt"
+                | "operator_not_equal"
+                | "operator_le"
+                | "operator_ge"
         ) {
             ValTy::Bool
         } else if opcode == "operator_join" {
@@ -2139,11 +2220,40 @@ impl Compiler<'_> {
             }
         }
 
+        // Scratch has no `!=`, `<=` or `>=` reporters; compose them from the primitives.
+        if matches!(opcode, "operator_not_equal" | "operator_le" | "operator_ge") {
+            let inner_opcode = match opcode {
+                "operator_not_equal" => "operator_equals",
+                "operator_le" => "operator_gt",
+                _ => "operator_lt",
+            };
+            let mut inner = Block::new(inner_opcode);
+            inner.inputs.insert("OPERAND1".to_owned(), left.input);
+            inner.inputs.insert("OPERAND2".to_owned(), right.input);
+            let inner_id = self.push_block(inner);
+
+            let mut not = Block::new("operator_not");
+            not.inputs
+                .insert("OPERAND".to_owned(), ValTy::Bool.wrap(&inner_id));
+            let id = self.push_block(not);
+            return Lowered {
+                input: ValTy::Bool.wrap(&id),
+                ty: ValTy::Bool,
+            };
+        }
+
         let (left_name, right_name) = if opcode == "operator_join" {
             ("STRING1", "STRING2")
         } else if matches!(
             opcode,
-            "operator_and" | "operator_or" | "operator_equals" | "operator_lt" | "operator_gt"
+            "operator_and"
+                | "operator_or"
+                | "operator_equals"
+                | "operator_lt"
+                | "operator_gt"
+                | "operator_not_equal"
+                | "operator_le"
+                | "operator_ge"
         ) {
             ("OPERAND1", "OPERAND2")
         } else {
@@ -2157,6 +2267,54 @@ impl Compiler<'_> {
         Lowered {
             input: ty.wrap(&id),
             ty,
+        }
+    }
+
+    fn coerce(&mut self, value: Lowered, ty: ValTy) -> Lowered {
+        if value.ty == ty {
+            return value;
+        }
+        match ty {
+            ValTy::Text => {
+                let mut join = Block::new("operator_join");
+                join.inputs.insert("STRING1".to_owned(), value.input);
+                join.inputs.insert("STRING2".to_owned(), input::text(""));
+                let id = self.push_block(join);
+                Lowered {
+                    input: ValTy::Text.wrap(&id),
+                    ty,
+                }
+            }
+            ValTy::Num => {
+                let mut add = Block::new("operator_add");
+                add.inputs.insert("NUM1".to_owned(), value.input);
+                add.inputs.insert("NUM2".to_owned(), input::number(0.0));
+                let id = self.push_block(add);
+                Lowered {
+                    input: ValTy::Num.wrap(&id),
+                    ty,
+                }
+            }
+            ValTy::Bool => {
+                // There is no boolean value in Scratch: truth is "not equal to empty/zero".
+                let zero = if value.ty == ValTy::Text {
+                    input::text("")
+                } else {
+                    input::number(0.0)
+                };
+                let mut equals = Block::new("operator_equals");
+                equals.inputs.insert("OPERAND1".to_owned(), value.input);
+                equals.inputs.insert("OPERAND2".to_owned(), zero);
+                let equals_id = self.push_block(equals);
+                let mut not = Block::new("operator_not");
+                not.inputs
+                    .insert("OPERAND".to_owned(), ValTy::Bool.wrap(&equals_id));
+                let id = self.push_block(not);
+                Lowered {
+                    input: ValTy::Bool.wrap(&id),
+                    ty,
+                }
+            }
         }
     }
 
@@ -3609,6 +3767,45 @@ mod tests {
         );
         let json = serde_json::to_string(&out.sb3.project).expect("json");
         assert!(json.contains("\"heddle\""), "the joined literal is missing");
+    }
+
+    #[test]
+    fn negation_is_boolean_in_expressions() {
+        let out = build(
+            "sprite Cat { var a: bool = true var b: bool = false when flag { if !a && b { say(1.0) } } }",
+        );
+        assert!(
+            out.ok(),
+            "a negated operand must be treated as a boolean: {:?}",
+            out.diagnostics
+        );
+        let blocks = sprite_blocks(&out);
+        assert!(
+            blocks.values().any(|block| block.opcode == "operator_and"),
+            "the conjunction must survive"
+        );
+    }
+
+    #[test]
+    fn lowers_new_comparisons_and_casts() {
+        let out = build(
+            "sprite Cat { var n: f64 = 5.0 when flag { if n >= 5.0 && n <= 10.0 && n != 4.0 { say(1.0) } say(n as str) if n as bool { say(2.0) } } }",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert!(
+            blocks.values().any(|block| block.opcode == "operator_not"),
+            "!=, <= and >= must compose a not"
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "operator_equals")
+        );
+        assert!(
+            blocks.values().any(|block| block.opcode == "operator_join"),
+            "as str must join with the empty string"
+        );
     }
 
     #[test]
