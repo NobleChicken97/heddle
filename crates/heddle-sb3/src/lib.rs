@@ -76,7 +76,9 @@ impl Sb3 {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
-            .last_modified_time(DateTime::default_for_write());
+            // `default_for_write()` is the current time when the `time` feature is on,
+            // which would make every build differ. The DOS epoch is the reproducible choice.
+            .last_modified_time(DateTime::default());
 
         writer
             .start_file("project.json", options)
@@ -215,6 +217,8 @@ pub mod input {
 mod tests {
     use super::{Sb3, input};
     use crate::model::Project;
+    use std::io::Cursor;
+    use zip::{DateTime, ZipArchive};
 
     #[test]
     fn minimal_project_round_trips() {
@@ -230,6 +234,19 @@ mod tests {
         let first = project.to_bytes().expect("write");
         let second = project.to_bytes().expect("write");
         assert_eq!(first, second);
+
+        // Two writes in the same second can match by accident, so pin the recorded
+        // timestamp as well: every entry must carry the DOS epoch, not the wall clock.
+        let mut archive = ZipArchive::new(Cursor::new(first)).expect("zip");
+        for index in 0..archive.len() {
+            let file = archive.by_index(index).expect("entry");
+            assert_eq!(
+                file.last_modified(),
+                Some(DateTime::default()),
+                "{} carries a wall-clock timestamp",
+                file.name()
+            );
+        }
     }
 
     #[test]
