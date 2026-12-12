@@ -1,0 +1,18 @@
+//! Struct literal scalarisation: `step.x` becomes one Scratch variable.
+
+struct Vec2 {
+    x: f64
+    y: f64
+}
+
+sprite Cat {
+    costume "costume1"
+
+    when flag {
+        let step: Vec2 = .{ x: 2.0, y: 0.0 }
+        forever {
+            change_x(step.x)
+            wait(0.05)
+        }
+    }
+}

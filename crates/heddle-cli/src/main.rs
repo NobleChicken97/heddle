@@ -150,6 +150,16 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let map_path = PathBuf::from(format!("{}.map.json", out.display()));
+    let files: Vec<String> = sources
+        .iter()
+        .map(|file| file.path.display().to_string())
+        .collect();
+    if let Err(error) = fs::write(&map_path, output.map.to_json(&files)) {
+        eprintln!("{}: {error}", map_path.display());
+        return ExitCode::FAILURE;
+    }
+
     println!(
         "wrote {} ({} blocks, {} targets)",
         out.display(),

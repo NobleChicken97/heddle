@@ -3,11 +3,15 @@
 sprite Cat {
     costume "costume1"
 
+    fn drift(steps: f64) {
+        change_x(steps)
+        wait(0.05)
+    }
+
     when flag {
         say("hello from heddle")
         forever {
-            change_x(2.0)
-            wait(0.05)
+            drift(2.0)
         }
     }
 }

@@ -26,11 +26,47 @@ pub struct CodegenDiagnostic {
     pub message: String,
 }
 
+/// Where a block came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceRef {
+    /// Index into the source list passed to [`compile`].
+    pub file: usize,
+    /// Span within that file.
+    pub span: Span,
+}
+
+/// Block id to source position.
+#[derive(Debug, Default, Clone)]
+pub struct SourceMap {
+    /// One entry per emitted block.
+    pub blocks: std::collections::BTreeMap<Id, SourceRef>,
+}
+
+impl SourceMap {
+    /// Serialises as `{"version":1,"files":[...],"blocks":{id:[file,start,end]}}`.
+    #[must_use]
+    pub fn to_json(&self, files: &[String]) -> String {
+        let blocks: std::collections::BTreeMap<&Id, (usize, u32, u32)> = self
+            .blocks
+            .iter()
+            .map(|(id, source)| (id, (source.file, source.span.start(), source.span.end())))
+            .collect();
+        serde_json::json!({
+            "version": 1,
+            "files": files,
+            "blocks": blocks,
+        })
+        .to_string()
+    }
+}
+
 /// What compilation produced.
 #[derive(Debug)]
 pub struct Output {
     /// The project, ready to write.
     pub sb3: Sb3,
+    /// Block id to source position.
+    pub map: SourceMap,
     /// Constructs that were not lowered.
     pub diagnostics: Vec<CodegenDiagnostic>,
     /// Number of blocks emitted.
@@ -56,6 +92,12 @@ pub fn compile(project: &HirProject, files: &[heddle_syntax::Parse]) -> Output {
         globals: BTreeMap::new(),
         broadcasts: BTreeMap::new(),
         assets: BTreeMap::new(),
+        scopes: Vec::new(),
+        fns: BTreeMap::new(),
+        local_counter: 0,
+        span: Span::new(0, 0),
+        active_file: 0,
+        map: BTreeMap::new(),
         counter: 0,
         seed: "heddle".to_owned(),
         active: 0,
@@ -73,6 +115,9 @@ pub fn compile(project: &HirProject, files: &[heddle_syntax::Parse]) -> Output {
 
     Output {
         sb3,
+        map: SourceMap {
+            blocks: compiler.map,
+        },
         diagnostics: compiler.diagnostics,
         blocks,
     }
@@ -118,6 +163,27 @@ struct VarInfo {
     ty: ValTy,
 }
 
+#[derive(Debug, Clone)]
+enum Binding {
+    Var(VarInfo),
+    Arg { name: String, ty: ValTy },
+    Struct { fields: BTreeMap<String, VarInfo> },
+}
+
+#[derive(Debug, Clone)]
+struct ArgSig {
+    id: String,
+    name: String,
+    ty: ValTy,
+}
+
+#[derive(Debug, Clone)]
+struct FnSig {
+    proccode: String,
+    args: Vec<ArgSig>,
+    warp: bool,
+}
+
 #[derive(Debug, Default)]
 struct Chain {
     first: Option<Id>,
@@ -138,6 +204,12 @@ struct Compiler<'a> {
     globals: BTreeMap<String, VarInfo>,
     broadcasts: BTreeMap<String, Id>,
     assets: BTreeMap<String, Vec<u8>>,
+    scopes: Vec<BTreeMap<String, Binding>>,
+    fns: BTreeMap<String, FnSig>,
+    local_counter: u64,
+    span: Span,
+    active_file: usize,
+    map: BTreeMap<Id, SourceRef>,
     counter: u64,
     seed: String,
     active: usize,
@@ -256,12 +328,35 @@ impl Compiler<'_> {
 
     fn emit_body(&mut self, file: usize, node: &SyntaxNode, target: usize) {
         self.active = target;
+        self.active_file = file;
+        self.fns.clear();
+        self.scopes.clear();
 
         let mut y = 0_i64;
         for item in node.children() {
             if item.kind() == SyntaxKind::CostumeDecl {
                 self.apply_costume(target, &item);
             }
+        }
+
+        let mut functions: Vec<SyntaxNode> = Vec::new();
+        if let Some(parsed) = self.files.get(file) {
+            for item in parsed.syntax().children() {
+                if item.kind() == SyntaxKind::FnDef {
+                    functions.push(item);
+                }
+            }
+        }
+        for item in node.children() {
+            if item.kind() == SyntaxKind::FnDef {
+                functions.push(item);
+            }
+        }
+        for function in &functions {
+            self.register_fn(file, function);
+        }
+        for function in &functions {
+            self.emit_function(file, function, &mut y);
         }
 
         for item in node.children() {
@@ -271,7 +366,7 @@ impl Compiler<'_> {
             let Some((opcode, inputs, fields)) = self.hat_for(file, &item) else {
                 continue;
             };
-
+            self.set_span(&item);
             let mut hat = Block::hat(opcode, 0, y);
             hat.inputs = inputs;
             hat.fields = fields;
@@ -289,6 +384,109 @@ impl Compiler<'_> {
                 self.emit_statements(file, &body, &mut chain);
             }
         }
+    }
+
+    fn register_fn(&mut self, file: usize, def: &SyntaxNode) {
+        let Some(name) = direct_ident(def) else {
+            return;
+        };
+        if let Some(ret) = return_type(def) {
+            if ret != "unit" {
+                self.report(
+                    file,
+                    def,
+                    format!("returning function `{name}` is not lowered yet"),
+                );
+                return;
+            }
+        }
+
+        let args = argument_signature(def);
+        let warp = direct_token(def, SyntaxKind::Warp).is_some();
+        let mut proccode = name.clone();
+        for arg in &args {
+            proccode.push_str(if arg.ty == ValTy::Bool { " %b" } else { " %s" });
+        }
+
+        self.fns.insert(
+            name,
+            FnSig {
+                proccode,
+                args,
+                warp,
+            },
+        );
+    }
+
+    fn emit_function(&mut self, file: usize, def: &SyntaxNode, y: &mut i64) {
+        self.set_span(def);
+        let Some(name) = direct_ident(def) else {
+            return;
+        };
+        let Some(sig) = self.fns.get(&name).cloned() else {
+            return;
+        };
+        let Some(body) = def
+            .children()
+            .find(|child| child.kind() == SyntaxKind::Block)
+        else {
+            return;
+        };
+
+        let ids: Vec<&str> = sig.args.iter().map(|arg| arg.id.as_str()).collect();
+        let names: Vec<&str> = sig.args.iter().map(|arg| arg.name.as_str()).collect();
+        let defaults: Vec<&str> = sig
+            .args
+            .iter()
+            .map(|arg| if arg.ty == ValTy::Bool { "false" } else { "" })
+            .collect();
+
+        let mutation = json!({
+            "tagName": "mutation",
+            "children": [],
+            "proccode": sig.proccode,
+            "argumentids": serde_json::to_string(&ids).unwrap_or_default(),
+            "argumentnames": serde_json::to_string(&names).unwrap_or_default(),
+            "argumentdefaults": serde_json::to_string(&defaults).unwrap_or_default(),
+            "warp": if sig.warp { "true" } else { "false" },
+        });
+
+        let mut prototype = Block::new("procedures_prototype");
+        prototype.shadow = true;
+        prototype.mutation = Some(mutation);
+        let prototype_id = self.push_block(prototype);
+
+        let mut definition = Block::hat("procedures_definition", 0, *y);
+        *y += 200;
+        definition
+            .inputs
+            .insert("custom_block".to_owned(), json!([1, prototype_id]));
+        let definition_id = self.push_block(definition);
+
+        if let Some(target) = self.targets.get_mut(self.active) {
+            if let Some(block) = target.blocks.get_mut(&prototype_id) {
+                block.parent = Some(definition_id.clone());
+            }
+        }
+
+        let mut scope = BTreeMap::new();
+        for arg in &sig.args {
+            scope.insert(
+                arg.name.clone(),
+                Binding::Arg {
+                    name: arg.name.clone(),
+                    ty: arg.ty,
+                },
+            );
+        }
+        self.scopes.push(scope);
+
+        let mut chain = Chain {
+            first: Some(definition_id.clone()),
+            last: Some(definition_id.clone()),
+        };
+        self.emit_statements(file, &body, &mut chain);
+        self.scopes.pop();
     }
 
     fn apply_costume(&mut self, target: usize, decl: &SyntaxNode) {
@@ -352,12 +550,227 @@ impl Compiler<'_> {
     // ---- statements -----------------------------------------------------------
 
     fn emit_statements(&mut self, file: usize, block: &SyntaxNode, chain: &mut Chain) {
+        self.scopes.push(BTreeMap::new());
+        self.hoist_locals(block);
         for statement in block.children() {
             self.emit_statement(file, &statement, chain);
         }
+        self.scopes.pop();
+    }
+
+    fn hoist_locals(&mut self, block: &SyntaxNode) {
+        for statement in block.children() {
+            if !matches!(statement.kind(), SyntaxKind::LetStmt | SyntaxKind::VarDecl) {
+                continue;
+            }
+            let Some(name) = direct_ident(&statement) else {
+                continue;
+            };
+
+            if let Some(literal) = statement
+                .children()
+                .find(|child| child.kind() == SyntaxKind::StructLitExpr)
+            {
+                let fields = self.declare_struct(&name, &literal);
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(name, Binding::Struct { fields });
+                }
+                continue;
+            }
+
+            let unique = self.unique_var_name(&name);
+            let id = self.local_var_id(&unique);
+
+            if let Some(target) = self.targets.get_mut(self.active) {
+                target
+                    .variables
+                    .insert(id.clone(), (unique.clone(), Value::from(0)));
+            }
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(
+                    name,
+                    Binding::Var(VarInfo {
+                        name: unique,
+                        id,
+                        ty: ValTy::Num,
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Scalarised lowering: one Scratch variable per struct field, named `value.field`.
+    fn declare_struct(&mut self, base: &str, literal: &SyntaxNode) -> BTreeMap<String, VarInfo> {
+        let mut fields = BTreeMap::new();
+        let Some(list) = literal
+            .children()
+            .find(|child| child.kind() == SyntaxKind::FieldInitList)
+        else {
+            return fields;
+        };
+
+        for init in list
+            .children()
+            .filter(|child| child.kind() == SyntaxKind::FieldInit)
+        {
+            let Some(field) = direct_ident(&init) else {
+                continue;
+            };
+            let unique = self.unique_var_name(&format!("{base}.{field}"));
+            let id = self.local_var_id(&unique);
+            if let Some(target) = self.targets.get_mut(self.active) {
+                target
+                    .variables
+                    .insert(id.clone(), (unique.clone(), Value::from(0)));
+            }
+            fields.insert(
+                field,
+                VarInfo {
+                    name: unique,
+                    id,
+                    ty: ValTy::Num,
+                },
+            );
+        }
+
+        fields
+    }
+
+    fn unique_var_name(&mut self, preferred: &str) -> String {
+        self.local_counter += 1;
+        let taken = self
+            .targets
+            .get(self.active)
+            .is_some_and(|target| target.variables.values().any(|(name, _)| name == preferred));
+        if taken {
+            format!("{preferred}${}", self.local_counter)
+        } else {
+            preferred.to_owned()
+        }
+    }
+
+    fn local_var_id(&self, unique: &str) -> Id {
+        let target_name = self
+            .targets
+            .get(self.active)
+            .map_or_else(String::new, |target| target.name.clone());
+        format!("v{}", hash_hex(&format!("{target_name}:{unique}")))
+    }
+
+    fn lookup_binding(&self, name: &str) -> Option<Binding> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(binding) = scope.get(name) {
+                return Some(binding.clone());
+            }
+        }
+        None
+    }
+
+    fn emit_let(&mut self, file: usize, statement: &SyntaxNode, chain: &mut Chain) {
+        let Some(name) = direct_ident(statement) else {
+            return;
+        };
+
+        if let Some(literal) = statement
+            .children()
+            .find(|child| child.kind() == SyntaxKind::StructLitExpr)
+        {
+            if let Some(Binding::Struct { fields }) = self.lookup_binding(&name) {
+                self.emit_struct_values(file, &literal, &fields, chain);
+            }
+            return;
+        }
+
+        let Some(Binding::Var(info)) = self.lookup_binding(&name) else {
+            return;
+        };
+        let Some(value) = statement
+            .children()
+            .find(|child| child.kind() != SyntaxKind::TypeRef)
+        else {
+            return;
+        };
+
+        self.store(chain, &info, &value, file, false, false);
+    }
+
+    fn emit_struct_values(
+        &mut self,
+        file: usize,
+        literal: &SyntaxNode,
+        fields: &BTreeMap<String, VarInfo>,
+        chain: &mut Chain,
+    ) {
+        let Some(list) = literal
+            .children()
+            .find(|child| child.kind() == SyntaxKind::FieldInitList)
+        else {
+            return;
+        };
+
+        for init in list
+            .children()
+            .filter(|child| child.kind() == SyntaxKind::FieldInit)
+        {
+            let Some(field) = direct_ident(&init) else {
+                continue;
+            };
+            let Some(info) = fields.get(&field) else {
+                continue;
+            };
+            let Some(value) = self.field_value(file, &init) else {
+                continue;
+            };
+            let mut block = Block::new("data_setvariableto");
+            block
+                .fields
+                .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+            block.inputs.insert("VALUE".to_owned(), value.input);
+            self.push(chain, block);
+        }
+    }
+
+    fn field_value(&mut self, file: usize, init: &SyntaxNode) -> Option<Lowered> {
+        if let Some(expr) = init.children().next() {
+            return Some(self.lower_value(file, &expr));
+        }
+        let name = direct_ident(init)?;
+        Some(self.lower_name(file, init, &name))
+    }
+
+    /// Emits `set`, `change by`, or `change by -value` into one variable.
+    fn store(
+        &mut self,
+        chain: &mut Chain,
+        info: &VarInfo,
+        value: &SyntaxNode,
+        file: usize,
+        change: bool,
+        negate: bool,
+    ) {
+        let mut lowered = self.lower_value(file, value);
+        if negate {
+            let mut neg = Block::new("operator_subtract");
+            neg.inputs.insert("NUM1".to_owned(), input::number(0.0));
+            neg.inputs.insert("NUM2".to_owned(), lowered.input);
+            let id = self.push_block(neg);
+            lowered.input = input::over_number(&id);
+        }
+
+        let mut block = Block::new(if change {
+            "data_changevariableby"
+        } else {
+            "data_setvariableto"
+        });
+        block
+            .fields
+            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+        block.inputs.insert("VALUE".to_owned(), lowered.input);
+        self.push(chain, block);
     }
 
     fn emit_statement(&mut self, file: usize, statement: &SyntaxNode, chain: &mut Chain) {
+        let previous = self.set_span(statement);
         match statement.kind() {
             SyntaxKind::ExprStmt => {
                 if let Some(expr) = statement.children().next() {
@@ -368,11 +781,10 @@ impl Compiler<'_> {
             SyntaxKind::ReturnStmt => {
                 self.report(file, statement, "`return` is not lowered yet");
             }
-            SyntaxKind::LetStmt | SyntaxKind::VarDecl => {
-                self.report(file, statement, "local declarations are not lowered yet");
-            }
+            SyntaxKind::LetStmt | SyntaxKind::VarDecl => self.emit_let(file, statement, chain),
             _ => self.report(file, statement, "unsupported statement"),
         }
+        self.span = previous;
     }
 
     fn emit_expression_statement(&mut self, file: usize, expr: &SyntaxNode, chain: &mut Chain) {
@@ -401,41 +813,56 @@ impl Compiler<'_> {
         let Some(lhs) = statement.children().next() else {
             return;
         };
-        let Some(name) = single_ident(&lhs) else {
-            self.report(file, &lhs, "only direct variable assignment is lowered");
-            return;
-        };
-        let Some(info) = self.lookup_var(&name) else {
-            self.report(file, &lhs, format!("unknown variable `{name}`"));
-            return;
-        };
         let Some(value) = statement.children().nth(1) else {
             return;
         };
 
-        let operator = if direct_token(statement, SyntaxKind::PlusEq).is_some()
-            || direct_token(statement, SyntaxKind::MinusEq).is_some()
-        {
-            "data_changevariableby"
-        } else {
-            "data_setvariableto"
-        };
+        let change = direct_token(statement, SyntaxKind::PlusEq).is_some()
+            || direct_token(statement, SyntaxKind::MinusEq).is_some();
+        let negate = direct_token(statement, SyntaxKind::MinusEq).is_some();
 
-        let mut lowered = self.lower_value(file, &value);
-        if direct_token(statement, SyntaxKind::MinusEq).is_some() {
-            let mut negate = Block::new("operator_subtract");
-            negate.inputs.insert("NUM1".to_owned(), input::number(0.0));
-            negate.inputs.insert("NUM2".to_owned(), lowered.input);
-            let id = self.push_block(negate);
-            lowered.input = input::over_number(&id);
+        if let Some(name) = single_ident(&lhs) {
+            let Some(info) = self.lookup_var(&name) else {
+                self.report(file, &lhs, format!("unknown variable `{name}`"));
+                return;
+            };
+            self.store(chain, &info, &value, file, change, negate);
+            return;
         }
 
-        let mut block = Block::new(operator);
-        block
-            .fields
-            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
-        block.inputs.insert("VALUE".to_owned(), lowered.input);
-        self.push(chain, block);
+        if lhs.kind() == SyntaxKind::FieldExpr {
+            let Some(base_node) = lhs
+                .children()
+                .find(|child| child.kind() == SyntaxKind::PathExpr)
+            else {
+                self.report(file, &lhs, "chained field assignment is not lowered yet");
+                return;
+            };
+            let Some(base) = single_ident(&base_node) else {
+                self.report(file, &lhs, "field assignment needs a simple name");
+                return;
+            };
+            let Some(field) = direct_ident(&lhs) else {
+                self.report(file, &lhs, "field name is missing");
+                return;
+            };
+            let Some(Binding::Struct { fields }) = self.lookup_binding(&base) else {
+                self.report(file, &lhs, format!("`{base}` is not a struct"));
+                return;
+            };
+            let Some(info) = fields.get(&field).cloned() else {
+                self.report(
+                    file,
+                    &lhs,
+                    format!("struct `{base}` has no field `{field}`"),
+                );
+                return;
+            };
+            self.store(chain, &info, &value, file, change, negate);
+            return;
+        }
+
+        self.report(file, &lhs, "only variable and field assignment is lowered");
     }
 
     fn emit_if(&mut self, file: usize, expr: &SyntaxNode, chain: &mut Chain) {
@@ -511,6 +938,26 @@ impl Compiler<'_> {
     ) {
         let args = call_args(call);
         let mut inputs = BTreeMap::new();
+
+        if let Some(sig) = self.fns.get(callee).cloned() {
+            let ids: Vec<&str> = sig.args.iter().map(|arg| arg.id.as_str()).collect();
+            let mut block = Block::new("procedures_call");
+            block.mutation = Some(json!({
+                "tagName": "mutation",
+                "children": [],
+                "proccode": sig.proccode,
+                "argumentids": serde_json::to_string(&ids).unwrap_or_default(),
+                "warp": if sig.warp { "true" } else { "false" },
+            }));
+
+            for (arg_sig, arg_node) in sig.args.iter().zip(args.iter()) {
+                let lowered = self.lower_value(file, arg_node);
+                block.inputs.insert(arg_sig.id.clone(), lowered.input);
+            }
+
+            self.push(chain, block);
+            return;
+        }
 
         let opcode = match callee {
             "say" | "think" => {
@@ -609,13 +1056,15 @@ impl Compiler<'_> {
     // ---- expressions ----------------------------------------------------------
 
     fn lower_value(&mut self, file: usize, expr: &SyntaxNode) -> Lowered {
-        match expr.kind() {
+        let previous = self.set_span(expr);
+        let lowered = match expr.kind() {
             SyntaxKind::LiteralExpr => self.lower_literal(expr),
             SyntaxKind::ParenExpr => match expr.children().next() {
                 Some(inner) => self.lower_value(file, &inner),
                 None => self.error_value(),
             },
             SyntaxKind::PathExpr => self.lower_path(file, expr),
+            SyntaxKind::FieldExpr => self.lower_field(file, expr),
             SyntaxKind::PrefixExpr => self.lower_prefix(file, expr),
             SyntaxKind::BinaryExpr => self.lower_binary(file, expr),
             SyntaxKind::CallExpr => self.lower_call(file, expr),
@@ -623,7 +1072,9 @@ impl Compiler<'_> {
                 self.report(file, expr, "expression is not lowered yet");
                 self.error_value()
             }
-        }
+        };
+        self.span = previous;
+        lowered
     }
 
     fn lower_literal(&mut self, expr: &SyntaxNode) -> Lowered {
@@ -665,24 +1116,111 @@ impl Compiler<'_> {
             .collect();
 
         if segments.len() == 1 {
-            let name = &segments[0];
-            if let Some(info) = self.lookup_var(name) {
-                let mut block = Block::new("data_variable");
-                block
-                    .fields
-                    .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
-                let id = self.push_block(block);
-                return Lowered {
-                    input: info.ty.wrap(&id),
-                    ty: info.ty,
-                };
-            }
-            self.report(file, expr, format!("unknown variable `{name}`"));
-            return self.error_value();
+            return self.lower_name(file, expr, &segments[0]);
         }
 
         self.report(file, expr, "qualified names are not lowered yet");
         self.error_value()
+    }
+
+    fn lower_name(&mut self, file: usize, node: &SyntaxNode, name: &str) -> Lowered {
+        if let Some(binding) = self.lookup_binding(name) {
+            return match binding {
+                Binding::Var(info) => {
+                    let mut block = Block::new("data_variable");
+                    block
+                        .fields
+                        .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+                    let id = self.push_block(block);
+                    Lowered {
+                        input: info.ty.wrap(&id),
+                        ty: info.ty,
+                    }
+                }
+                Binding::Arg { name, ty } => {
+                    let opcode = if ty == ValTy::Bool {
+                        "argument_reporter_boolean"
+                    } else {
+                        "argument_reporter_string_number"
+                    };
+                    let mut block = Block::new(opcode);
+                    block.fields.insert("VALUE".to_owned(), json!([name]));
+                    let id = self.push_block(block);
+                    Lowered {
+                        input: ty.wrap(&id),
+                        ty,
+                    }
+                }
+                Binding::Struct { .. } => {
+                    self.report(
+                        file,
+                        node,
+                        format!("`{name}` is a struct; access one of its fields"),
+                    );
+                    self.error_value()
+                }
+            };
+        }
+
+        if let Some(info) = self.lookup_var(name) {
+            let mut block = Block::new("data_variable");
+            block
+                .fields
+                .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+            let id = self.push_block(block);
+            return Lowered {
+                input: info.ty.wrap(&id),
+                ty: info.ty,
+            };
+        }
+
+        self.report(file, node, format!("unknown variable `{name}`"));
+        self.error_value()
+    }
+
+    fn lower_field(&mut self, file: usize, expr: &SyntaxNode) -> Lowered {
+        let Some(base_node) = expr
+            .children()
+            .find(|child| child.kind() == SyntaxKind::PathExpr)
+        else {
+            self.report(file, expr, "chained field access is not lowered yet");
+            return self.error_value();
+        };
+        let Some(base) = single_ident(&base_node) else {
+            self.report(file, expr, "field access needs a simple name");
+            return self.error_value();
+        };
+        let Some(field) = direct_ident(expr) else {
+            self.report(file, expr, "field name is missing");
+            return self.error_value();
+        };
+
+        let Some(Binding::Struct { fields }) = self.lookup_binding(&base) else {
+            self.report(
+                file,
+                expr,
+                format!("`{base}` is not a struct, so it has no field `{field}`"),
+            );
+            return self.error_value();
+        };
+        let Some(info) = fields.get(&field) else {
+            self.report(
+                file,
+                expr,
+                format!("struct `{base}` has no field `{field}`"),
+            );
+            return self.error_value();
+        };
+
+        let mut block = Block::new("data_variable");
+        block
+            .fields
+            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+        let id = self.push_block(block);
+        Lowered {
+            input: info.ty.wrap(&id),
+            ty: info.ty,
+        }
     }
 
     fn lower_prefix(&mut self, file: usize, expr: &SyntaxNode) -> Lowered {
@@ -796,6 +1334,15 @@ impl Compiler<'_> {
         };
         let args = call_args(call);
 
+        if self.fns.contains_key(&callee) {
+            self.report(
+                file,
+                call,
+                "calling a function in an expression is not lowered yet (procedures cannot return)",
+            );
+            return self.error_value();
+        }
+
         match callee.as_str() {
             "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "ln" | "log" | "floor"
             | "ceil" | "abs" | "round" => {
@@ -866,7 +1413,21 @@ impl Compiler<'_> {
         if let Some(target) = self.targets.get_mut(self.active) {
             target.blocks.insert(id.clone(), block);
         }
+        self.map.insert(
+            id.clone(),
+            SourceRef {
+                file: self.active_file,
+                span: self.span,
+            },
+        );
         id
+    }
+
+    fn set_span(&mut self, node: &SyntaxNode) -> Span {
+        let previous = self.span;
+        let range = node.text_range();
+        self.span = Span::new(u32::from(range.start()), u32::from(range.end()));
+        previous
     }
 
     fn push(&mut self, chain: &mut Chain, block: Block) -> Id {
@@ -936,6 +1497,59 @@ impl Compiler<'_> {
 }
 
 // ---- syntax helpers ------------------------------------------------------------
+
+fn return_type(def: &SyntaxNode) -> Option<String> {
+    let type_ref = def
+        .children()
+        .find(|child| child.kind() == SyntaxKind::TypeRef)?;
+    type_ref
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == SyntaxKind::Ident)
+        .map(|token| token.text().to_owned())
+}
+
+fn argument_signature(def: &SyntaxNode) -> Vec<ArgSig> {
+    let Some(list) = def
+        .children()
+        .find(|child| child.kind() == SyntaxKind::ParamList)
+    else {
+        return Vec::new();
+    };
+
+    list.children()
+        .filter(|child| child.kind() == SyntaxKind::Param)
+        .enumerate()
+        .filter_map(|(index, param)| {
+            let name = direct_ident(&param)?;
+            let ty = param_type(&param);
+            Some(ArgSig {
+                id: format!("a{}", hash_hex(&format!("{name}:{index}"))),
+                name,
+                ty,
+            })
+        })
+        .collect()
+}
+
+fn param_type(param: &SyntaxNode) -> ValTy {
+    let text = param
+        .children()
+        .find(|child| child.kind() == SyntaxKind::TypeRef)
+        .and_then(|type_ref| {
+            type_ref
+                .children_with_tokens()
+                .filter_map(|element| element.into_token())
+                .find(|token| token.kind() == SyntaxKind::Ident)
+        })
+        .map(|token| token.text().to_owned());
+
+    match text.as_deref() {
+        Some("str") => ValTy::Text,
+        Some("bool") => ValTy::Bool,
+        _ => ValTy::Num,
+    }
+}
 
 fn direct_ident(node: &SyntaxNode) -> Option<String> {
     node.children_with_tokens()
@@ -1079,6 +1693,98 @@ mod tests {
     fn unsupported_constructs_are_reported() {
         let out = build("sprite Cat { when flag { struct S { x: f64 } } }");
         assert!(!out.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn compiles_a_unit_function_and_call() {
+        let src = "sprite Cat { fn go(n: f64) { change_x(n) } when flag { go(2.0) } }";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "procedures_definition")
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "procedures_prototype")
+        );
+
+        let call = blocks
+            .values()
+            .find(|block| block.opcode == "procedures_call")
+            .expect("call block");
+        let mutation = call.mutation.as_ref().expect("mutation");
+        assert_eq!(mutation["proccode"], "go %s");
+        assert_eq!(mutation["warp"], "false");
+    }
+
+    #[test]
+    fn warp_functions_mark_the_procedure() {
+        let src = "sprite Cat { warp fn go() { change_x(1.0) } when flag { go() } }";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let warp = sprite_blocks(&out)
+            .values()
+            .filter_map(|block| block.mutation.as_ref())
+            .any(|mutation| mutation["warp"] == "true");
+        assert!(warp, "expected a warp procedure");
+    }
+
+    #[test]
+    fn lets_become_scoped_variables() {
+        let src = "sprite Cat { when flag { let n = 2.0 say(n) } }";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        assert!(
+            out.sb3.project.targets[1]
+                .variables
+                .values()
+                .any(|(name, _)| name == "n"),
+            "expected a local variable"
+        );
+    }
+
+    #[test]
+    fn emits_a_source_map_for_every_block() {
+        let out = build("sprite Cat { when flag { say(\"a\") } }");
+        for id in sprite_blocks(&out).keys() {
+            assert!(out.map.blocks.contains_key(id), "no map entry for {id}");
+        }
+
+        let json = out.map.to_json(&["main.hd".to_owned()]);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(value["version"], 1);
+        assert!(
+            value["blocks"]
+                .as_object()
+                .is_some_and(|map| !map.is_empty())
+        );
+    }
+
+    #[test]
+    fn scalarises_struct_literals_into_fields() {
+        let src = "struct Vec2 { x: f64 y: f64 }\n\
+                   sprite Cat { when flag { let v: Vec2 = .{ x: 1.0, y: 2.0 } change_x(v.x) } }";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        let names: Vec<&str> = out.sb3.project.targets[1]
+            .variables
+            .values()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert!(names.contains(&"v.x"), "{names:?}");
+        assert!(names.contains(&"v.y"), "{names:?}");
+
+        assert!(
+            sprite_blocks(&out)
+                .values()
+                .any(|block| block.opcode == "motion_changexby")
+        );
     }
 
     #[test]

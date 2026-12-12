@@ -11,8 +11,9 @@ and every build is byte-for-byte reproducible.
 > import plus type resolution (M2), and a working `.sb3` pipeline (M3) are in. `heddle
 > check` resolves modules, imports, declared types, and names across files; `heddle fmt`
 > rewrites source canonically; `heddle build` emits a Scratch project that runs in the
-> real VM. Functions, structs, lists, and source maps are the next slice. See
-> [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
+> real VM, with procedures, `let` locals, struct literals scalarised to one variable per
+> field, and a source map beside every build. Lists, the decompiler, and the optimizer are
+> the next slices. See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why
 
