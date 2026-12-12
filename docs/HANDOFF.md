@@ -22,10 +22,11 @@ and what to do next. Keep it short enough to read first and specific enough to a
 heddle check std examples     # resolves modules/imports/types, reports spans
 heddle fmt [--check] std      # canonical formatting, idempotent
 heddle build examples --out dist/hello.sb3
+heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 100 tests: 36 syntax, 20 hir, 30 codegen, 7 sb3, 7 driver.
+- 106 tests: 37 syntax, 20 hir, 32 codegen, 10 sb3, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -66,6 +67,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - New `tools/vm-probe/diff.js` runs two projects for the same number of VM steps and
   requires identical variables, lists and sprite state. CI builds optimised and
   unoptimised and diffs them, so "the optimiser preserves semantics" is checked by the VM.
+- **Decompiler** (`heddle decompile`): block graph to Heddle source, covering handlers,
+  control flow, procedures, return slots (a `{fn}$ret` write becomes `return`, or a tail
+  expression), call temporaries (`call$N` pairs become `let`), lists, motion/looks/sound,
+  and the reporter set. Unknown opcodes become comments plus warnings, never guesses.
+  All seven examples round-trip: build -> decompile -> build -> VM diff (`--normalise`
+  for sanitised names).
+- Two more bugs found on the way: an explicit `stage { ... }` with no costume produced an
+  invalid sb3 (stages now always start with a backdrop costume), and hoisted string locals
+  were typed as `f64` because their initial value is `0` (the decompiler now infers text
+  from assignments).
 
 ## Next slice (planned)
 
@@ -73,13 +84,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
    add loop-invariant hoisting guarded by effects (`volatile` reads must not be hoisted
    across yields), and dead-block removal. Gate: >= 30% weighted cost cut with zero
    semantic diffs.
-2. **Decompiler** (`heddle-sb3`): block graph -> structured statements -> `.hd`, with
-   control-flow recovery for `if/else`, `repeat`, `forever`, `repeat_until`. Gate:
-   decompile -> recompile -> equivalent on the example corpus.
-3. **`heddle run`** (new `heddle-vmt`): drive `scratch-vm` from Rust over stdio JSON,
+2. **`heddle run`** (new `heddle-vmt`): drive `scratch-vm` from Rust over stdio JSON,
    replacing the one-off probe for tests. Gate: `heddle run examples/hello.hd` prints
    variable snapshots.
-4. Effects (`pure | volatile | mutate | yield`) in HIR, then inlining on top of them.
+3. Effects (`pure | volatile | mutate | yield`) in HIR, then inlining on top of them.
+4. Decompiler round 2: block-level `heddle diff`, and preserving SoA structure instead of
+   flattening packed lists to scalar lists.
 
 ## Known gaps
 

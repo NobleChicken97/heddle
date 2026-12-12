@@ -13,6 +13,7 @@ Status: accepted 2026-12-12. Phase: M2 in progress.
 | M2 effects | deferred | needed for legal inlining, so it lands with M5 |
 | M3 codegen | in progress | handlers, procedures, locals, struct scalarisation, struct-of-arrays lists, string ops, returning functions, source maps; VM-verified |
 | M5 optimizer, step 1 | done | constant folding, algebraic identities, constant-branch elimination; `heddle bench` reports 9.6% fewer blocks on the example corpus; optimised and unoptimised builds are differentially tested in the VM |
+| M7 decompiler | partial | `heddle decompile` reconstructs handlers, control flow, procedures, return slots, lists, motion/looks/sound and reporters; all seven examples round-trip through `decompile -> build -> VM diff` |
 
 ### M3 struct-of-arrays
 
