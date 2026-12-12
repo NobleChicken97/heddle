@@ -4,7 +4,7 @@
 // the constant `if true` loses its control block. The probe checks the values,
 // not the block count, so a fold that is wrong cannot pass.
 
-sprite Cat {
+sprite Folder {
     when flag {
         let total: f64 = 2.0 + 3.0 * 4.0
         let label: str = "he" + "d" + "dle"

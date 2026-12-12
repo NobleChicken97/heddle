@@ -57,6 +57,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Corpus result: 94 raw blocks -> 85 optimised, 9.6% saved, 6 folds and 3 simplifications.
 - New `examples/optimize.hd` is asserted in the VM by CI (`total=14`, `label=heddle`,
   `scaled=14`, x increased), so a wrong fold cannot pass.
+- Bug found by the differential test: sprites were matched to targets **by name**, so every
+  file declaring `sprite Cat` emitted its scripts onto the first Cat (and collected its
+  variables there). Pairing is now positional; two sprites with the same name keep their
+  own scripts and their own variables. Regression test included.
+- New `tools/vm-probe/diff.js` runs two projects for the same number of VM steps and
+  requires identical variables, lists and sprite state. CI builds optimised and
+  unoptimised and diffs them, so "the optimiser preserves semantics" is checked by the VM.
 
 ## Next slice (planned)
 

@@ -105,10 +105,15 @@ jobs:
         run: |
           node tools/vm-probe/probe.js dist/hello.sb3 \
             --expect-x-increase \
+            --sprite Folder \
             --expect-var total=14 \
             --expect-var label=heddle \
-            --expect-var scaled=14 \
-            --sprite Cat
+            --expect-var scaled=14
+
+      - name: the optimiser preserves behaviour
+        run: |
+          cargo run -q -p heddle-cli -- build examples --out dist/raw.sb3 --no-opt
+          node tools/vm-probe/diff.js dist/hello.sb3 dist/raw.sb3 --steps 60
 
       - uses: actions/upload-artifact@v4
         with:

@@ -143,6 +143,7 @@ pub fn compile_with(
         in_function: false,
         optimize: options.optimize,
         stats: Stats::default(),
+        sprite_targets: Vec::new(),
     };
     compiler.run();
 
@@ -443,6 +444,7 @@ struct Compiler<'a> {
     in_function: bool,
     optimize: bool,
     stats: Stats,
+    sprite_targets: Vec<usize>,
 }
 
 impl Compiler<'_> {
@@ -478,6 +480,7 @@ impl Compiler<'_> {
             let mut target = Target::sprite(sprite.name.clone(), layer);
             self.attach_costume(&mut target, "costume1");
             self.targets.push(target);
+            self.sprite_targets.push(self.targets.len() - 1);
         }
         let _ = layer;
     }
@@ -511,15 +514,17 @@ impl Compiler<'_> {
             }
         }
 
+        let mut cursor = 0_usize;
         for sprite in &self.project.sprites {
             if sprite.is_stage {
                 continue;
             }
-            let Some(target) = self
-                .targets
-                .iter_mut()
-                .find(|target| !target.is_stage && target.name == sprite.name)
-            else {
+            // Pair by position: duplicate sprite names are distinct targets.
+            let Some(&index) = self.sprite_targets.get(cursor) else {
+                continue;
+            };
+            cursor += 1;
+            let Some(target) = self.targets.get_mut(index) else {
                 continue;
             };
             for var in &sprite.vars {
@@ -535,6 +540,11 @@ impl Compiler<'_> {
     }
 
     fn emit_scripts(&mut self) {
+        // Sprites are paired with targets by position, not by name: two files may both
+        // declare `sprite Cat`, and each must keep its own scripts.
+        let mut pending: std::collections::VecDeque<usize> =
+            self.sprite_targets.iter().copied().collect();
+
         for (file_index, parsed) in self.files.iter().enumerate() {
             let root = parsed.syntax();
             for node in root.descendants() {
@@ -543,17 +553,9 @@ impl Compiler<'_> {
                         self.emit_body(file_index, &node, 0);
                     }
                     SyntaxKind::SpriteDef => {
-                        let Some(name) = direct_ident(&node) else {
-                            continue;
-                        };
-                        let Some(index) = self
-                            .targets
-                            .iter()
-                            .position(|target| !target.is_stage && target.name == name)
-                        else {
-                            continue;
-                        };
-                        self.emit_body(file_index, &node, index);
+                        if let Some(target) = pending.pop_front() {
+                            self.emit_body(file_index, &node, target);
+                        }
                     }
                     _ => {}
                 }
@@ -3603,6 +3605,43 @@ mod tests {
         );
         let json = serde_json::to_string(&out.sb3.project).expect("json");
         assert!(json.contains("\"heddle\""), "the joined literal is missing");
+    }
+
+    #[test]
+    fn duplicate_sprite_names_get_their_own_scripts() {
+        let out = build(
+            "sprite Cat { var a: f64 = 1.0 when flag { change_x(1.0) } }\nsprite Cat { var b: f64 = 2.0 when flag { change_y(1.0) } }\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        assert_eq!(out.sb3.project.targets.len(), 3, "stage plus two sprites");
+
+        let first = &out.sb3.project.targets[1];
+        let second = &out.sb3.project.targets[2];
+        assert_eq!(
+            first.blocks.values().filter(|b| b.top_level).count(),
+            1,
+            "the first Cat must own exactly its own hat"
+        );
+        assert_eq!(second.blocks.values().filter(|b| b.top_level).count(), 1);
+        assert!(
+            first
+                .blocks
+                .values()
+                .any(|b| b.opcode == "motion_changexby")
+        );
+        assert!(
+            second
+                .blocks
+                .values()
+                .any(|b| b.opcode == "motion_changeyby")
+        );
+        assert!(
+            !first
+                .blocks
+                .values()
+                .any(|b| b.opcode == "motion_changeyby"),
+            "the second sprite's script leaked into the first"
+        );
     }
 
     #[test]
