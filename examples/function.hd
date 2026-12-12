@@ -1,0 +1,21 @@
+// Returning functions: a Scratch procedure cannot hand back a value, so the compiler
+// gives the function a return slot and copies it into a per-call-site temporary.
+
+sprite Cat {
+    var result: f64 = 0
+
+    fn double(n: f64) -> f64 {
+        n * 2.0
+    }
+
+    fn clamp_low(n: f64) -> f64 {
+        if n < 0.0 {
+            return 0.0
+        }
+        n
+    }
+
+    when flag {
+        result = double(21.0) + clamp_low(-5.0)
+    }
+}

@@ -19,6 +19,10 @@ async function main() {
   const expectX = args.includes('--expect-x-increase');
   const expectedList = option(args, '--expect-list');
   const expectedSprite = option(args, '--sprite') || 'Cat';
+  const expectedVars = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--expect-var') expectedVars.push(args[i + 1] || '');
+  }
 
   const vm = new VM();
   vm.attachStorage(new ScratchStorage());
@@ -60,6 +64,22 @@ async function main() {
   if (expectX && !(after > before)) {
     console.error('FAIL: sprite did not move');
     process.exit(1);
+  }
+
+  for (const spec of expectedVars) {
+    const [name, value] = spec.split('=');
+    const variable = Object.values(cat.variables || {}).find(
+      v => v.type !== 'list' && v.name === name
+    );
+    if (!variable) {
+      console.error(`FAIL: no variable named ${name}`);
+      process.exit(1);
+    }
+    if (String(variable.value) !== value) {
+      console.error(`FAIL: ${name} = ${variable.value}, expected ${value}`);
+      process.exit(1);
+    }
+    console.log(`${name} matches ${value}`);
   }
 
   if (expectedList) {

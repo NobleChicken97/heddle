@@ -103,6 +103,10 @@ pub fn compile(project: &HirProject, files: &[heddle_syntax::Parse]) -> Output {
         counter: 0,
         seed: "heddle".to_owned(),
         active: 0,
+        pending: Vec::new(),
+        return_slot: None,
+        call_counter: 0,
+        in_function: false,
     };
     compiler.run();
 
@@ -192,6 +196,7 @@ struct FnSig {
     proccode: String,
     args: Vec<ArgSig>,
     warp: bool,
+    ret: Option<VarInfo>,
 }
 
 #[derive(Debug, Default)]
@@ -225,6 +230,10 @@ struct Compiler<'a> {
     counter: u64,
     seed: String,
     active: usize,
+    pending: Vec<Id>,
+    return_slot: Option<VarInfo>,
+    call_counter: u64,
+    in_function: bool,
 }
 
 impl Compiler<'_> {
@@ -402,25 +411,15 @@ impl Compiler<'_> {
                 .children()
                 .find(|child| child.kind() == SyntaxKind::Block)
             {
-                self.emit_statements(file, &body, &mut chain);
+                self.emit_statements(file, &body, &mut chain, None);
             }
         }
     }
 
-    fn register_fn(&mut self, file: usize, def: &SyntaxNode) {
+    fn register_fn(&mut self, _file: usize, def: &SyntaxNode) {
         let Some(name) = direct_ident(def) else {
             return;
         };
-        if let Some(ret) = return_type(def) {
-            if ret != "unit" {
-                self.report(
-                    file,
-                    def,
-                    format!("returning function `{name}` is not lowered yet"),
-                );
-                return;
-            }
-        }
 
         let args = argument_signature(def);
         let warp = direct_token(def, SyntaxKind::Warp).is_some();
@@ -429,12 +428,38 @@ impl Compiler<'_> {
             proccode.push_str(if arg.ty == ValTy::Bool { " %b" } else { " %s" });
         }
 
+        // Scratch procedures cannot return a value, so a returning function gets a
+        // dedicated variable that its body assigns and its call sites read.
+        let ret = match return_type(def).as_deref() {
+            None | Some("unit") => None,
+            Some(text) => {
+                let ty = match text {
+                    "str" => ValTy::Text,
+                    "bool" => ValTy::Bool,
+                    _ => ValTy::Num,
+                };
+                let unique = self.unique_var_name(&format!("{name}$ret"));
+                let id = self.local_var_id(&unique);
+                if let Some(target) = self.targets.get_mut(self.active) {
+                    target
+                        .variables
+                        .insert(id.clone(), (unique.clone(), Value::from(0)));
+                }
+                Some(VarInfo {
+                    name: unique,
+                    id,
+                    ty,
+                })
+            }
+        };
+
         self.fns.insert(
             name,
             FnSig {
                 proccode,
                 args,
                 warp,
+                ret,
             },
         );
     }
@@ -501,12 +526,16 @@ impl Compiler<'_> {
             );
         }
         self.scopes.push(scope);
+        self.return_slot = sig.ret.clone();
+        self.in_function = true;
 
         let mut chain = Chain {
             first: Some(definition_id.clone()),
             last: Some(definition_id.clone()),
         };
-        self.emit_statements(file, &body, &mut chain);
+        self.emit_statements(file, &body, &mut chain, sig.ret.as_ref());
+        self.in_function = false;
+        self.return_slot = None;
         self.scopes.pop();
     }
 
@@ -570,12 +599,37 @@ impl Compiler<'_> {
 
     // ---- statements -----------------------------------------------------------
 
-    fn emit_statements(&mut self, file: usize, block: &SyntaxNode, chain: &mut Chain) {
+    fn emit_statements(
+        &mut self,
+        file: usize,
+        block: &SyntaxNode,
+        chain: &mut Chain,
+        tail: Option<&VarInfo>,
+    ) {
         self.scopes.push(BTreeMap::new());
         self.hoist_locals(block);
-        for statement in block.children() {
-            self.emit_statement(file, &statement, chain);
+
+        let statements: Vec<SyntaxNode> = block.children().collect();
+        let last = statements.len().checked_sub(1);
+
+        for (index, statement) in statements.iter().enumerate() {
+            if Some(index) == last {
+                if let (Some(info), SyntaxKind::ExprStmt) = (tail, statement.kind()) {
+                    if let Some(expression) = statement.children().next() {
+                        let value = self.lower_value(file, &expression);
+                        let mut store = Block::new("data_setvariableto");
+                        store
+                            .fields
+                            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+                        store.inputs.insert("VALUE".to_owned(), value.input);
+                        self.push(chain, store);
+                    }
+                    continue;
+                }
+            }
+            self.emit_statement(file, statement, chain);
         }
+
         self.scopes.pop();
     }
 
@@ -825,13 +879,42 @@ impl Compiler<'_> {
                 }
             }
             SyntaxKind::AssignStmt => self.emit_assignment(file, statement, chain),
-            SyntaxKind::ReturnStmt => {
-                self.report(file, statement, "`return` is not lowered yet");
-            }
+            SyntaxKind::ReturnStmt => self.emit_return(file, statement, chain),
             SyntaxKind::LetStmt | SyntaxKind::VarDecl => self.emit_let(file, statement, chain),
             _ => self.report(file, statement, "unsupported statement"),
         }
         self.span = previous;
+        self.pending.clear();
+    }
+
+    fn emit_return(&mut self, file: usize, statement: &SyntaxNode, chain: &mut Chain) {
+        if !self.in_function {
+            self.report(file, statement, "`return` outside a function");
+            return;
+        }
+
+        if let Some(info) = self.return_slot.clone() {
+            if let Some(expression) = statement.children().next() {
+                let value = self.lower_value(file, &expression);
+                let mut store = Block::new("data_setvariableto");
+                store
+                    .fields
+                    .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+                store.inputs.insert("VALUE".to_owned(), value.input);
+                self.push(chain, store);
+            }
+        }
+
+        // `stop this script` inside a custom block returns to the caller.
+        let mut stop = Block::new("control_stop");
+        stop.fields
+            .insert("STOP_OPTION".to_owned(), json!(["this script"]));
+        stop.mutation = Some(json!({
+            "tagName": "mutation",
+            "children": [],
+            "hasnext": "false",
+        }));
+        self.push(chain, stop);
     }
 
     fn emit_expression_statement(&mut self, file: usize, expr: &SyntaxNode, chain: &mut Chain) {
@@ -850,7 +933,7 @@ impl Compiler<'_> {
             SyntaxKind::ForExpr => self.emit_for(file, expr, chain),
             SyntaxKind::BlockExpr => {
                 if let Some(body) = expr.children().find(|c| c.kind() == SyntaxKind::Block) {
-                    self.emit_statements(file, &body, chain);
+                    self.emit_statements(file, &body, chain, None);
                 }
             }
             _ => self.report(file, expr, "expression has no effect"),
@@ -1082,7 +1165,7 @@ impl Compiler<'_> {
             .children()
             .find(|child| child.kind() == SyntaxKind::Block)
         {
-            self.emit_statements(file, &body, &mut body_chain);
+            self.emit_statements(file, &body, &mut body_chain, None);
         }
 
         let mut step = Block::new("data_changevariableby");
@@ -1123,6 +1206,45 @@ impl Compiler<'_> {
         info
     }
 
+    fn build_procedure_call(&mut self, file: usize, call: &SyntaxNode, sig: &FnSig) -> Block {
+        let args = call_args(call);
+        let ids: Vec<&str> = sig.args.iter().map(|arg| arg.id.as_str()).collect();
+        let mut block = Block::new("procedures_call");
+        block.mutation = Some(json!({
+            "tagName": "mutation",
+            "children": [],
+            "proccode": sig.proccode,
+            "argumentids": serde_json::to_string(&ids).unwrap_or_default(),
+            "warp": if sig.warp { "true" } else { "false" },
+        }));
+
+        for (arg_sig, arg_node) in sig.args.iter().zip(args.iter()) {
+            let lowered = self.lower_value(file, arg_node);
+            block.inputs.insert(arg_sig.id.clone(), lowered.input);
+        }
+        block
+    }
+
+    fn variable_block(&mut self, info: &VarInfo) -> Id {
+        let mut block = Block::new("data_variable");
+        block
+            .fields
+            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+        self.push_block(block)
+    }
+
+    fn call_temp(&mut self, ty: ValTy) -> VarInfo {
+        self.call_counter += 1;
+        let name = self.unique_var_name(&format!("call${}", self.call_counter));
+        let id = self.local_var_id(&name);
+        if let Some(target) = self.targets.get_mut(self.active) {
+            target
+                .variables
+                .insert(id.clone(), (name.clone(), Value::from(0)));
+        }
+        VarInfo { name, id, ty }
+    }
+
     fn emit_call_statement(
         &mut self,
         file: usize,
@@ -1135,21 +1257,7 @@ impl Compiler<'_> {
         let mut fields = BTreeMap::new();
 
         if let Some(sig) = self.fns.get(callee).cloned() {
-            let ids: Vec<&str> = sig.args.iter().map(|arg| arg.id.as_str()).collect();
-            let mut block = Block::new("procedures_call");
-            block.mutation = Some(json!({
-                "tagName": "mutation",
-                "children": [],
-                "proccode": sig.proccode,
-                "argumentids": serde_json::to_string(&ids).unwrap_or_default(),
-                "warp": if sig.warp { "true" } else { "false" },
-            }));
-
-            for (arg_sig, arg_node) in sig.args.iter().zip(args.iter()) {
-                let lowered = self.lower_value(file, arg_node);
-                block.inputs.insert(arg_sig.id.clone(), lowered.input);
-            }
-
+            let block = self.build_procedure_call(file, call, &sig);
             self.push(chain, block);
             return;
         }
@@ -1583,13 +1691,33 @@ impl Compiler<'_> {
         };
         let args = call_args(call);
 
-        if self.fns.contains_key(&callee) {
-            self.report(
-                file,
-                call,
-                "calling a function in an expression is not lowered yet (procedures cannot return)",
-            );
-            return self.error_value();
+        if let Some(sig) = self.fns.get(&callee).cloned() {
+            let Some(ret) = sig.ret.clone() else {
+                self.report(file, call, format!("`{callee}` does not return a value"));
+                return self.error_value();
+            };
+
+            let block = self.build_procedure_call(file, call, &sig);
+            let call_id = self.push_block(block);
+            self.pending.push(call_id);
+
+            // Copy the return slot into a per-call-site temporary: two calls in one
+            // expression must not overwrite each other's results.
+            let temp = self.call_temp(ret.ty);
+            let ret_read = self.variable_block(&ret);
+            let mut copy = Block::new("data_setvariableto");
+            copy.fields
+                .insert("VARIABLE".to_owned(), json!([temp.name, temp.id]));
+            copy.inputs
+                .insert("VALUE".to_owned(), ret.ty.wrap(&ret_read));
+            let copy_id = self.push_block(copy);
+            self.pending.push(copy_id);
+
+            let temp_read = self.variable_block(&temp);
+            return Lowered {
+                input: temp.ty.wrap(&temp_read),
+                ty: temp.ty,
+            };
         }
 
         match callee.as_str() {
@@ -1966,7 +2094,29 @@ impl Compiler<'_> {
         previous
     }
 
+    /// Chains calls hoisted out of the expression that is about to be emitted.
+    fn flush_pending(&mut self, chain: &mut Chain) {
+        let pending = std::mem::take(&mut self.pending);
+        for id in pending {
+            if let Some(target) = self.targets.get_mut(self.active) {
+                if let Some(last) = &chain.last {
+                    if let Some(previous) = target.blocks.get_mut(last) {
+                        previous.next = Some(id.clone());
+                    }
+                }
+                if let Some(entry) = target.blocks.get_mut(&id) {
+                    entry.parent = chain.last.clone();
+                }
+            }
+            if chain.first.is_none() {
+                chain.first = Some(id.clone());
+            }
+            chain.last = Some(id);
+        }
+    }
+
     fn push(&mut self, chain: &mut Chain, block: Block) -> Id {
+        self.flush_pending(chain);
         let id = self.push_block(block);
         if let Some(target) = self.targets.get_mut(self.active) {
             if let Some(last) = &chain.last {
@@ -1990,7 +2140,7 @@ impl Compiler<'_> {
             first: None,
             last: None,
         };
-        self.emit_statements(file, block, &mut chain);
+        self.emit_statements(file, block, &mut chain, None);
         let first = chain.first?;
         if let Some(target) = self.targets.get_mut(self.active) {
             if let Some(entry) = target.blocks.get_mut(&first) {
@@ -2351,6 +2501,66 @@ mod tests {
                 .values()
                 .any(|block| block.opcode == "data_deletealloflist")
         );
+    }
+
+    #[test]
+    fn a_tail_expression_becomes_the_return_value() {
+        let src = "sprite Cat {\n    fn double(n: f64) -> f64 { n * 2.0 }\n    when flag { set_x(double(21.0)) }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "procedures_definition")
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "procedures_call")
+        );
+        let stores = blocks
+            .values()
+            .filter(|block| block.opcode == "data_setvariableto")
+            .count();
+        assert!(stores >= 2, "expected a body store and a call-site copy");
+    }
+
+    #[test]
+    fn return_stops_the_procedure() {
+        let src = "sprite Cat {\n    fn pick(n: f64) -> f64 {\n        if n > 0.0 { return 1.0 }\n        0.0\n    }\n    when flag { set_x(pick(1.0)) }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        assert!(
+            sprite_blocks(&out)
+                .values()
+                .any(|block| block.opcode == "control_stop")
+        );
+    }
+
+    #[test]
+    fn two_calls_in_one_expression_use_distinct_temporaries() {
+        let src = "sprite Cat {\n    fn one() -> f64 { 1.0 }\n    when flag { set_x(one() + one()) }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert_eq!(
+            blocks
+                .values()
+                .filter(|block| block.opcode == "procedures_call")
+                .count(),
+            2
+        );
+        let temps: Vec<&str> = blocks
+            .values()
+            .filter(|block| block.opcode == "data_setvariableto")
+            .filter_map(|block| block.fields.get("VARIABLE"))
+            .filter_map(|value| value.get(0))
+            .filter_map(|value| value.as_str())
+            .filter(|name| name.starts_with("call$"))
+            .collect();
+        assert_eq!(temps.len(), 2, "{temps:?}");
+        assert_ne!(temps[0], temps[1], "{temps:?}");
     }
 
     #[test]
