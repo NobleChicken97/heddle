@@ -8,7 +8,13 @@ authors.workspace = true
 repository.workspace = true
 description = "The heddle command line tool."
 
+[[bin]]
+name = "heddle"
+path = "src/main.rs"
+
 [dependencies]
+heddle-driver = { path = "../heddle-driver" }
+heddle-syntax = { path = "../heddle-syntax" }
 
 [lints]
 workspace = true

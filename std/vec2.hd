@@ -44,5 +44,9 @@ fn length_squared(v: Vec2) -> f64 {
 
 fn normalized(v: Vec2) -> Vec2 {
     let len = length(v)
-    if len == 0.0 { zero() } else { scale(v, 1.0 / len) }
+    if len == 0.0 {
+        zero()
+    } else {
+        scale(v, 1.0 / len)
+    }
 }

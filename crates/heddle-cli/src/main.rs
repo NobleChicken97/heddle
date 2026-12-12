@@ -1,29 +1,35 @@
 //! The `heddle` command line tool.
 
+use std::fs;
+use std::path::PathBuf;
 use std::process::ExitCode;
+
+use heddle_driver::{LineIndex, SourceFile, collect_sources, formatted};
+use heddle_syntax::parse;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Exit code for a command that is recognised but not implemented yet.
+const NOT_IMPLEMENTED: u8 = 2;
+
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    match args.first().map(String::as_str) {
         None | Some("--version" | "-V") => {
             println!("heddle {VERSION}");
             ExitCode::SUCCESS
         }
         Some("--help" | "-h" | "help") => {
-            println!("heddle {VERSION}");
-            println!();
-            println!("usage: heddle <command>");
-            println!();
-            println!("commands:");
-            println!("  build       compile the current package to an .sb3");
-            println!("  check       type-check without emitting");
-            println!("  test        run the test suite against a real Scratch VM");
-            println!("  bench       report block count and measured cost");
-            println!("  decompile   turn an .sb3 into Heddle source");
-            println!("  diff        block-level diff of two projects");
+            print_help();
             ExitCode::SUCCESS
+        }
+        Some("check") => cmd_check(&args[1..]),
+        Some("fmt") => cmd_fmt(&args[1..]),
+        Some("build" | "test" | "bench" | "decompile" | "diff" | "new" | "add") => {
+            let command = args.first().map_or("", String::as_str);
+            eprintln!("heddle: `{command}` is not implemented yet (see docs/PLAN.md)");
+            ExitCode::from(NOT_IMPLEMENTED)
         }
         Some(other) => {
             eprintln!("heddle: unknown command `{other}`");
@@ -31,4 +37,139 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn print_help() {
+    println!("heddle {VERSION}");
+    println!();
+    println!("usage: heddle <command> [options] [paths...]");
+    println!();
+    println!("commands:");
+    println!("  check       parse and type-check files, reporting diagnostics");
+    println!("  fmt         rewrite files in canonical format");
+    println!("    --check   report files that would change, without writing");
+    println!();
+    println!("planned:");
+    println!("  build       compile the current package to an .sb3");
+    println!("  test        run the test suite against a real Scratch VM");
+    println!("  bench       report block count and measured cost");
+    println!("  decompile   turn an .sb3 into Heddle source");
+    println!("  diff        block-level diff of two projects");
+}
+
+fn collect(args: &[String]) -> Result<Vec<PathBuf>, String> {
+    let roots: Vec<String> = if args.is_empty() {
+        vec![".".to_owned()]
+    } else {
+        args.to_vec()
+    };
+
+    let mut files = Vec::new();
+    for root in roots {
+        let found = collect_sources(&root).map_err(|error| format!("{root}: {error}"))?;
+        files.extend(found);
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn cmd_check(args: &[String]) -> ExitCode {
+    let files = match collect(args) {
+        Ok(files) => files,
+        Err(message) => {
+            eprintln!("heddle: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if files.is_empty() {
+        eprintln!("heddle: no .hd files found");
+        return ExitCode::FAILURE;
+    }
+
+    let mut errors = 0_usize;
+    for path in &files {
+        let file = match SourceFile::read(path) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("{}: {error}", path.display());
+                errors += 1;
+                continue;
+            }
+        };
+
+        let parsed = parse(&file.text);
+        let index = LineIndex::new(&file.text);
+        for error in parsed.errors() {
+            let (line, column) = index.line_col(&file.text, error.span.start());
+            println!(
+                "{}:{line}:{column}: error: {}",
+                file.path.display(),
+                error.message
+            );
+            errors += 1;
+        }
+    }
+
+    if errors == 0 {
+        println!("checked {} file(s): no errors", files.len());
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("{errors} error(s) across {} file(s)", files.len());
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_fmt(args: &[String]) -> ExitCode {
+    let check_only = args.iter().any(|arg| arg == "--check");
+    let roots: Vec<String> = args
+        .iter()
+        .filter(|arg| !arg.starts_with("--"))
+        .cloned()
+        .collect();
+
+    let files = match collect(&roots) {
+        Ok(files) => files,
+        Err(message) => {
+            eprintln!("heddle: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut changed = 0_usize;
+    for path in &files {
+        let file = match SourceFile::read(path) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("{}: {error}", path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let formatted = formatted(&file.text);
+        if formatted == file.text {
+            continue;
+        }
+
+        changed += 1;
+        if check_only {
+            println!("would reformat {}", file.path.display());
+        } else if let Err(error) = fs::write(&file.path, &formatted) {
+            eprintln!("{}: {error}", file.path.display());
+            return ExitCode::FAILURE;
+        } else {
+            println!("reformatted {}", file.path.display());
+        }
+    }
+
+    if check_only && changed > 0 {
+        eprintln!("{changed} file(s) need formatting");
+        return ExitCode::FAILURE;
+    }
+
+    if changed == 0 {
+        println!("{} file(s) already formatted", files.len());
+    }
+    ExitCode::SUCCESS
 }

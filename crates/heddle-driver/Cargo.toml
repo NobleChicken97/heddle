@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Incremental compilation driver and query database."
 
 [dependencies]
+heddle-syntax = { path = "../heddle-syntax" }
 
 [lints]
 workspace = true

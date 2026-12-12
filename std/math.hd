@@ -9,15 +9,27 @@ global PI: f64 = 3.141592653589793
 global TAU: f64 = 6.283185307179586
 
 fn abs(x: f64) -> f64 {
-    if x < 0.0 { -x } else { x }
+    if x < 0.0 {
+        -x
+    } else {
+        x
+    }
 }
 
 fn min(a: f64, b: f64) -> f64 {
-    if a < b { a } else { b }
+    if a < b {
+        a
+    } else {
+        b
+    }
 }
 
 fn max(a: f64, b: f64) -> f64 {
-    if a > b { a } else { b }
+    if a > b {
+        a
+    } else {
+        b
+    }
 }
 
 fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
@@ -29,7 +41,13 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 }
 
 fn sign(x: f64) -> f64 {
-    if x < 0.0 { -1.0 } else if x > 0.0 { 1.0 } else { 0.0 }
+    if x < 0.0 {
+        -1.0
+    } else if x > 0.0 {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 fn sqrt(x: f64) -> f64 {

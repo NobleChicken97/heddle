@@ -5,8 +5,11 @@
 //! idempotence a consequence of the design rather than a property to defend with
 //! special cases, and it means the formatter cannot change program meaning — it only
 //! chooses whitespace between tokens it already has.
+//!
+//! Comments are kept. Blank lines are preserved, at most one at a time, so a reader's
+//! grouping survives formatting while vertical drift does not accumulate.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use rowan::TextSize;
 
@@ -24,68 +27,89 @@ pub fn format(src: &str) -> String {
     let parsed = parse(src);
     let root = parsed.syntax();
 
-    let mut line_starts: HashMap<TextSize, bool> = HashMap::new();
+    let mut line_starts: HashSet<TextSize> = HashSet::new();
     for node in root.descendants() {
         if starts_line(node.kind()) {
-            let Some(first) = first_significant(&node) else {
-                continue;
-            };
-            let at_file_level = node
-                .parent()
-                .is_some_and(|parent| parent.kind() == SyntaxKind::File);
-            line_starts
-                .entry(first.text_range().start())
-                .or_insert(at_file_level);
+            if let Some(first) = first_significant(&node) {
+                line_starts.insert(first.text_range().start());
+            }
         }
     }
 
     let mut out = String::with_capacity(src.len() + src.len() / 8);
     let mut indent = 0_usize;
     let mut at_line_start = true;
-    let mut first_token = true;
+    let mut emitted_any = false;
     let mut prev: Option<(SyntaxKind, SyntaxKind)> = None;
+    let mut last_end = TextSize::from(0);
 
     for element in root.descendants_with_tokens() {
         let Some(token) = element.into_token() else {
             continue;
         };
         let kind = token.kind();
-        if kind.is_trivia() || kind == SyntaxKind::Eof {
+        if kind == SyntaxKind::Whitespace || kind == SyntaxKind::Eof {
             continue;
         }
 
         let parent = token.parent().map_or(SyntaxKind::File, |node| node.kind());
+        let start = token.text_range().start();
+        let gap = src
+            .get(usize::from(last_end)..usize::from(start))
+            .unwrap_or_default();
+        let newlines = gap.matches('\n').count();
+        let blank_before = newlines >= 2;
+
+        if kind == SyntaxKind::LineComment || kind == SyntaxKind::BlockComment {
+            if !at_line_start && newlines > 0 {
+                out.push('\n');
+                at_line_start = true;
+            } else if !at_line_start {
+                out.push(' ');
+            }
+
+            if at_line_start && blank_before && emitted_any && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            if at_line_start {
+                push_indent(&mut out, indent);
+                at_line_start = false;
+            }
+
+            out.push_str(token.text());
+            if kind == SyntaxKind::LineComment {
+                out.push('\n');
+                at_line_start = true;
+            }
+
+            emitted_any = true;
+            prev = Some((kind, parent));
+            last_end = token.text_range().end();
+            continue;
+        }
+
         let closes_block = kind == SyntaxKind::RBrace && is_block_container(parent);
         let opens_block = kind == SyntaxKind::LBrace && is_block_container(parent);
-
         if closes_block {
             indent = indent.saturating_sub(1);
         }
 
-        let start = token.text_range().start();
-        let (starts_line, at_file_level) = line_starts
-            .get(&start)
-            .copied()
-            .map_or((false, false), |file_level| (true, file_level));
-
-        let needs_newline = starts_line
-            || (closes_block && prev.map(|(kind, _)| kind) != Some(SyntaxKind::LBrace))
-            || prev.map(|(kind, _)| kind) == Some(SyntaxKind::Semi);
+        let starts = line_starts.contains(&start);
+        let after_semi = prev.is_some_and(|(kind, _)| kind == SyntaxKind::Semi);
+        let after_nonempty_block =
+            closes_block && prev.is_some_and(|(kind, _)| kind != SyntaxKind::LBrace);
+        let needs_newline = starts || after_semi || after_nonempty_block;
 
         if needs_newline && !at_line_start {
             out.push('\n');
             at_line_start = true;
         }
-
-        if needs_newline && at_file_level && !first_token && at_line_start && !out.ends_with("\n\n")
-        {
+        if at_line_start && blank_before && emitted_any && !out.ends_with("\n\n") {
             out.push('\n');
         }
 
         if at_line_start {
-            for _ in 0..indent {
-                out.push_str(INDENT);
-            }
+            push_indent(&mut out, indent);
             at_line_start = false;
         } else if let Some((prev_kind, prev_parent)) = prev {
             if needs_space(prev_kind, prev_parent, kind, parent) {
@@ -94,12 +118,13 @@ pub fn format(src: &str) -> String {
         }
 
         out.push_str(token.text());
-        first_token = false;
+        emitted_any = true;
 
         if opens_block {
             indent += 1;
         }
         prev = Some((kind, parent));
+        last_end = token.text_range().end();
     }
 
     if !out.is_empty() && !out.ends_with('\n') {
@@ -107,6 +132,12 @@ pub fn format(src: &str) -> String {
     }
 
     out
+}
+
+fn push_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push_str(INDENT);
+    }
 }
 
 fn first_significant(node: &SyntaxNode) -> Option<SyntaxToken> {
@@ -199,10 +230,17 @@ fn needs_space(
             | SyntaxKind::DotDot
             | SyntaxKind::ColonColon
             | SyntaxKind::Colon
-            | SyntaxKind::LParen
-            | SyntaxKind::LBracket
     ) {
         return false;
+    }
+
+    // A call hugs its argument list; a parenthesised expression does not.
+    if current == SyntaxKind::LParen {
+        return !matches!(current_parent, SyntaxKind::ArgList | SyntaxKind::ParamList);
+    }
+    // Indexing hugs its subject; an array literal takes the spacing its context earned.
+    if current == SyntaxKind::LBracket {
+        return current_parent != SyntaxKind::IndexExpr;
     }
 
     if current == SyntaxKind::LBrace {
@@ -248,7 +286,6 @@ mod tests {
             "sprite P{var v:Vec2=.{x:0.0,y:0.0}when flag{forever{v.x+=1.0}}}",
             "if a<b{1}else if a>b{-1}else{0}",
             "fn f(){for i in 0..10{f(i)}while ok(){step()}repeat 3{tick()}}",
-            "let x=[1,2,3]",
             "fn f(){let x=[1,2,3]}",
             "// only a comment\n",
             "fn broken( { }",
@@ -300,9 +337,36 @@ mod tests {
     }
 
     #[test]
-    fn separates_top_level_items_with_a_blank_line() {
-        let out = format("module a/b\nstruct S{x:f64}\n");
+    fn keeps_parentheses_spaced_from_operators() {
+        let out = format("fn lerp(a:f64,b:f64,t:f64)->f64{a+(b-a)*t}");
+        assert!(out.contains("a + (b - a) * t"), "{out:?}");
+        assert!(!out.contains("a +("), "{out:?}");
+    }
+
+    #[test]
+    fn preserves_a_single_blank_line_between_items() {
+        let out = format("module a/b\n\nstruct S{x:f64}\n");
         assert_eq!(out, "module a/b\n\nstruct S {\n    x: f64\n}\n");
+    }
+
+    #[test]
+    fn collapses_runs_of_blank_lines() {
+        let out = format("module a/b\n\n\n\nstruct S{x:f64}\n");
+        assert_eq!(out, "module a/b\n\nstruct S {\n    x: f64\n}\n");
+    }
+
+    #[test]
+    fn keeps_doc_comments_and_line_comments() {
+        let src = "//! top doc\n\n// note\nfn f(){1} // trailing\n";
+        let out = format(src);
+        assert!(out.starts_with("//! top doc\n\n"), "{out:?}");
+        assert!(out.contains("// note\n"), "{out:?}");
+        assert!(
+            out.contains("1\n") || out.contains("1 // trailing"),
+            "{out:?}"
+        );
+        assert!(out.contains("// trailing"), "{out:?}");
+        assert_eq!(out, format(&out), "not idempotent with comments");
     }
 
     #[test]

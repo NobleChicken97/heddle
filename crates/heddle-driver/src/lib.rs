@@ -102,7 +102,10 @@ pub fn formatted(text: &str) -> String {
 /// Returns the first I/O error encountered while walking.
 pub fn collect_sources(root: impl AsRef<Path>) -> io::Result<Vec<PathBuf>> {
     fn skip(name: &str) -> bool {
-        matches!(name, "target" | ".git" | "node_modules" | "dist" | ".heddle")
+        matches!(
+            name,
+            "target" | ".git" | "node_modules" | "dist" | ".heddle"
+        )
     }
 
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {

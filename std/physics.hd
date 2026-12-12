@@ -19,6 +19,10 @@ fn integrate(b: mut Body, dt: f64) {
 }
 
 fn bounce(b: mut Body, bounds: Vec2) {
-    if b.pos.x < 0.0 || b.pos.x > bounds.x { b.vel.x = -b.vel.x }
-    if b.pos.y < 0.0 || b.pos.y > bounds.y { b.vel.y = -b.vel.y }
+    if b.pos.x < 0.0 || b.pos.x > bounds.x {
+        b.vel.x = -b.vel.x
+    }
+    if b.pos.y < 0.0 || b.pos.y > bounds.y {
+        b.vel.y = -b.vel.y
+    }
 }
