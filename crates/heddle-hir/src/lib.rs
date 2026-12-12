@@ -324,6 +324,11 @@ pub const BUILTINS: &[&str] = &[
     "set_direction",
     "turn_left",
     "stop_this_script",
+    "length",
+    "contains",
+    "add_to",
+    "delete_at",
+    "clear_list",
 ];
 
 /// Analyses every source, resolving modules, items, imports, and names.

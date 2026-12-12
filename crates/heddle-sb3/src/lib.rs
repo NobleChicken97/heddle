@@ -204,7 +204,7 @@ pub mod input {
         json!([1, block])
     }
 
-    /// A broadcast input.
+    /// A broadcast reference as a shadowed input: `[1, [11, name, id]]`.
     #[must_use]
     pub fn broadcast(name: &str, id: &str) -> Value {
         json!([1, [11, name, id]])

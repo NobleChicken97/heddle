@@ -90,6 +90,8 @@ pub fn compile(project: &HirProject, files: &[heddle_syntax::Parse]) -> Output {
         diagnostics: Vec::new(),
         targets: Vec::new(),
         globals: BTreeMap::new(),
+        global_lists: BTreeMap::new(),
+        target_lists: BTreeMap::new(),
         broadcasts: BTreeMap::new(),
         assets: BTreeMap::new(),
         scopes: Vec::new(),
@@ -164,10 +166,18 @@ struct VarInfo {
 }
 
 #[derive(Debug, Clone)]
+struct ListInfo {
+    name: String,
+    id: Id,
+    elem: ValTy,
+}
+
+#[derive(Debug, Clone)]
 enum Binding {
     Var(VarInfo),
     Arg { name: String, ty: ValTy },
     Struct { fields: BTreeMap<String, VarInfo> },
+    List(ListInfo),
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +212,8 @@ struct Compiler<'a> {
     diagnostics: Vec<CodegenDiagnostic>,
     targets: Vec<Target>,
     globals: BTreeMap<String, VarInfo>,
+    global_lists: BTreeMap<String, ListInfo>,
+    target_lists: BTreeMap<String, ListInfo>,
     broadcasts: BTreeMap<String, Id>,
     assets: BTreeMap<String, Vec<u8>>,
     scopes: Vec<BTreeMap<String, Binding>>,
@@ -219,6 +231,7 @@ impl Compiler<'_> {
     fn run(&mut self) {
         self.create_targets();
         self.collect_variables();
+        self.collect_global_lists();
         self.emit_scripts();
     }
 
@@ -260,6 +273,9 @@ impl Compiler<'_> {
 
     fn collect_variables(&mut self) {
         for global in &self.project.globals {
+            if matches!(global.ty, Ty::List(_)) {
+                continue;
+            }
             let ty = ty_of(&global.ty).unwrap_or(ValTy::Num);
             let id = self.variable_id("Stage", &global.name);
             self.globals.insert(
@@ -289,6 +305,9 @@ impl Compiler<'_> {
                 continue;
             };
             for var in &sprite.vars {
+                if matches!(var.ty, Ty::List(_)) {
+                    continue;
+                }
                 let id = format!("v{}", hash_hex(&format!("{}:{}", target.name, var.name)));
                 target
                     .variables
@@ -331,6 +350,8 @@ impl Compiler<'_> {
         self.active_file = file;
         self.fns.clear();
         self.scopes.clear();
+        self.target_lists.clear();
+        self.declare_target_lists(node);
 
         let mut y = 0_i64;
         for item in node.children() {
@@ -567,6 +588,27 @@ impl Compiler<'_> {
                 continue;
             };
 
+            if let Some(elem) = declared_or_inferred_list_elem(&statement) {
+                let unique = self.unique_list_name(&name);
+                let id = self.local_list_id(&unique);
+                if let Some(target) = self.targets.get_mut(self.active) {
+                    target
+                        .lists
+                        .insert(id.clone(), (unique.clone(), Vec::new()));
+                }
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(
+                        name,
+                        Binding::List(ListInfo {
+                            name: unique,
+                            id,
+                            elem,
+                        }),
+                    );
+                }
+                continue;
+            }
+
             if let Some(literal) = statement
                 .children()
                 .find(|child| child.kind() == SyntaxKind::StructLitExpr)
@@ -678,6 +720,11 @@ impl Compiler<'_> {
             if let Some(Binding::Struct { fields }) = self.lookup_binding(&name) {
                 self.emit_struct_values(file, &literal, &fields, chain);
             }
+            return;
+        }
+
+        if let Some(Binding::List(info)) = self.lookup_binding(&name) {
+            self.emit_list_init(file, statement, &info, chain);
             return;
         }
 
@@ -863,6 +910,48 @@ impl Compiler<'_> {
             return;
         }
 
+        if lhs.kind() == SyntaxKind::IndexExpr {
+            let mut parts = lhs.children();
+            let (Some(base), Some(index_node)) = (parts.next(), parts.next()) else {
+                return;
+            };
+            let Some(info) = self.list_ref(&base) else {
+                self.report(file, &base, "only a whole list variable can be indexed");
+                return;
+            };
+            let index = self.list_index_input(file, &index_node);
+            let value = self.lower_value(file, &value);
+            let item = if change {
+                let mut get = Block::new("data_itemoflist");
+                get.inputs
+                    .insert("LIST".to_owned(), json!([info.name, info.id]));
+                get.inputs.insert("INDEX".to_owned(), index.clone());
+                let get_id = self.push_block(get);
+                let mut operation = Block::new(if negate {
+                    "operator_subtract"
+                } else {
+                    "operator_add"
+                });
+                operation
+                    .inputs
+                    .insert("NUM1".to_owned(), ValTy::Num.wrap(&get_id));
+                operation.inputs.insert("NUM2".to_owned(), value.input);
+                let operation_id = self.push_block(operation);
+                ValTy::Num.wrap(&operation_id)
+            } else {
+                value.input
+            };
+
+            let mut block = Block::new("data_replaceitemoflist");
+            block
+                .fields
+                .insert("LIST".to_owned(), json!([info.name, info.id]));
+            block.inputs.insert("INDEX".to_owned(), index);
+            block.inputs.insert("ITEM".to_owned(), item);
+            self.push(chain, block);
+            return;
+        }
+
         self.report(file, &lhs, "only variable and field assignment is lowered");
     }
 
@@ -1043,6 +1132,7 @@ impl Compiler<'_> {
     ) {
         let args = call_args(call);
         let mut inputs = BTreeMap::new();
+        let mut fields = BTreeMap::new();
 
         if let Some(sig) = self.fns.get(callee).cloned() {
             let ids: Vec<&str> = sig.args.iter().map(|arg| arg.id.as_str()).collect();
@@ -1150,6 +1240,36 @@ impl Compiler<'_> {
                 inputs.insert("CLONE_OPTION".to_owned(), input::menu(&menu));
                 "control_create_clone_of"
             }
+            "add_to" => {
+                let Some(list) = args.first().and_then(|arg| self.list_ref(arg)) else {
+                    self.report(file, call, "`add_to` needs a list as its first argument");
+                    return;
+                };
+                fields.insert("LIST".to_owned(), json!([list.name, list.id]));
+                inputs.insert("ITEM".to_owned(), self.arg(file, args.get(1), 0.0));
+                "data_addtolist"
+            }
+            "delete_at" => {
+                let Some(list) = args.first().and_then(|arg| self.list_ref(arg)) else {
+                    self.report(file, call, "`delete_at` needs a list as its first argument");
+                    return;
+                };
+                fields.insert("LIST".to_owned(), json!([list.name, list.id]));
+                let index = match args.get(1) {
+                    Some(node) => self.list_index_input(file, node),
+                    None => input::number(1.0),
+                };
+                inputs.insert("INDEX".to_owned(), index);
+                "data_deleteoflist"
+            }
+            "clear_list" => {
+                let Some(list) = args.first().and_then(|arg| self.list_ref(arg)) else {
+                    self.report(file, call, "`clear_list` needs a list argument");
+                    return;
+                };
+                fields.insert("LIST".to_owned(), json!([list.name, list.id]));
+                "data_deletealloflist"
+            }
             other => {
                 self.report(file, call, format!("call to `{other}` is not lowered yet"));
                 return;
@@ -1158,6 +1278,7 @@ impl Compiler<'_> {
 
         let mut block = Block::new(opcode);
         block.inputs = inputs;
+        block.fields = fields;
         if opcode == "control_stop" {
             let option = if callee == "stop_this_script" {
                 "this script"
@@ -1187,6 +1308,7 @@ impl Compiler<'_> {
             SyntaxKind::PrefixExpr => self.lower_prefix(file, expr),
             SyntaxKind::BinaryExpr => self.lower_binary(file, expr),
             SyntaxKind::CallExpr => self.lower_call(file, expr),
+            SyntaxKind::IndexExpr => self.lower_index(file, expr),
             _ => {
                 self.report(file, expr, "expression is not lowered yet");
                 self.error_value()
@@ -1275,6 +1397,14 @@ impl Compiler<'_> {
                         file,
                         node,
                         format!("`{name}` is a struct; access one of its fields"),
+                    );
+                    self.error_value()
+                }
+                Binding::List(_) => {
+                    self.report(
+                        file,
+                        node,
+                        format!("`{name}` is a list; index it or use `length`"),
                     );
                     self.error_value()
                 }
@@ -1463,6 +1593,44 @@ impl Compiler<'_> {
         }
 
         match callee.as_str() {
+            "length" => {
+                if let Some(list) = args.first().and_then(|arg| self.list_ref(arg)) {
+                    let mut block = Block::new("data_lengthoflist");
+                    block
+                        .fields
+                        .insert("LIST".to_owned(), json!([list.name, list.id]));
+                    let id = self.push_block(block);
+                    return Lowered {
+                        input: ValTy::Num.wrap(&id),
+                        ty: ValTy::Num,
+                    };
+                }
+                let value = self.arg(file, args.first(), 0.0);
+                let mut block = Block::new("operator_length");
+                block.inputs.insert("STRING".to_owned(), value);
+                let id = self.push_block(block);
+                Lowered {
+                    input: ValTy::Num.wrap(&id),
+                    ty: ValTy::Num,
+                }
+            }
+            "contains" => {
+                let Some(list) = args.first().and_then(|arg| self.list_ref(arg)) else {
+                    self.report(file, call, "`contains` needs a list as its first argument");
+                    return self.error_value();
+                };
+                let item = self.arg(file, args.get(1), 0.0);
+                let mut block = Block::new("data_listcontainsitem");
+                block
+                    .fields
+                    .insert("LIST".to_owned(), json!([list.name, list.id]));
+                block.inputs.insert("ITEM".to_owned(), item);
+                let id = self.push_block(block);
+                Lowered {
+                    input: ValTy::Bool.wrap(&id),
+                    ty: ValTy::Bool,
+                }
+            }
             "x" => self.reporter("motion_xposition"),
             "y" => self.reporter("motion_yposition"),
             "direction" => self.reporter("motion_direction"),
@@ -1581,6 +1749,167 @@ impl Compiler<'_> {
     }
 
     // ---- plumbing -------------------------------------------------------------
+
+    fn lookup_list(&self, name: &str) -> Option<ListInfo> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(Binding::List(info)) = scope.get(name) {
+                return Some(info.clone());
+            }
+        }
+        self.target_lists
+            .get(name)
+            .or_else(|| self.global_lists.get(name))
+            .cloned()
+    }
+
+    fn list_ref(&self, expr: &SyntaxNode) -> Option<ListInfo> {
+        let name = single_ident(expr)?;
+        self.lookup_list(&name)
+    }
+
+    fn unique_list_name(&mut self, preferred: &str) -> String {
+        self.local_counter += 1;
+        let taken = self
+            .targets
+            .get(self.active)
+            .is_some_and(|target| target.lists.values().any(|(name, _)| name == preferred));
+        if taken {
+            format!("{preferred}${}", self.local_counter)
+        } else {
+            preferred.to_owned()
+        }
+    }
+
+    fn local_list_id(&self, unique: &str) -> Id {
+        format!(
+            "l{}",
+            hash_hex(&format!("{}:{}", self.active_name(), unique))
+        )
+    }
+
+    fn active_name(&self) -> String {
+        self.targets
+            .get(self.active)
+            .map_or_else(String::new, |target| target.name.clone())
+    }
+
+    fn declare_target_lists(&mut self, node: &SyntaxNode) {
+        let declarations: Vec<SyntaxNode> = node
+            .children()
+            .filter(|child| child.kind() == SyntaxKind::VarDecl)
+            .collect();
+
+        for declaration in declarations {
+            let Some(name) = direct_ident(&declaration) else {
+                continue;
+            };
+            let Some(elem) = list_decl_elem(&declaration) else {
+                continue;
+            };
+            let elements = bake_elements(&declaration);
+            let id = format!("l{}", hash_hex(&format!("{}:{name}", self.active_name())));
+            if let Some(target) = self.targets.get_mut(self.active) {
+                target.lists.insert(id.clone(), (name.clone(), elements));
+            }
+            self.target_lists
+                .insert(name.clone(), ListInfo { name, id, elem });
+        }
+    }
+
+    fn collect_global_lists(&mut self) {
+        let files = self.files;
+        let mut found: Vec<(String, ValTy, Vec<Value>)> = Vec::new();
+
+        for parsed in files {
+            for node in parsed.syntax().descendants() {
+                if node.kind() != SyntaxKind::GlobalDecl {
+                    continue;
+                }
+                let Some(name) = direct_ident(&node) else {
+                    continue;
+                };
+                let Some(elem) = list_decl_elem(&node) else {
+                    continue;
+                };
+                found.push((name, elem, bake_elements(&node)));
+            }
+        }
+
+        for (name, elem, elements) in found {
+            let id = format!("l{}", hash_hex(&format!("Stage:{name}")));
+            if let Some(stage) = self.targets.first_mut() {
+                stage.lists.insert(id.clone(), (name.clone(), elements));
+            }
+            self.global_lists
+                .insert(name.clone(), ListInfo { name, id, elem });
+        }
+    }
+
+    fn emit_list_init(
+        &mut self,
+        file: usize,
+        statement: &SyntaxNode,
+        info: &ListInfo,
+        chain: &mut Chain,
+    ) {
+        let mut clear = Block::new("data_deletealloflist");
+        clear
+            .fields
+            .insert("LIST".to_owned(), json!([info.name, info.id]));
+        self.push(chain, clear);
+
+        let Some(array) = statement
+            .children()
+            .find(|child| child.kind() == SyntaxKind::ArrayExpr)
+        else {
+            return;
+        };
+
+        for element in array.children() {
+            let value = self.lower_value(file, &element);
+            let mut add = Block::new("data_addtolist");
+            add.inputs
+                .insert("LIST".to_owned(), json!([info.name, info.id]));
+            add.inputs.insert("ITEM".to_owned(), value.input);
+            self.push(chain, add);
+        }
+    }
+
+    /// Heddle indexes lists from zero; Scratch indexes from one.
+    fn list_index_input(&mut self, file: usize, index: &SyntaxNode) -> Value {
+        if let Some(value) = integer_literal(index) {
+            return input::number(value + 1.0);
+        }
+        let lowered = self.lower_value(file, index);
+        let mut block = Block::new("operator_add");
+        block.inputs.insert("NUM1".to_owned(), lowered.input);
+        block.inputs.insert("NUM2".to_owned(), input::number(1.0));
+        let id = self.push_block(block);
+        ValTy::Num.wrap(&id)
+    }
+
+    fn lower_index(&mut self, file: usize, expr: &SyntaxNode) -> Lowered {
+        let mut parts = expr.children();
+        let (Some(base), Some(index_node)) = (parts.next(), parts.next()) else {
+            return self.error_value();
+        };
+        let Some(info) = self.list_ref(&base) else {
+            self.report(file, &base, "only a whole list variable can be indexed yet");
+            return self.error_value();
+        };
+        let index = self.list_index_input(file, &index_node);
+
+        let mut block = Block::new("data_itemoflist");
+        block
+            .fields
+            .insert("LIST".to_owned(), json!([info.name, info.id]));
+        block.inputs.insert("INDEX".to_owned(), index);
+        let id = self.push_block(block);
+        Lowered {
+            input: info.elem.wrap(&id),
+            ty: info.elem,
+        }
+    }
 
     fn lookup_var(&self, name: &str) -> Option<VarInfo> {
         let target = self.targets.get(self.active)?;
@@ -1845,6 +2174,108 @@ fn hash_hex(input: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// The element type of a `list<T>` declaration, if `node` declares one.
+fn list_decl_elem(node: &SyntaxNode) -> Option<ValTy> {
+    let type_ref = node
+        .children()
+        .find(|child| child.kind() == SyntaxKind::TypeRef)?;
+    let head = type_ref
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == SyntaxKind::Ident)?;
+    if head.text() != "list" {
+        return None;
+    }
+
+    let inner = type_ref
+        .children()
+        .find(|child| child.kind() == SyntaxKind::TypeRef);
+    let text = inner
+        .and_then(|inner| {
+            inner
+                .children_with_tokens()
+                .filter_map(|element| element.into_token())
+                .find(|token| token.kind() == SyntaxKind::Ident)
+                .map(|token| token.text().to_owned())
+        })
+        .unwrap_or_else(|| "f64".to_owned());
+
+    Some(match text.as_str() {
+        "str" => ValTy::Text,
+        "bool" => ValTy::Bool,
+        _ => ValTy::Num,
+    })
+}
+
+/// The element type of a list declaration, from its annotation or its literal.
+fn declared_or_inferred_list_elem(node: &SyntaxNode) -> Option<ValTy> {
+    if let Some(elem) = list_decl_elem(node) {
+        return Some(elem);
+    }
+
+    let array = node
+        .children()
+        .find(|child| child.kind() == SyntaxKind::ArrayExpr)?;
+    let elem = array.children().next().and_then(|first| {
+        let token = first
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .find(|token| !token.kind().is_trivia())?;
+        Some(match token.kind() {
+            SyntaxKind::Str => ValTy::Text,
+            SyntaxKind::True | SyntaxKind::False => ValTy::Bool,
+            _ => ValTy::Num,
+        })
+    });
+    Some(elem.unwrap_or(ValTy::Num))
+}
+
+/// Literal elements of an array initialiser, baked into the project's list contents.
+fn bake_elements(node: &SyntaxNode) -> Vec<Value> {
+    let Some(array) = node
+        .children()
+        .find(|child| child.kind() == SyntaxKind::ArrayExpr)
+    else {
+        return Vec::new();
+    };
+    array
+        .children()
+        .filter_map(|element| literal_element(&element))
+        .collect()
+}
+
+fn integer_literal(node: &SyntaxNode) -> Option<f64> {
+    if node.kind() != SyntaxKind::LiteralExpr {
+        return None;
+    }
+    let token = node
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| !token.kind().is_trivia())?;
+    match token.kind() {
+        SyntaxKind::Int | SyntaxKind::Float => token.text().parse().ok(),
+        _ => None,
+    }
+}
+
+fn literal_element(expr: &SyntaxNode) -> Option<Value> {
+    let token = expr
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| !token.kind().is_trivia())?;
+
+    match token.kind() {
+        SyntaxKind::Int | SyntaxKind::Float => {
+            let value: f64 = token.text().parse().ok()?;
+            Some(Value::String(format!("{value}")))
+        }
+        SyntaxKind::Str => Some(Value::String(unquote(token.text()))),
+        SyntaxKind::True => Some(Value::String("true".to_owned())),
+        SyntaxKind::False => Some(Value::String("false".to_owned())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::compile;
@@ -1861,6 +2292,99 @@ mod tests {
 
     fn sprite_blocks(out: &super::Output) -> &std::collections::BTreeMap<String, super::Block> {
         &out.sb3.project.targets[1].blocks
+    }
+
+    #[test]
+    fn bakes_list_literals_into_the_project() {
+        let out = build(
+            "sprite Cat {\n    var xs: list<f64> = [1.0, 2.0]\n    when flag { say(length(xs)) }\n}\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let target = &out.sb3.project.targets[1];
+        assert_eq!(target.lists.len(), 1);
+        let (name, items) = target.lists.values().next().expect("a list");
+        assert_eq!(name, "xs");
+        assert_eq!(items.len(), 2);
+        assert!(
+            sprite_blocks(&out)
+                .values()
+                .any(|block| block.opcode == "data_lengthoflist")
+        );
+    }
+
+    #[test]
+    fn lowers_index_read_write_and_append() {
+        let src = "sprite Cat {\n    var xs: list<f64> = []\n    when flag {\n        xs[0] = 10.0\n        xs[1] += 2.0\n        add_to(xs, 4.0)\n        say(xs[0])\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "data_replaceitemoflist")
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "data_itemoflist")
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "data_addtolist")
+        );
+    }
+
+    #[test]
+    fn lowers_contains_and_clear() {
+        let src = "sprite Cat {\n    var xs: list<str> = [\"a\"]\n    when flag {\n        if contains(xs, \"a\") { say(\"yes\") }\n        clear_list(xs)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "data_listcontainsitem")
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "data_deletealloflist")
+        );
+    }
+
+    #[test]
+    fn list_indexes_are_zero_based() {
+        let out =
+            build("sprite Cat {\n    var xs: list<f64> = []\n    when flag { say(xs[0]) }\n}\n");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let get = blocks
+            .values()
+            .find(|block| block.opcode == "data_itemoflist")
+            .expect("index read");
+        assert_eq!(
+            get.inputs.get("INDEX"),
+            Some(&serde_json::json!([1, [4, "1"]]))
+        );
+    }
+
+    #[test]
+    fn a_local_list_is_cleared_then_filled() {
+        let src = "sprite Cat {\n    when flag {\n        let xs = [1.0, 2.0, 3.0]\n        say(length(xs))\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "data_deletealloflist")
+        );
+        let adds = blocks
+            .values()
+            .filter(|block| block.opcode == "data_addtolist")
+            .count();
+        assert_eq!(adds, 3);
     }
 
     #[test]

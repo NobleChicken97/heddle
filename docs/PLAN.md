@@ -11,7 +11,14 @@ Status: accepted 2026-12-12. Phase: M2 in progress.
 | M2 resolution | done | module graph, imports, types, names, arity; 20 tests |
 | M2 type checking | done | bidirectional expression typing; 8 dedicated tests |
 | M2 effects | deferred | needed for legal inlining, so it lands with M5 |
-| M3 codegen | in progress | handlers, procedures, locals, struct scalarisation, source maps; VM-verified |
+| M3 codegen | in progress | handlers, procedures, locals, struct scalarisation, lists (zero-based), source maps; VM-verified |
+
+### M3 list semantics
+
+Heddle indexes lists from zero; Scratch indexes from one. The emitter adds one at the
+boundary, folding the addition into the literal when the index is a constant. A runtime
+index costs one `operator_add`. Recorded here because it is a language decision, not an
+emitter detail: `xs[0]` is the first element everywhere in Heddle source.
 
 ### M3 scope note
 

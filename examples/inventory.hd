@@ -1,0 +1,18 @@
+// Lists: baked contents, length, append, index assignment, and membership.
+//
+// `var` lists live on the sprite and keep their literal contents in the project, while
+// `let` lists are cleared and refilled where they are declared.
+
+sprite Cat {
+    costume "costume1"
+    var xs: list<f64> = [1.0, 2.0, 3.0]
+
+    when flag {
+        say(length(xs))
+        add_to(xs, 4.0)
+        xs[0] = 10.0
+        if contains(xs, 4.0) {
+            say(xs[0])
+        }
+    }
+}

@@ -565,6 +565,12 @@ impl<'a> Checker<'a> {
             .map(|args| args.children().collect())
             .unwrap_or_default();
 
+        if let Some(name) = callee_name.as_deref() {
+            if let Some(ty) = self.builtin_call_ty(name, &arguments) {
+                return ty;
+            }
+        }
+
         let Some(id) = signature else {
             for argument in &arguments {
                 self.expr_ty(argument, None);
@@ -597,6 +603,68 @@ impl<'a> Checker<'a> {
         }
 
         ret
+    }
+
+    /// Types calls to the list builtins, returning `None` for every other name so the
+    /// ordinary function path can handle it.
+    fn builtin_call_ty(&mut self, name: &str, arguments: &[SyntaxNode]) -> Option<Ty> {
+        match name {
+            "length" => {
+                if let Some(argument) = arguments.first() {
+                    self.expr_ty(argument, None);
+                }
+                Some(Ty::I64)
+            }
+            "contains" => {
+                let element = self.list_element_of(arguments.first());
+                self.check_list_item(arguments.get(1), element.as_ref());
+                Some(Ty::Bool)
+            }
+            "add_to" => {
+                let element = self.list_element_of(arguments.first());
+                self.check_list_item(arguments.get(1), element.as_ref());
+                Some(Ty::Unit)
+            }
+            "delete_at" => {
+                self.list_element_of(arguments.first());
+                if let Some(argument) = arguments.get(1) {
+                    let ty = self.expr_ty(argument, Some(&Ty::I64));
+                    self.require_number(span_of(argument), &ty);
+                }
+                Some(Ty::Unit)
+            }
+            "clear_list" => {
+                self.list_element_of(arguments.first());
+                Some(Ty::Unit)
+            }
+            _ => None,
+        }
+    }
+
+    fn list_element_of(&mut self, argument: Option<&SyntaxNode>) -> Option<Ty> {
+        let argument = argument?;
+        let ty = self.expr_ty(argument, None);
+        match ty {
+            Ty::List(element) => Some(*element),
+            Ty::Unknown | Ty::Error => None,
+            other => {
+                let span = span_of(argument);
+                let name = self.type_name(&other);
+                self.error(span, format!("expected a list, found `{name}`"));
+                None
+            }
+        }
+    }
+
+    fn check_list_item(&mut self, argument: Option<&SyntaxNode>, element: Option<&Ty>) {
+        let (Some(argument), Some(element)) = (argument, element) else {
+            return;
+        };
+        let found = self.expr_ty(argument, Some(element));
+        if !element.accepts(&found) && !matches!(found, Ty::Error) {
+            let span = span_of(argument);
+            self.mismatch(span, element, &found);
+        }
     }
 
     fn field_ty(&mut self, node: &SyntaxNode) -> Ty {
