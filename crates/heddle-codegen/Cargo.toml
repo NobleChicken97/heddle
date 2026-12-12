@@ -1,0 +1,14 @@
+[package]
+name = "heddle-codegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Heddle code generation: MIR to Scratch project.json."
+
+[dependencies]
+
+[lints]
+workspace = true

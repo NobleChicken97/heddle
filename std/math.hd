@@ -1,0 +1,65 @@
+//! Scalar helpers over VM intrinsics.
+//!
+//! Everything here is `pure`: these functions may be hoisted, folded, and duplicated by
+//! the optimizer without restriction.
+
+module heddle/math
+
+global PI: f64 = 3.141592653589793
+global TAU: f64 = 6.283185307179586
+
+fn abs(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+fn min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    min(max(x, lo), hi)
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn sign(x: f64) -> f64 {
+    if x < 0.0 { -1.0 } else if x > 0.0 { 1.0 } else { 0.0 }
+}
+
+fn sqrt(x: f64) -> f64 {
+    intrinsic::sqrt(x)
+}
+
+fn sin(x: f64) -> f64 {
+    intrinsic::sin(x)
+}
+
+fn cos(x: f64) -> f64 {
+    intrinsic::cos(x)
+}
+
+fn atan2(y: f64, x: f64) -> f64 {
+    intrinsic::atan2(y, x)
+}
+
+fn round(x: f64) -> f64 {
+    intrinsic::round(x)
+}
+
+fn floor(x: f64) -> f64 {
+    intrinsic::floor(x)
+}
+
+fn ceil(x: f64) -> f64 {
+    intrinsic::ceil(x)
+}
+
+fn mod(a: f64, b: f64) -> f64 {
+    intrinsic::modulo(a, b)
+}

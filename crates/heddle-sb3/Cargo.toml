@@ -1,0 +1,14 @@
+[package]
+name = "heddle-sb3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Scratch 3 project format: read, write, decompile, source maps."
+
+[dependencies]
+
+[lints]
+workspace = true

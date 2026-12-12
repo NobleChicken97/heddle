@@ -1,0 +1,19 @@
+/target
+/dist
+/node_modules
+**/node_modules
+*.pdb
+*.exe
+*.dll
+
+# heddle build outputs that are not fixtures
+*.heddle-cache
+.heddle/
+
+# editors / OS
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+.DS_Store
+Thumbs.db

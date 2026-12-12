@@ -1,0 +1,14 @@
+[package]
+name = "heddle-pkg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Package manifests, dependency resolution, registry client."
+
+[dependencies]
+
+[lints]
+workspace = true

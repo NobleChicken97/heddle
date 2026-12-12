@@ -1,0 +1,48 @@
+//! 2D vectors.
+//!
+//! `Vec2` is the canonical struct-lowering fixture: scalarized when a single instance is
+//! live, packed into parallel lists when held in a `list<Vec2>`.
+
+module heddle/vec2
+
+struct Vec2 {
+    x: f64
+    y: f64
+}
+
+fn zero() -> Vec2 {
+    .{ x: 0.0, y: 0.0 }
+}
+
+fn new(x: f64, y: f64) -> Vec2 {
+    .{ x, y }
+}
+
+fn add(a: Vec2, b: Vec2) -> Vec2 {
+    .{ x: a.x + b.x, y: a.y + b.y }
+}
+
+fn sub(a: Vec2, b: Vec2) -> Vec2 {
+    .{ x: a.x - b.x, y: a.y - b.y }
+}
+
+fn scale(v: Vec2, k: f64) -> Vec2 {
+    .{ x: v.x * k, y: v.y * k }
+}
+
+fn dot(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+fn length(v: Vec2) -> f64 {
+    intrinsic::sqrt(dot(v, v))
+}
+
+fn length_squared(v: Vec2) -> f64 {
+    dot(v, v)
+}
+
+fn normalized(v: Vec2) -> Vec2 {
+    let len = length(v)
+    if len == 0.0 { zero() } else { scale(v, 1.0 / len) }
+}

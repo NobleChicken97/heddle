@@ -1,0 +1,14 @@
+[package]
+name = "heddle-driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Incremental compilation driver and query database."
+
+[dependencies]
+
+[lints]
+workspace = true

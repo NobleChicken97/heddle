@@ -1,0 +1,14 @@
+[package]
+name = "heddle-opt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Heddle optimizer: cost model, passes, data-layout planning."
+
+[dependencies]
+
+[lints]
+workspace = true

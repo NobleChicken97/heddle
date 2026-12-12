@@ -1,0 +1,24 @@
+//! Fixed-timestep integration helpers.
+//!
+//! The first real consumer of struct-of-arrays lowering: `list<Body>` is expected to pack
+//! into `pos.x[]`, `pos.y[]`, `vel.x[]`, `vel.y[]` rather than a list of lists.
+
+module heddle/physics
+
+use heddle/vec2.{Vec2, add, scale}
+
+struct Body {
+    pos: Vec2
+    vel: Vec2
+    mass: f64
+}
+
+fn integrate(b: mut Body, dt: f64) {
+    b.vel = add(b.vel, scale(.{ x: 0.0, y: 0.0 }, dt))
+    b.pos = add(b.pos, scale(b.vel, dt))
+}
+
+fn bounce(b: mut Body, bounds: Vec2) {
+    if b.pos.x < 0.0 || b.pos.x > bounds.x { b.vel.x = -b.vel.x }
+    if b.pos.y < 0.0 || b.pos.y > bounds.y { b.vel.y = -b.vel.y }
+}

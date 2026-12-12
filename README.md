@@ -1,0 +1,79 @@
+# Heddle
+
+A compiler and toolchain for Scratch, built around an explicit model of the target VM:
+its cost, its cooperative scheduler, and its data limits.
+
+You write typed Heddle source. Heddle emits smaller, faster `.sb3` than hand-building
+blocks, and it can prove it — every optimization is measured against a real Scratch VM,
+and every build is byte-for-byte reproducible.
+
+> **Status: M0 — scaffolding.** The workspace compiles and CI is wired. The lexer lands
+> next (M1). Nothing here can compile a `.hd` file yet. See [`docs/PLAN.md`](docs/PLAN.md)
+> for the phase gates.
+
+## Why
+
+Existing text-to-Scratch compilers are, at heart, block emitters: they translate syntax
+and stop. Heddle treats Scratch the way a real compiler backend treats a CPU:
+
+- **A block-graph IR** that can be analyzed and rewritten, not just printed.
+- **An effect system** (`yield`, `volatile`, `mutate`) so inlining and hoisting are proven
+  legal rather than hoped to be.
+- **A data-layout planner** that turns `Vec2[300]` into struct-of-arrays lists instead of
+  nested lists.
+- **A cost model calibrated by benchmarking**, so "faster" is a measurement.
+- **Deterministic output** and **bidirectional source maps**, so builds diff and IDs are stable.
+- **Differential testing** against the actual `scratch-vm`, so our model of the VM is
+  checked by the VM.
+
+## Layout
+
+```
+crates/
+  heddle-syntax    tokens, lossless CST, parser, formatter
+  heddle-hir       name resolution, type inference, effect inference
+  heddle-ir        MIR: the block graph
+  heddle-opt       cost model, passes, layout planner
+  heddle-codegen   MIR -> project.json
+  heddle-sb3       .sb3 read/write, decompiler, source maps
+  heddle-driver    incremental query database, orchestration
+  heddle-cli       the `heddle` binary
+  heddle-lsp       language server
+  heddle-pkg       manifests, dependency resolution, registry
+  heddle-vmt       headless scratch-vm harness
+  heddle-mcp       MCP server
+std/               the standard library, written in Heddle
+docs/              plan, RFCs, decision records
+```
+
+## Documentation
+
+- [`docs/PLAN.md`](docs/PLAN.md) — vision, phases, gates, first ten days
+- [`docs/RFC-0001-architecture.md`](docs/RFC-0001-architecture.md) — the compiler design
+- [`docs/adr/`](docs/adr/) — decision records
+
+## Building
+
+```sh
+cargo build --workspace
+cargo test --workspace
+cargo run -p heddle-cli -- --version
+```
+
+Requires stable Rust 1.85 or newer, plus a linker for your platform:
+
+- **Linux / macOS**: nothing extra.
+- **Windows, MSVC**: Visual Studio Build Tools with the C++ workload.
+- **Windows, GNU**: `rustup default stable-x86_64-pc-windows-gnu`, mingw-w64 on
+  `PATH` (or a `[target.x86_64-pc-windows-gnu] linker` entry in `~/.cargo/config.toml`).
+
+## Licence
+
+Dual-licensed under MIT or Apache-2.0, at your option.
+
+## Author
+
+- **Author:** Arpan Goyal
+- **LinkedIn:** https://www.linkedin.com/in/arpangoyal97/
+- **GitHub:** https://github.com/NobleChicken97
+- **Email:** arpangoyal2005@Gmail.com

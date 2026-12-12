@@ -1,0 +1,85 @@
+# Heddle — Plan of Action
+
+Status: accepted 2026-12-12. Phase: M0.
+
+## Vision
+
+A real compiler and toolchain for Scratch, where the target VM is modelled explicitly:
+its cost, its scheduler, its data limits. You write typed source, Heddle emits smaller and
+faster `.sb3` than hand-building blocks, and you can prove it — because every optimization
+is measured against the actual VM and every build is reproducible.
+
+**For:** people shipping non-trivial Scratch/TurboWarp projects, and agents that need to
+generate and verify them.
+
+**Not:** a block editor replacement, a runtime, or a TurboWarp compiler fork. Heddle emits
+standard `.sb3`; TurboWarp compiles it.
+
+## Principles
+
+1. Measure, never guess. Any number we print comes from a benchmark or the VM.
+2. Every optimization has a legality proof. Effects and volatility decide what is legal.
+3. Deterministic by construction. Same source, byte-identical output.
+4. Text first. Every feature is a CLI verb before it is a UI.
+5. Fail loud in debug, fast in release.
+6. The VM is the oracle. Differential testing beats our own assumptions.
+7. Gates, not milestones. A phase is done when its objective test passes.
+
+## Phases and gates
+
+| Phase | Deliverable | Gate |
+| --- | --- | --- |
+| M0 2–3 d | Workspace, CI, RFC, ADRs | fmt + clippy `-D warnings` + test green; `heddle --version` |
+| M1 1.5 w | Lexer, parser, CST, recovery, formatter | parses whole stdlib; formatter idempotent (property test) |
+| M2 2 w | Resolve, inference, coercions, effects, const-eval | diagnostic snapshots; inference stable under re-check |
+| M3 2 w | MIR + codegen -> `.sb3` | output loads and runs in headless scratch-vm |
+| M4 1 w | `heddle test`, golden JSON, trace assertions | 30 programs green, zero flakes in 20 CI runs |
+| M5 2 w | Cost model + passes + `heddle bench` | >= 30% weighted cost cut, zero semantic diffs |
+| M6 2 w | Structs/enums/lists + layout planner | differential vs naive lowering; perf benchmark |
+| M7 1.5 w | Decompiler + bidirectional maps + block diff | decompile -> recompile equivalent on corpus |
+| M8 2 w | salsa + LSP | < 100 ms diagnostics on 5k lines |
+| M9 2 w | Packages, pubgrub, registry, stdlib | resolution tests; byte-identical lockfile |
+| M10 1 w | MCP server | agent compiles, runs, diffs, benchmarks |
+| M11 3 w | WASM + browser IDE | same core in-browser |
+
+M0–M7 is roughly 13–14 weeks to a complete text-to-blocks toolchain with an optimizer and
+a decompiler. M8–M11 is phase two.
+
+## First ten days
+
+1. Install rustup stable; scaffold workspace + CI; `git init`; commit this plan.
+2. `heddle-syntax`: tokens, spans, lexer.
+3. Parser: expressions, statements, sprite/struct/module items.
+4. Error recovery with resynchronisation + parse corpus.
+5. Formatter + idempotence property test. **M1 gate.**
+6–7. `heddle-hir`: module graph, scopes, symbol resolution.
+8–9. Inference: unification, numeric/string coercions, effect inference.
+10. Diagnostics + snapshot harness; `heddle check` on 20 sample programs.
+
+## Risks
+
+| Risk | Mitigation |
+| --- | --- |
+| Headless VM fidelity (timing, rendering) | M4 pins a fixed timestep and disables the renderer; measure before trusting |
+| `broadcast-and-wait` edge cases | Verify against `scratch-vm` source first; encode as tests |
+| Cost model wrong | Calibrated in M5 by benchmark, never assumed |
+| Scope creep | Gates. No phase starts before the previous gate passes |
+| Solo burnout | Each phase ships something demo-able |
+
+### Verify-first list
+
+Read `scratch-vm` source and confirm before encoding as fact:
+
+- input/shadow encoding variants (types 1, 2, 3; primitives 4–13)
+- `procedures_prototype` / `procedures_call` mutation fields
+- broadcast-and-wait thread counting, including inside clones
+- clone cap behaviour and timing
+- whether TurboWarp options live in `project.json` or elsewhere
+- exact yield points of each loop and `wait` block
+
+## Decision records
+
+- [ADR-0001](adr/0001-rust-workspace.md) — Rust, single workspace
+- [ADR-0002](adr/0002-lossless-cst.md) — lossless CST via `rowan`
+- [ADR-0003](adr/0003-block-graph-ir.md) — MIR is a block graph, not SSA
+- [ADR-0004](adr/0004-windows-toolchain.md) — Windows toolchain: GNU target, portable mingw-w64
