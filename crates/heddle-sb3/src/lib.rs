@@ -1,3 +1,277 @@
-//! Scratch 3 project format: read, write, decompile, source maps.
+//! Scratch 3 project format: model, deterministic writer, reader, input encoding.
 //!
-//! Scaffolding only: see `docs/RFC-0001-architecture.md` for the design.
+//! An `.sb3` is a zip holding `project.json` plus one file per asset, named by the
+//! asset's content hash. Everything here is deterministic: no timestamps, no hash-map
+//! iteration order, and assets keyed by name, so rebuilding unchanged source produces a
+//! byte-identical file.
+
+pub mod assets;
+pub mod model;
+
+use std::collections::BTreeMap;
+use std::io::{self, Cursor, Read, Write};
+use std::path::Path;
+
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
+
+pub use assets::default_costume;
+pub use model::{Block, Costume, Id, List, Meta, Project, Target, Variable};
+
+/// A project plus the asset bytes that travel with it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sb3 {
+    /// The contents of `project.json`.
+    pub project: Project,
+    /// Asset bytes keyed by `md5ext`.
+    pub assets: BTreeMap<String, Vec<u8>>,
+}
+
+impl Sb3 {
+    /// Wraps a project with no assets.
+    #[must_use]
+    pub fn new(project: Project) -> Self {
+        Self {
+            project,
+            assets: BTreeMap::new(),
+        }
+    }
+
+    /// A stage and one sprite, each with a generated costume.
+    #[must_use]
+    pub fn minimal() -> Self {
+        let (stage_costume, stage_bytes) = default_costume("backdrop1");
+        let (sprite_costume, sprite_bytes) = default_costume("costume1");
+
+        let mut stage = Target::stage();
+        stage.costumes.push(stage_costume);
+        let mut sprite = Target::sprite("Sprite1", 1);
+        sprite.costumes.push(sprite_costume);
+
+        let mut sb3 = Self::new(Project {
+            targets: vec![stage, sprite],
+            ..Project::default()
+        });
+        sb3.insert_asset(&stage_bytes);
+        sb3.insert_asset(&sprite_bytes);
+        sb3
+    }
+
+    /// Adds an asset, deriving its file name from its content hash.
+    pub fn insert_asset(&mut self, bytes: &[u8]) -> String {
+        let name = asset_name(bytes);
+        self.assets.insert(name.clone(), bytes.to_vec());
+        name
+    }
+
+    /// Serialises to `.sb3` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the zip stream or the JSON cannot be written.
+    pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
+        let json = serde_json::to_vec(&self.project)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(DateTime::default_for_write());
+
+        writer
+            .start_file("project.json", options)
+            .map_err(io::Error::other)?;
+        writer.write_all(&json)?;
+
+        for (name, bytes) in &self.assets {
+            writer
+                .start_file(name.as_str(), options)
+                .map_err(io::Error::other)?;
+            writer.write_all(bytes)?;
+        }
+
+        let cursor = writer.finish().map_err(io::Error::other)?;
+        Ok(cursor.into_inner())
+    }
+
+    /// Parses `.sb3` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the archive has no readable `project.json`.
+    pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(io::Error::other)?;
+
+        let mut json = String::new();
+        archive
+            .by_name("project.json")
+            .map_err(io::Error::other)?
+            .read_to_string(&mut json)?;
+
+        let project: Project = serde_json::from_str(&json)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+        let mut assets = BTreeMap::new();
+        for index in 0..archive.len() {
+            let mut file = archive.by_index(index).map_err(io::Error::other)?;
+            let name = file.name().to_owned();
+            if name == "project.json" || name.ends_with('/') {
+                continue;
+            }
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents)?;
+            assets.insert(name, contents);
+        }
+
+        Ok(Self { project, assets })
+    }
+
+    /// Writes to a file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if serialisation or writing fails.
+    pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        std::fs::write(path, self.to_bytes()?)
+    }
+}
+
+/// The asset file name for some bytes: `{md5}.{extension}` is chosen by the caller, so
+/// this returns only the hash stem.
+#[must_use]
+pub fn asset_stem(bytes: &[u8]) -> String {
+    format!("{:x}", md5::compute(bytes))
+}
+
+fn asset_name(bytes: &[u8]) -> String {
+    format!("{}.svg", asset_stem(bytes))
+}
+
+/// Scratch input encodings.
+///
+/// An input is an array whose first element selects the shape:
+/// `1` a shadowed literal, `2` a block with no shadow, `3` a block that obscures a
+/// shadow. Getting these wrong is the most common source of projects that load but
+/// silently do nothing, so they live in one place with named constructors.
+pub mod input {
+    use serde_json::{Value, json};
+
+    /// A numeric literal input.
+    #[must_use]
+    pub fn number(value: f64) -> Value {
+        json!([1, [4, format!("{value}")]])
+    }
+
+    /// A string literal input.
+    #[must_use]
+    pub fn text(value: &str) -> Value {
+        json!([1, [10, value]])
+    }
+
+    /// A boolean literal input.
+    #[must_use]
+    pub fn boolean(value: bool) -> Value {
+        json!([1, [10, if value { "true" } else { "false" }]])
+    }
+
+    /// A reporter that obscures a numeric shadow, for example `move (steps)`.
+    #[must_use]
+    pub fn over_number(block: &str) -> Value {
+        json!([3, block, [4, "0"]])
+    }
+
+    /// A reporter that obscures a text shadow.
+    #[must_use]
+    pub fn over_text(block: &str) -> Value {
+        json!([3, block, [10, ""]])
+    }
+
+    /// A reporter in an input that has no shadow, for example a condition.
+    #[must_use]
+    pub fn block(block: &str) -> Value {
+        json!([2, block])
+    }
+
+    /// A substack: the first block of a nested stack.
+    #[must_use]
+    pub fn substack(block: &str) -> Value {
+        json!([2, block])
+    }
+
+    /// A broadcast input.
+    #[must_use]
+    pub fn broadcast(name: &str, id: &str) -> Value {
+        json!([1, [11, name, id]])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sb3, input};
+    use crate::model::Project;
+
+    #[test]
+    fn minimal_project_round_trips() {
+        let original = Sb3::minimal();
+        let bytes = original.to_bytes().expect("write");
+        let parsed = Sb3::from_bytes(&bytes).expect("read");
+        assert_eq!(original, parsed);
+    }
+
+    #[test]
+    fn writing_is_deterministic() {
+        let project = Sb3::minimal();
+        let first = project.to_bytes().expect("write");
+        let second = project.to_bytes().expect("write");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn stage_is_first_and_marked() {
+        let sb3 = Sb3::minimal();
+        let stage = sb3.project.targets.first().expect("stage");
+        assert!(stage.is_stage);
+        assert_eq!(stage.name, "Stage");
+        assert_eq!(stage.layer_order, 0);
+
+        let sprite = sb3.project.targets.get(1).expect("sprite");
+        assert!(!sprite.is_stage);
+        assert_eq!(sprite.layer_order, 1);
+    }
+
+    #[test]
+    fn every_costume_has_bytes() {
+        let sb3 = Sb3::minimal();
+        for target in &sb3.project.targets {
+            for costume in &target.costumes {
+                assert!(
+                    sb3.assets.contains_key(&costume.md5ext),
+                    "missing asset {}",
+                    costume.md5ext
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn input_shapes_match_scratch_encoding() {
+        assert_eq!(input::number(1.5).to_string(), r#"[1,[4,"1.5"]]"#);
+        assert_eq!(input::number(2.0).to_string(), r#"[1,[4,"2"]]"#);
+        assert_eq!(input::text("hi").to_string(), r#"[1,[10,"hi"]]"#);
+        assert_eq!(input::boolean(true).to_string(), r#"[1,[10,"true"]]"#);
+        assert_eq!(
+            input::over_number("abc").to_string(),
+            r#"[3,"abc",[4,"0"]]"#
+        );
+        assert_eq!(input::block("abc").to_string(), r#"[2,"abc"]"#);
+    }
+
+    #[test]
+    fn empty_project_serialises_required_keys() {
+        let sb3 = Sb3::new(Project::default());
+        let json = serde_json::to_value(&sb3.project).expect("json");
+        assert!(json.get("targets").is_some());
+        assert!(json.get("meta").is_some());
+        assert_eq!(json["meta"]["semver"], "3.0.0");
+    }
+}

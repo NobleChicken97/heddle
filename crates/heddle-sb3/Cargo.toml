@@ -9,6 +9,10 @@ repository.workspace = true
 description = "Scratch 3 project format: read, write, decompile, source maps."
 
 [dependencies]
+md5 = "0.8.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+zip = "7.3.0"
 
 [lints]
 workspace = true

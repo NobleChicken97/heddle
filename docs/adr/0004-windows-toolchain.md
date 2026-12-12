@@ -34,6 +34,21 @@ its own stable toolchain.
 - A contributor on Windows with MSVC can still build normally; the repository contains no
   Windows-specific configuration.
 
+## Amendment — `dlltool` and PATH
+
+Crates that generate import libraries (for example `getrandom`, through `windows-sys`)
+make rustc invoke bare `dlltool`, which it looks up on `PATH`. The self-contained rustup
+toolchain does not ship one, so the first dependency of that kind failed with
+`error calling dlltool 'dlltool.exe': program not found`.
+
+`~/.local/mingw64/bin` is therefore on the user `PATH`. Copying `dlltool.exe` into
+`~/.cargo/bin` is not enough: the executable needs its own DLLs (`libintl`, `libiconv`,
+`zlib`) from the same directory, and resolving them from `~/.cargo/bin` fails later, at
+the import-library step.
+
+Consequence: a fresh machine needs both the linker path in `~/.cargo/config.toml` and the
+mingw `bin` directory on `PATH`. Both are machine-local and neither is committed.
+
 ## Alternatives rejected
 
 - **MSVC Build Tools**: the conventional choice, but requires an elevated install and a
