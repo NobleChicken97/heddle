@@ -8,7 +8,7 @@
 //! a span instead of silently emitting nothing, because a project that loads but does the
 //! wrong thing is worse than one that refuses to build.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use heddle_hir::{Project as HirProject, Ty};
 use heddle_sb3::{Block, Id, Sb3, Target, assets::default_costume, input};
@@ -95,6 +95,8 @@ pub struct Stats {
     pub folded: u64,
     /// Blocks removed by an identity or a constant branch.
     pub simplified: u64,
+    /// Calls replaced by the callee's body.
+    pub inlined: u64,
 }
 
 impl Output {
@@ -144,6 +146,8 @@ pub fn compile_with(
         optimize: options.optimize,
         stats: Stats::default(),
         sprite_targets: Vec::new(),
+        fn_defs: BTreeMap::new(),
+        inlining: Vec::new(),
     };
     compiler.run();
 
@@ -464,6 +468,8 @@ struct Compiler<'a> {
     optimize: bool,
     stats: Stats,
     sprite_targets: Vec<usize>,
+    fn_defs: BTreeMap<String, (usize, SyntaxNode)>,
+    inlining: Vec<String>,
 }
 
 impl Compiler<'_> {
@@ -472,6 +478,9 @@ impl Compiler<'_> {
         self.collect_variables();
         self.collect_global_lists();
         self.emit_scripts();
+        if self.optimize {
+            self.prune_uncalled_procedures();
+        }
     }
 
     // ---- project shape --------------------------------------------------------
@@ -592,6 +601,8 @@ impl Compiler<'_> {
         self.active = target;
         self.active_file = file;
         self.fns.clear();
+        self.fn_defs.clear();
+        self.inlining.clear();
         self.scopes.clear();
         self.target_lists.clear();
         self.declare_target_lists(file, node);
@@ -673,7 +684,7 @@ impl Compiler<'_> {
         }
     }
 
-    fn register_fn(&mut self, _file: usize, def: &SyntaxNode) {
+    fn register_fn(&mut self, file: usize, def: &SyntaxNode) {
         let Some(name) = direct_ident(def) else {
             return;
         };
@@ -710,6 +721,7 @@ impl Compiler<'_> {
             }
         };
 
+        self.fn_defs.insert(name.clone(), (file, def.clone()));
         self.fns.insert(
             name,
             FnSig {
@@ -1528,6 +1540,127 @@ impl Compiler<'_> {
         VarInfo { name, id, ty }
     }
 
+    /// Replaces a statement call with the callee's body, when that cannot change meaning.
+    ///
+    /// Only unit, non-warp, non-recursive functions with no `return` are inlined. Arguments
+    /// are evaluated once into fresh variables, so duplicating a parameter read is safe.
+    fn try_inline(
+        &mut self,
+        file: usize,
+        call: &SyntaxNode,
+        callee: &str,
+        sig: &FnSig,
+        chain: &mut Chain,
+    ) -> bool {
+        if !self.optimize {
+            return false;
+        }
+        if sig.ret.is_some() || sig.warp {
+            return false;
+        }
+        if self.inlining.iter().any(|name| name == callee) {
+            return false;
+        }
+        let Some((def_file, def)) = self.fn_defs.get(callee).cloned() else {
+            return false;
+        };
+        if def
+            .descendants()
+            .any(|node| node.kind() == SyntaxKind::ReturnStmt)
+        {
+            return false;
+        }
+        let Some(body) = def
+            .children()
+            .find(|child| child.kind() == SyntaxKind::Block)
+        else {
+            return false;
+        };
+
+        let args = call_args(call);
+        if args.len() != sig.args.len() {
+            return false;
+        }
+
+        let mut scope = BTreeMap::new();
+        for (arg_sig, arg_node) in sig.args.iter().zip(args.iter()) {
+            let value = self.lower_value(file, arg_node);
+            let unique = self.unique_var_name(&format!("{}_arg", arg_sig.name));
+            let id = self.local_var_id(&unique);
+            if let Some(target) = self.targets.get_mut(self.active) {
+                target
+                    .variables
+                    .insert(id.clone(), (unique.clone(), Value::from(0)));
+            }
+            let info = VarInfo {
+                name: unique,
+                id,
+                ty: arg_sig.ty,
+            };
+            let mut set = Block::new("data_setvariableto");
+            set.fields
+                .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+            set.inputs.insert("VALUE".to_owned(), value.input);
+            self.push(chain, set);
+            scope.insert(arg_sig.name.clone(), Binding::Var(info));
+        }
+
+        let previous_file = self.active_file;
+        self.active_file = def_file;
+        self.scopes.push(scope);
+        self.inlining.push(callee.to_owned());
+        self.emit_statements(def_file, &body, chain, None);
+        self.inlining.pop();
+        self.scopes.pop();
+        self.active_file = previous_file;
+        self.stats.inlined += 1;
+        true
+    }
+
+    /// Drops procedure definitions that nothing calls any more.
+    ///
+    /// This runs after inlining, so a function whose every call was replaced disappears
+    /// together with its prototype and body. Uncalled helpers are removed too.
+    fn prune_uncalled_procedures(&mut self) {
+        for index in 0..self.targets.len() {
+            let called: std::collections::BTreeSet<String> = self.targets[index]
+                .blocks
+                .values()
+                .filter(|block| block.opcode == "procedures_call")
+                .filter_map(|block| block.mutation.as_ref())
+                .filter_map(|mutation| mutation.get("proccode").and_then(Value::as_str))
+                .filter_map(|code| code.split_whitespace().next().map(str::to_owned))
+                .collect();
+
+            let definitions: Vec<(Id, String)> = self.targets[index]
+                .blocks
+                .iter()
+                .filter(|(_, block)| block.opcode == "procedures_definition")
+                .filter_map(|(id, block)| {
+                    let proto = block
+                        .inputs
+                        .get("custom_block")?
+                        .as_array()?
+                        .get(1)?
+                        .as_str()?;
+                    let proto = self.targets[index].blocks.get(proto)?;
+                    let code = proto.mutation.as_ref()?.get("proccode")?.as_str()?;
+                    Some((id.clone(), code.split_whitespace().next()?.to_owned()))
+                })
+                .collect();
+
+            for (id, name) in definitions {
+                if called.contains(&name) {
+                    continue;
+                }
+                for block_id in script_blocks(&self.targets[index], &id) {
+                    self.targets[index].blocks.remove(&block_id);
+                    self.map.remove(&block_id);
+                }
+            }
+        }
+    }
+
     fn emit_call_statement(
         &mut self,
         file: usize,
@@ -1540,6 +1673,9 @@ impl Compiler<'_> {
         let mut fields = BTreeMap::new();
 
         if let Some(sig) = self.fns.get(callee).cloned() {
+            if self.try_inline(file, call, callee, &sig, chain) {
+                return;
+            }
             let block = self.build_procedure_call(file, call, &sig);
             self.push(chain, block);
             return;
@@ -3079,6 +3215,31 @@ fn normalise_key(key: &str) -> String {
     }
 }
 
+/// Every block reachable from a top-level script, including shadow prototypes.
+fn script_blocks(target: &Target, start: &str) -> Vec<Id> {
+    let mut seen: BTreeSet<Id> = BTreeSet::new();
+    let mut stack = vec![start.to_owned()];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(block) = target.blocks.get(&id) else {
+            continue;
+        };
+        if let Some(next) = &block.next {
+            stack.push(next.clone());
+        }
+        for value in block.inputs.values() {
+            if let Some(parts) = value.as_array() {
+                if let Some(child) = parts.get(1).and_then(Value::as_str) {
+                    stack.push(child.to_owned());
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
 fn direct_ident(node: &SyntaxNode) -> Option<String> {
     node.children_with_tokens()
         .filter_map(|element| element.into_token())
@@ -3570,30 +3731,49 @@ mod tests {
     }
 
     #[test]
-    fn compiles_a_unit_function_and_call() {
+    fn a_single_unit_call_is_inlined_and_its_definition_pruned() {
         let src = "sprite Cat { fn go(n: f64) { change_x(n) } when flag { go(2.0) } }";
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
+        assert_eq!(out.stats.inlined, 1);
         let blocks = sprite_blocks(&out);
 
+        assert!(!blocks.values().any(|b| b.opcode == "procedures_call"));
+        assert!(!blocks.values().any(|b| b.opcode == "procedures_definition"));
+        assert!(!blocks.values().any(|b| b.opcode == "procedures_prototype"));
+        assert!(blocks.values().any(|b| b.opcode == "motion_changexby"));
         assert!(
-            blocks
-                .values()
-                .any(|block| block.opcode == "procedures_definition")
+            blocks.values().any(|b| b.opcode == "data_setvariableto"),
+            "the argument is bound once, then read from the variable"
         );
-        assert!(
-            blocks
-                .values()
-                .any(|block| block.opcode == "procedures_prototype")
-        );
+    }
 
-        let call = blocks
-            .values()
-            .find(|block| block.opcode == "procedures_call")
-            .expect("call block");
-        let mutation = call.mutation.as_ref().expect("mutation");
-        assert_eq!(mutation["proccode"], "go %s");
-        assert_eq!(mutation["warp"], "false");
+    #[test]
+    fn uncalled_function_bodies_are_pruned() {
+        let out = build("sprite Cat { fn unused() { say(1.0) } when flag { say(2.0) } }");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert!(!blocks.values().any(|b| b.opcode == "procedures_definition"));
+        assert!(!blocks.values().any(|b| b.opcode == "procedures_prototype"));
+        assert_eq!(
+            blocks
+                .values()
+                .filter(|block| block.opcode == "looks_say")
+                .count(),
+            1,
+            "the uncalled body's say must be gone"
+        );
+    }
+
+    #[test]
+    fn warp_and_returning_functions_are_not_inlined() {
+        let src = "sprite Cat { warp fn fast() { change_x(1.0) } fn value() -> f64 { 1.0 } when flag { fast() say(value()) } }";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        assert_eq!(out.stats.inlined, 0);
+        let blocks = sprite_blocks(&out);
+        assert!(blocks.values().any(|b| b.opcode == "procedures_definition"));
+        assert!(blocks.values().any(|b| b.opcode == "procedures_call"));
     }
 
     #[test]

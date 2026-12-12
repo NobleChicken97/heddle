@@ -169,12 +169,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     println!(
-        "wrote {} ({} blocks, {} targets; {} folded, {} simplified)",
+        "wrote {} ({} blocks, {} targets; {} folded, {} simplified, {} inlined)",
         out.display(),
         output.blocks,
         output.sb3.project.targets.len(),
         output.stats.folded,
-        output.stats.simplified
+        output.stats.simplified,
+        output.stats.inlined
     );
     ExitCode::SUCCESS
 }
