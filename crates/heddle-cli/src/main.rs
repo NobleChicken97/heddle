@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use heddle_codegen::compile;
+use heddle_codegen::{Options, compile_with};
 use heddle_driver::{LineIndex, SourceFile, collect_sources, formatted};
 use heddle_hir::{Source as HirSource, analyze};
 use heddle_syntax::parse;
@@ -28,8 +28,9 @@ fn main() -> ExitCode {
         }
         Some("check") => cmd_check(&args[1..]),
         Some("fmt") => cmd_fmt(&args[1..]),
+        Some("bench") => cmd_bench(&args[1..]),
         Some("build") => cmd_build(&args[1..]),
-        Some("test" | "bench" | "decompile" | "diff" | "new" | "add") => {
+        Some("test" | "decompile" | "diff" | "new" | "add") => {
             let command = args.first().map_or("", String::as_str);
             eprintln!("heddle: `{command}` is not implemented yet (see docs/PLAN.md)");
             ExitCode::from(NOT_IMPLEMENTED)
@@ -53,16 +54,18 @@ fn print_help() {
     println!("    --check   report files that would change, without writing");
     println!("  build       compile to an .sb3");
     println!("    --out     output path (default dist/heddle.sb3)");
+    println!("    --no-opt  disable constant folding and algebraic identities");
+    println!("  bench       compare optimised and unoptimised block counts");
     println!();
     println!("planned:");
     println!("  test        run the test suite against a real Scratch VM");
-    println!("  bench       report block count and measured cost");
     println!("  decompile   turn an .sb3 into Heddle source");
     println!("  diff        block-level diff of two projects");
 }
 
 fn cmd_build(args: &[String]) -> ExitCode {
     let mut out = PathBuf::from("dist/heddle.sb3");
+    let mut optimize = true;
     let mut roots = Vec::new();
     let mut index = 0;
 
@@ -74,6 +77,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     index += 1;
                 }
             }
+            "--no-opt" => optimize = false,
             other => roots.push(other.to_owned()),
         }
         index += 1;
@@ -126,7 +130,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     let parses: Vec<heddle_syntax::Parse> = sources.iter().map(|file| parse(&file.text)).collect();
-    let output = compile(&analysis.project, &parses);
+    let output = compile_with(&analysis.project, &parses, Options { optimize });
 
     if !output.diagnostics.is_empty() {
         for diagnostic in &output.diagnostics {
@@ -161,11 +165,121 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     println!(
-        "wrote {} ({} blocks, {} targets)",
+        "wrote {} ({} blocks, {} targets; {} folded, {} simplified)",
         out.display(),
         output.blocks,
-        output.sb3.project.targets.len()
+        output.sb3.project.targets.len(),
+        output.stats.folded,
+        output.stats.simplified
     );
+    ExitCode::SUCCESS
+}
+
+fn cmd_bench(args: &[String]) -> ExitCode {
+    let roots: Vec<String> = if args.is_empty() {
+        vec!["std".to_owned(), "examples".to_owned()]
+    } else {
+        args.to_vec()
+    };
+
+    println!(
+        "{:<24} {:>8} {:>8} {:>8} {:>7} {:>8}",
+        "input", "blocks", "raw", "saved", "folded", "simple"
+    );
+
+    let mut total_blocks = 0_usize;
+    let mut total_raw = 0_usize;
+    let mut total_folded = 0_u64;
+    let mut total_simplified = 0_u64;
+
+    for root in &roots {
+        let files = match collect_sources(root) {
+            Ok(files) => files,
+            Err(error) => {
+                eprintln!("heddle: {root}: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if files.is_empty() {
+            eprintln!("heddle: {root}: no .hd files");
+            continue;
+        }
+
+        let mut sources = Vec::with_capacity(files.len());
+        for path in &files {
+            match SourceFile::read(path) {
+                Ok(file) => sources.push(file),
+                Err(error) => {
+                    eprintln!("{}: {error}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+
+        let hir_sources: Vec<HirSource<'_>> = sources
+            .iter()
+            .map(|file| HirSource {
+                path: file.path.to_str().unwrap_or("?"),
+                text: &file.text,
+            })
+            .collect();
+        let analysis = analyze(&hir_sources);
+        if !analysis.diagnostics.is_empty() {
+            for diagnostic in &analysis.diagnostics {
+                let file = &sources[diagnostic.file];
+                let (line, column) =
+                    LineIndex::new(&file.text).line_col(&file.text, diagnostic.span.start());
+                println!(
+                    "{}:{line}:{column}: error: {}",
+                    file.path.display(),
+                    diagnostic.message
+                );
+            }
+            return ExitCode::FAILURE;
+        }
+
+        let parses: Vec<heddle_syntax::Parse> =
+            sources.iter().map(|file| parse(&file.text)).collect();
+        let optimised = compile_with(&analysis.project, &parses, Options { optimize: true });
+        let raw = compile_with(&analysis.project, &parses, Options { optimize: false });
+        if !optimised.diagnostics.is_empty() {
+            eprintln!("heddle: {root}: code generation failed");
+            return ExitCode::FAILURE;
+        }
+
+        let saved = if raw.blocks == 0 {
+            0.0
+        } else {
+            100.0 * (1.0 - optimised.blocks as f64 / raw.blocks as f64)
+        };
+        println!(
+            "{:<24} {:>8} {:>8} {:>7.1}% {:>7} {:>8}",
+            root,
+            optimised.blocks,
+            raw.blocks,
+            saved,
+            optimised.stats.folded,
+            optimised.stats.simplified
+        );
+
+        total_blocks += optimised.blocks;
+        total_raw += raw.blocks;
+        total_folded += optimised.stats.folded;
+        total_simplified += optimised.stats.simplified;
+    }
+
+    if roots.len() > 1 {
+        let saved = if total_raw == 0 {
+            0.0
+        } else {
+            100.0 * (1.0 - total_blocks as f64 / total_raw as f64)
+        };
+        println!(
+            "{:<24} {:>8} {:>8} {:>7.1}% {:>7} {:>8}",
+            "total", total_blocks, total_raw, saved, total_folded, total_simplified
+        );
+    }
+
     ExitCode::SUCCESS
 }
 

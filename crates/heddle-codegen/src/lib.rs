@@ -71,6 +71,30 @@ pub struct Output {
     pub diagnostics: Vec<CodegenDiagnostic>,
     /// Number of blocks emitted.
     pub blocks: usize,
+    /// What the optimizer did.
+    pub stats: Stats,
+}
+
+/// Compilation options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// Fold constants, apply algebraic identities, and drop constant branches.
+    pub optimize: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { optimize: true }
+    }
+}
+
+/// Counts of what the optimizer changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Expressions replaced by a literal.
+    pub folded: u64,
+    /// Blocks removed by an identity or a constant branch.
+    pub simplified: u64,
 }
 
 impl Output {
@@ -84,6 +108,16 @@ impl Output {
 /// Compiles checked HIR plus its syntax trees into a Scratch project.
 #[must_use]
 pub fn compile(project: &HirProject, files: &[heddle_syntax::Parse]) -> Output {
+    compile_with(project, files, Options::default())
+}
+
+/// Compiles with explicit options.
+#[must_use]
+pub fn compile_with(
+    project: &HirProject,
+    files: &[heddle_syntax::Parse],
+    options: Options,
+) -> Output {
     let mut compiler = Compiler {
         project,
         files,
@@ -107,6 +141,8 @@ pub fn compile(project: &HirProject, files: &[heddle_syntax::Parse]) -> Output {
         return_slot: None,
         call_counter: 0,
         in_function: false,
+        optimize: options.optimize,
+        stats: Stats::default(),
     };
     compiler.run();
 
@@ -126,6 +162,7 @@ pub fn compile(project: &HirProject, files: &[heddle_syntax::Parse]) -> Output {
         },
         diagnostics: compiler.diagnostics,
         blocks,
+        stats: compiler.stats,
     }
 }
 
@@ -158,6 +195,126 @@ fn ty_of(ty: &Ty) -> Option<ValTy> {
         Ty::F64 | Ty::I64 => Some(ValTy::Num),
         Ty::Str => Some(ValTy::Text),
         Ty::Bool => Some(ValTy::Bool),
+        _ => None,
+    }
+}
+
+/// The primitive payload of `[1, [type, value]]`, if the input is a literal.
+fn primitive_input(input: &Value) -> Option<&Vec<Value>> {
+    let array = input.as_array()?;
+    if array.first()?.as_u64()? != 1 {
+        return None;
+    }
+    array.get(1)?.as_array()
+}
+
+fn primitive_number(input: &Value) -> Option<f64> {
+    let primitive = primitive_input(input)?;
+    match primitive.first()?.as_u64()? {
+        // number, positive number, positive integer, integer, angle
+        4..=8 => primitive.get(1)?.as_str()?.parse().ok(),
+        _ => None,
+    }
+}
+
+fn primitive_text(input: &Value) -> Option<&str> {
+    let primitive = primitive_input(input)?;
+    if primitive.first()?.as_u64()? != 10 {
+        return None;
+    }
+    primitive.get(1)?.as_str()
+}
+
+fn primitive_bool(input: &Value) -> Option<bool> {
+    match primitive_text(input)? {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn number_literal(value: f64) -> Lowered {
+    Lowered {
+        input: input::number(value),
+        ty: ValTy::Num,
+    }
+}
+
+fn text_literal(value: String) -> Lowered {
+    Lowered {
+        input: input::text(&value),
+        ty: ValTy::Text,
+    }
+}
+
+fn bool_literal(value: bool) -> Lowered {
+    Lowered {
+        input: input::boolean(value),
+        ty: ValTy::Bool,
+    }
+}
+
+/// Replaces an operator whose operands are both literals with the literal result.
+///
+/// Division and modulo by zero are skipped: Scratch yields infinity, and reproducing
+/// that in a fixed literal is not worth the divergence.
+fn fold(opcode: &str, left: &Lowered, right: &Lowered) -> Option<Lowered> {
+    if let (Some(a), Some(b)) = (
+        primitive_number(&left.input),
+        primitive_number(&right.input),
+    ) {
+        return match opcode {
+            "operator_add" => Some(number_literal(a + b)),
+            "operator_subtract" => Some(number_literal(a - b)),
+            "operator_multiply" => Some(number_literal(a * b)),
+            "operator_divide" if b != 0.0 => Some(number_literal(a / b)),
+            "operator_mod" if b != 0.0 => Some(number_literal(a - (a / b).floor() * b)),
+            "operator_lt" => Some(bool_literal(a < b)),
+            "operator_gt" => Some(bool_literal(a > b)),
+            "operator_equals" => Some(bool_literal(a == b)),
+            _ => None,
+        };
+    }
+
+    if matches!(opcode, "operator_and" | "operator_or") {
+        if let (Some(a), Some(b)) = (primitive_bool(&left.input), primitive_bool(&right.input)) {
+            let value = if opcode == "operator_and" {
+                a && b
+            } else {
+                a || b
+            };
+            return Some(bool_literal(value));
+        }
+    }
+
+    if opcode == "operator_join" {
+        if let (Some(a), Some(b)) = (primitive_text(&left.input), primitive_text(&right.input)) {
+            let mut joined = String::with_capacity(a.len() + b.len());
+            joined.push_str(a);
+            joined.push_str(b);
+            return Some(text_literal(joined));
+        }
+    }
+
+    None
+}
+
+/// Drops an operation that provably changes nothing, keeping the surviving operand.
+///
+/// The dropped operand has already been lowered, so any hoisted effects in it have
+/// already been emitted; only the value is discarded.
+fn identity(opcode: &str, left: &Lowered, right: &Lowered) -> Option<Lowered> {
+    fn is(value: &Lowered, expected: f64) -> bool {
+        primitive_number(&value.input) == Some(expected)
+    }
+
+    match opcode {
+        "operator_add" if is(left, 0.0) => Some(right.clone()),
+        "operator_add" if is(right, 0.0) => Some(left.clone()),
+        "operator_subtract" if is(right, 0.0) => Some(left.clone()),
+        "operator_multiply" if is(left, 1.0) => Some(right.clone()),
+        "operator_multiply" if is(right, 1.0) => Some(left.clone()),
+        "operator_divide" if is(right, 1.0) => Some(left.clone()),
         _ => None,
     }
 }
@@ -284,6 +441,8 @@ struct Compiler<'a> {
     return_slot: Option<VarInfo>,
     call_counter: u64,
     in_function: bool,
+    optimize: bool,
+    stats: Stats,
 }
 
 impl Compiler<'_> {
@@ -1112,6 +1271,18 @@ impl Compiler<'_> {
             .collect();
 
         let condition = self.lower_value(file, &condition);
+
+        if self.optimize {
+            if let Some(value) = primitive_bool(&condition.input) {
+                self.stats.simplified += 1;
+                let taken = if value { blocks.first() } else { blocks.get(1) };
+                if let Some(taken) = taken {
+                    self.emit_statements(file, taken, chain, None);
+                }
+                return;
+            }
+        }
+
         let has_else = blocks.len() > 1;
         let mut block = Block::new(if has_else {
             "control_if_else"
@@ -1858,6 +2029,18 @@ impl Compiler<'_> {
             "operator_subtract"
         };
 
+        if self.optimize {
+            if opcode == "operator_not" {
+                if let Some(value) = primitive_bool(&inner.input) {
+                    self.stats.folded += 1;
+                    return bool_literal(!value);
+                }
+            } else if let Some(value) = primitive_number(&inner.input) {
+                self.stats.folded += 1;
+                return number_literal(-value);
+            }
+        }
+
         let mut block = Block::new(opcode);
         if opcode == "operator_not" {
             block.inputs.insert("OPERAND".to_owned(), inner.input);
@@ -1880,7 +2063,7 @@ impl Compiler<'_> {
         let left = self.lower_value(file, &left);
         let right = self.lower_value(file, &right);
 
-        let opcode = if direct_token(expr, SyntaxKind::Plus).is_some() {
+        let mut opcode = if direct_token(expr, SyntaxKind::Plus).is_some() {
             "operator_add"
         } else if direct_token(expr, SyntaxKind::Minus).is_some() {
             "operator_subtract"
@@ -1905,11 +2088,19 @@ impl Compiler<'_> {
             return self.error_value();
         };
 
+        // In Heddle `str + str` is concatenation. Scratch's `operator_add` coerces its
+        // operands to numbers, so the text case lowers to the join reporter instead.
+        if opcode == "operator_add" && left.ty == ValTy::Text && right.ty == ValTy::Text {
+            opcode = "operator_join";
+        }
+
         let ty = if matches!(
             opcode,
             "operator_and" | "operator_or" | "operator_equals" | "operator_lt" | "operator_gt"
         ) {
             ValTy::Bool
+        } else if opcode == "operator_join" {
+            ValTy::Text
         } else {
             ValTy::Num
         };
@@ -1931,7 +2122,20 @@ impl Compiler<'_> {
             }
         }
 
-        let (left_name, right_name) = if matches!(
+        if self.optimize {
+            if let Some(folded) = fold(opcode, &left, &right) {
+                self.stats.folded += 1;
+                return folded;
+            }
+            if let Some(simplified) = identity(opcode, &left, &right) {
+                self.stats.simplified += 1;
+                return simplified;
+            }
+        }
+
+        let (left_name, right_name) = if opcode == "operator_join" {
+            ("STRING1", "STRING2")
+        } else if matches!(
             opcode,
             "operator_and" | "operator_or" | "operator_equals" | "operator_lt" | "operator_gt"
         ) {
@@ -2044,6 +2248,15 @@ impl Compiler<'_> {
                     || input::text(""),
                     |node| self.lower_value(file, node).input,
                 );
+                if self.optimize {
+                    if let (Some(a), Some(b)) = (primitive_text(&left), primitive_text(&right)) {
+                        let mut joined = String::with_capacity(a.len() + b.len());
+                        joined.push_str(a);
+                        joined.push_str(b);
+                        self.stats.folded += 1;
+                        return text_literal(joined);
+                    }
+                }
                 let mut block = Block::new("operator_join");
                 block.inputs.insert("STRING1".to_owned(), left);
                 block.inputs.insert("STRING2".to_owned(), right);
@@ -2883,16 +3096,20 @@ fn literal_element(expr: &SyntaxNode) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::compile;
+    use super::{Options, compile_with};
     use heddle_hir::{Source, analyze};
     use heddle_syntax::parse;
 
-    fn build(src: &str) -> super::Output {
+    fn build_with(src: &str, optimize: bool) -> super::Output {
         let analysis = analyze(&[Source {
             path: "main.hd",
             text: src,
         }]);
-        compile(&analysis.project, &[parse(src)])
+        compile_with(&analysis.project, &[parse(src)], Options { optimize })
+    }
+
+    fn build(src: &str) -> super::Output {
+        build_with(src, true)
     }
 
     fn sprite_blocks(out: &super::Output) -> &std::collections::BTreeMap<String, super::Block> {
@@ -3171,7 +3388,8 @@ mod tests {
 
     #[test]
     fn compiles_a_loop_and_an_if() {
-        let src = "sprite Cat { when flag { repeat 3 { if 1.0 > 0.0 { change_x(2.0) } } } }";
+        let src =
+            "sprite Cat { var n: f64 = 0 when flag { repeat 3 { if n > 0.0 { change_x(2.0) } } } }";
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
         let blocks = sprite_blocks(&out);
@@ -3318,5 +3536,84 @@ mod tests {
         let first = build(src).sb3.to_bytes().expect("bytes");
         let second = build(src).sb3.to_bytes().expect("bytes");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn folds_constant_arithmetic() {
+        let out = build("sprite Cat { when flag { say(2.0 + 3.0 * 4.0) } }");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        assert_eq!(out.stats.folded, 2, "multiply then add");
+        let blocks = sprite_blocks(&out);
+        assert!(
+            !blocks
+                .values()
+                .any(|block| block.opcode.starts_with("operator_")),
+            "no operator blocks should survive constant folding"
+        );
+        let json = serde_json::to_string(&out.sb3.project).expect("json");
+        assert!(json.contains("\"14\""), "the folded value is missing");
+    }
+
+    #[test]
+    fn folds_constant_conditions() {
+        let out =
+            build("sprite Cat { when flag { if !false { say(\"yes\") } else { say(\"no\") } } }");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        assert!(out.stats.simplified >= 1, "the branch should be eliminated");
+        let blocks = sprite_blocks(&out);
+        assert!(
+            !blocks
+                .values()
+                .any(|block| block.opcode.starts_with("control_if")),
+            "a constant condition should not emit control_if"
+        );
+        assert_eq!(
+            blocks
+                .values()
+                .filter(|block| block.opcode == "looks_say")
+                .count(),
+            1,
+            "only the taken branch is emitted"
+        );
+    }
+
+    #[test]
+    fn drops_identity_operations() {
+        let out = build("sprite Cat { var x: f64 = 1.0 when flag { say(x * 1.0 + 0.0) } }");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        assert_eq!(out.stats.simplified, 2, "multiply and add identities");
+        let blocks = sprite_blocks(&out);
+        assert!(
+            !blocks.values().any(|block| {
+                matches!(block.opcode.as_str(), "operator_multiply" | "operator_add")
+            }),
+            "identities should leave only the variable read"
+        );
+    }
+
+    #[test]
+    fn folds_text_concatenation() {
+        let out = build("sprite Cat { when flag { say(\"he\" + \"d\" + \"dle\") } }");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        assert_eq!(out.stats.folded, 2);
+        let blocks = sprite_blocks(&out);
+        assert!(
+            !blocks.values().any(|block| block.opcode == "operator_join"),
+            "text + text must fold to one literal"
+        );
+        let json = serde_json::to_string(&out.sb3.project).expect("json");
+        assert!(json.contains("\"heddle\""), "the joined literal is missing");
+    }
+
+    #[test]
+    fn no_optimize_keeps_the_operators() {
+        let out = build_with("sprite Cat { when flag { say(2.0 + 3.0) } }", false);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        assert_eq!(out.stats.folded, 0);
+        let blocks = sprite_blocks(&out);
+        assert!(
+            blocks.values().any(|block| block.opcode == "operator_add"),
+            "unoptimised output must keep the add"
+        );
     }
 }

@@ -102,7 +102,13 @@ jobs:
         working-directory: tools/vm-probe
 
       - name: the output runs in the real Scratch VM
-        run: node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
+        run: |
+          node tools/vm-probe/probe.js dist/hello.sb3 \
+            --expect-x-increase \
+            --expect-var total=14 \
+            --expect-var label=heddle \
+            --expect-var scaled=14 \
+            --sprite Cat
 
       - uses: actions/upload-artifact@v4
         with:

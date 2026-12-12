@@ -25,7 +25,7 @@ heddle build examples --out dist/hello.sb3
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 94 tests: 36 syntax, 20 hir, 24 codegen, 7 sb3, 7 driver.
+- 99 tests: 36 syntax, 20 hir, 29 codegen, 7 sb3, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -47,13 +47,23 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
+## What just landed
+
+- Optimizer step 1 in `heddle-codegen` (the `heddle-opt` crate is still empty):
+  constant folding over arithmetic, comparisons, logical operators and text joins;
+  algebraic identities (`x+0`, `x*1`, `x/1`, `x-0`); constant-branch elimination.
+  `str + str` now lowers to `operator_join` — the old numeric add was a correctness bug.
+  `heddle build --no-opt` disables all of it; `heddle bench` reports the reduction.
+- Corpus result: 94 raw blocks -> 85 optimised, 9.6% saved, 6 folds and 3 simplifications.
+- New `examples/optimize.hd` is asserted in the VM by CI (`total=14`, `label=heddle`,
+  `scaled=14`, x increased), so a wrong fold cannot pass.
+
 ## Next slice (planned)
 
-1. **Optimizer, step 1** (`heddle-opt` + `heddle build --no-opt`): constant folding of
-   arithmetic/comparison/boolean trees over literal inputs, algebraic identities
-   (`x+0`, `x*1`, `x*0`, `x/1`), constant-condition `if` elimination, and `join` of two
-   text literals. Emit-time first; the block-graph rewrite pass follows. Report block
-   counts and a measured wall-clock delta with `heddle bench`.
+1. **Optimizer, step 2**: move the passes into `heddle-opt` over an explicit block graph,
+   add loop-invariant hoisting guarded by effects (`volatile` reads must not be hoisted
+   across yields), and dead-block removal. Gate: >= 30% weighted cost cut with zero
+   semantic diffs.
 2. **Decompiler** (`heddle-sb3`): block graph -> structured statements -> `.hd`, with
    control-flow recovery for `if/else`, `repeat`, `forever`, `repeat_until`. Gate:
    decompile -> recompile -> equivalent on the example corpus.

@@ -1,0 +1,18 @@
+// Folding, identities and constant branches, with a runtime assertion behind them.
+//
+// `2 + 3 * 4` becomes the literal 14, `"he" + "d" + "dle"` becomes "heddle", and
+// the constant `if true` loses its control block. The probe checks the values,
+// not the block count, so a fold that is wrong cannot pass.
+
+sprite Cat {
+    when flag {
+        let total: f64 = 2.0 + 3.0 * 4.0
+        let label: str = "he" + "d" + "dle"
+        let scaled: f64 = total * 1.0 + 0.0
+
+        if true {
+            say(label)
+            change_x(scaled)
+        }
+    }
+}
