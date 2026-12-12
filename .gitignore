@@ -17,3 +17,6 @@
 .idea/
 .DS_Store
 Thumbs.db
+
+# local agent tool state
+.serena/
