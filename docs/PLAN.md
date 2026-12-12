@@ -1,6 +1,17 @@
 # Heddle — Plan of Action
 
-Status: accepted 2026-12-12. Phase: M0.
+Status: accepted 2026-12-12. Phase: M2 in progress.
+
+## Progress
+
+| Phase | State | Evidence |
+|---|---|---|
+| M0 scaffold | done | 12 crates, CI, ADRs; `cargo test` green |
+| M1 syntax | done | lossless CST, error recovery, idempotent formatter; 36 tests |
+| M2 resolution | done | module graph, imports, types, names, arity; 20 tests |
+| M2 type checking | done | bidirectional expression typing; 8 dedicated tests |
+| M2 effects | next | effect inference and const-eval |
+| M3 codegen | next | MIR and `.sb3` emission |
 
 ## Vision
 
