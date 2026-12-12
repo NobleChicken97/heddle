@@ -22,11 +22,12 @@ and what to do next. Keep it short enough to read first and specific enough to a
 heddle check std examples     # resolves modules/imports/types, reports spans
 heddle fmt [--check] std      # canonical formatting, idempotent
 heddle build examples --out dist/hello.sb3
+heddle run dist/hello.sb3 --steps 30      # headless trace: variables, lists, position
 heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 116 tests: 37 syntax, 23 hir, 36 codegen, 13 sb3, 7 driver.
+- 123 tests: 37 syntax, 23 hir, 36 codegen, 13 sb3, 7 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -88,6 +89,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   `return` are inlined (arguments bound once into fresh variables), then any procedure
   definition with no remaining call is pruned with its prototype and body. Corpus: 119 to
   108 blocks (9.2%). Warp and returning functions are deliberately excluded. ADR-0005.
+- **`heddle run`** via `heddle-vmt`: a Node bridge that writes the project to a temp file,
+  spawns `tools/vm-probe/run.js`, and parses one JSON trace. Prints per-target variables,
+  lists and position; `--json` emits the trace. `HEDDLE_VM_DIR` overrides the harness
+  location; a broken override is an error, never a silent fallback. CI asserts the trace.
 - **Effect inference** in HIR: `pure / yield / mutate / volatile / spawn` are derived from
   the body (assignments, waits, loops, builtins) and propagated over the call graph to a
   fixpoint, so mutual recursion converges. `heddle check --effects` prints the result
@@ -98,22 +103,24 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   so `var b: bool` read as a number. `emit_body` now builds a scope of globals and sprite
   variables with their declared types, and negation is boolean.
 
-## Next slice (planned)
+## Next slice
 
-1. **Optimizer, step 2**: move the passes into `heddle-opt` over an explicit block graph,
-   add loop-invariant hoisting guarded by effects (`volatile` reads must not be hoisted
-   across yields), and dead-block removal. Gate: >= 30% weighted cost cut with zero
-   semantic diffs.
-2. **`heddle run`** (new `heddle-vmt`): drive `scratch-vm` from Rust over stdio JSON,
-   replacing the one-off probe for tests. Gate: `heddle run examples/hello.hd` prints
-   variable snapshots.
-3. Effects (`pure | volatile | mutate | yield`) in HIR, then inlining on top of them.
-4. Decompiler round 2: block-level `heddle diff`, and preserving SoA structure instead of
-   flattening packed lists to scalar lists.
+1. **`heddle test`**: a `test` block in source and a runner over `heddle-vmt`, so assertions
+   live with the code instead of in probe scripts.
+2. **Loop-invariant hoisting: deferred to MIR.** A design review of the direct-CST emitter
+   found a two-phase identity problem (names must be analysed before scopes exist, ids
+   substituted after) and a blunt purity rule that would reject most real loops. A narrow
+   v1 is possible, but a silent miscompile is the wrong trade before `heddle-ir` has a
+   def-use graph. Record an ADR when it lands.
+3. The inliner should consume `Effects` next (today it uses a syntax scan for `return`).
+4. Decompiler round 2: preserve struct-of-arrays structure instead of flattening to scalar
+   lists; block-level `heddle diff` already exists.
 
 ## Known gaps
 
-- No optimizer, no effect inference, no MIR rewrite pass yet.
+- Transformations still live in the emitter; there is no MIR rewrite pass yet.
+- Hoisting deferred (see above); no dead-variable elimination.
+- No `heddle test` yet (`heddle run` exists).
 - Structs: chained field access (`a.b.c`), struct params/returns, and sprite-level
   `var v: Vec2` bindings are diagnosed rather than lowered.
 - Packed lists: `delete_at` and `contains` are diagnosed; nested struct fields fall back
