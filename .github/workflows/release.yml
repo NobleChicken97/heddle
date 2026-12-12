@@ -1,0 +1,57 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "tag to release, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  release:
+    name: publish ${{ github.event.inputs.tag || github.ref_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: gate
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --all-features
+          cargo test --workspace --all-features
+
+      - name: build the cli
+        run: cargo build --release --locked -p heddle-cli
+
+      - name: build the example project
+        run: cargo run -q -p heddle-cli -- build examples --out dist/heddle-examples.sb3
+
+      - name: package
+        run: |
+          mkdir -p out
+          cp target/release/heddle out/heddle
+          cp dist/heddle-examples.sb3 out/
+          cp dist/heddle-examples.sb3.map.json out/
+          tar czf heddle-x86_64-unknown-linux-gnu.tar.gz -C out .
+          sha256sum heddle-x86_64-unknown-linux-gnu.tar.gz > heddle-x86_64-unknown-linux-gnu.tar.gz.sha256
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            heddle-x86_64-unknown-linux-gnu.tar.gz
+            heddle-x86_64-unknown-linux-gnu.tar.gz.sha256
+            dist/heddle-examples.sb3

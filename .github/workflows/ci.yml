@@ -4,23 +4,120 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  schedule:
+    # Mondays 03:00 UTC. Catches toolchain drift and dependency rot that a
+    # push-triggered run would never see.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
   RUSTFLAGS: -D warnings
 
+permissions:
+  contents: read
+
 jobs:
-  test:
+  fmt:
+    name: rustfmt
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: format
-        run: cargo fmt --all --check
-      - name: clippy
-        run: cargo clippy --workspace --all-targets --all-features
-      - name: test
-        run: cargo test --workspace --all-features
+      - run: cargo clippy --workspace --all-targets --all-features
+
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.rust }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        rust: [stable]
+        include:
+          - os: ubuntu-latest
+            rust: "1.85"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}-${{ matrix.rust }}
+      - run: cargo test --workspace --all-features
+
+  e2e:
+    name: build, determinism, real VM
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: tools/vm-probe/package-lock.json
+
+      - name: the repository's own sources are valid
+        run: cargo run -q -p heddle-cli -- check std examples
+      - name: the repository's own sources are formatted
+        run: cargo run -q -p heddle-cli -- fmt --check std examples
+
+      - name: build every example
+        run: cargo run -q -p heddle-cli -- build examples --out dist/hello.sb3
+      - name: source map written
+        run: test -f dist/hello.sb3.map.json
+
+      - name: builds are byte-for-byte reproducible
+        run: |
+          cargo run -q -p heddle-cli -- build examples --out dist/again.sb3
+          cmp dist/hello.sb3 dist/again.sb3
+
+      - name: install the VM harness
+        run: npm ci
+        working-directory: tools/vm-probe
+
+      - name: the output runs in the real Scratch VM
+        run: node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hello-sb3
+          path: |
+            dist/hello.sb3
+            dist/hello.sb3.map.json
+          if-no-files-found: error
+
+  docs:
+    name: rustdoc
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --workspace --no-deps

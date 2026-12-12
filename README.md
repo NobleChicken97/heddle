@@ -1,5 +1,8 @@
 # Heddle
 
+[![ci](https://github.com/NobleChicken97/heddle/actions/workflows/ci.yml/badge.svg)](https://github.com/NobleChicken97/heddle/actions/workflows/ci.yml)
+[![release](https://github.com/NobleChicken97/heddle/actions/workflows/release.yml/badge.svg)](https://github.com/NobleChicken97/heddle/actions/workflows/release.yml)
+
 A compiler and toolchain for Scratch, built around an explicit model of the target VM:
 its cost, its cooperative scheduler, and its data limits.
 
@@ -64,7 +67,12 @@ docs/              plan, RFCs, decision records
 cargo build --workspace
 cargo test --workspace
 cargo run -p heddle-cli -- --version
+cargo run -p heddle-cli -- check std examples
+cargo run -p heddle-cli -- build examples --out dist/hello.sb3
 ```
+
+`heddle build` writes the project and a source map beside it
+(`dist/hello.sb3.map.json`). Open the `.sb3` in Scratch or TurboWarp to run it.
 
 Requires stable Rust 1.85 or newer, plus a linker for your platform:
 
