@@ -10,7 +10,7 @@ sprite Cat {
     costume "costume1"
 
     when flag {
-        let step: Vec2 = .{ x: 2.0, y: 0.0 }
+        let step: Vec2 =.{ x: 2.0, y: 0.0 }
         forever {
             change_x(step.x)
             if x() > 200.0 {

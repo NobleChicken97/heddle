@@ -5,7 +5,7 @@
 
 sprite Cat {
     costume "costume1"
-    var xs: list<f64> = [1.0, 2.0, 3.0]
+    var xs: list < f64 > = [1.0, 2.0, 3.0]
 
     when flag {
         say(length(xs))

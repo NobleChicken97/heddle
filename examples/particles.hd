@@ -10,12 +10,12 @@ struct Vec2 {
 }
 
 sprite Cat {
-    var bullets: list<Vec2> = []
+    var bullets: list < Vec2 > = []
     var result: f64 = 0
 
     when flag {
-        add_to(bullets, .{ x: 1.0, y: 2.0 })
-        add_to(bullets, .{ x: 3.0, y: 4.0 })
+        add_to(bullets,.{ x: 1.0, y: 2.0 })
+        add_to(bullets,.{ x: 3.0, y: 4.0 })
 
         bullets[0].x = 10.0
         bullets[0].x += 5.0
