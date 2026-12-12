@@ -7,6 +7,8 @@
 
 pub mod ty;
 
+mod check;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -409,7 +411,7 @@ pub fn analyze(sources: &[Source<'_>]) -> Analysis {
         let Some(module_index) = file_module[*index] else {
             continue;
         };
-        check_bodies(
+        check::check_bodies(
             root,
             module_index,
             &analysis.project,
@@ -440,24 +442,24 @@ fn module_path_of(root: &SyntaxNode) -> Option<ModulePath> {
     (!segments.is_empty()).then_some(ModulePath(segments))
 }
 
-fn span_of(node: &SyntaxNode) -> Span {
+pub(crate) fn span_of(node: &SyntaxNode) -> Span {
     let range = node.text_range();
     Span::new(range.start().into(), range.end().into())
 }
 
-fn span_of_token(token: &SyntaxToken) -> Span {
+pub(crate) fn span_of_token(token: &SyntaxToken) -> Span {
     let range = token.text_range();
     Span::new(range.start().into(), range.end().into())
 }
 
-fn first_ident(node: &SyntaxNode) -> Option<(String, Span)> {
+pub(crate) fn first_ident(node: &SyntaxNode) -> Option<(String, Span)> {
     node.children_with_tokens()
         .filter_map(|element| element.into_token())
         .find(|token| token.kind() == K::Ident)
         .map(|token| (token.text().to_owned(), span_of_token(&token)))
 }
 
-fn unwrap_item(node: &SyntaxNode) -> SyntaxNode {
+pub(crate) fn unwrap_item(node: &SyntaxNode) -> SyntaxNode {
     if node.kind() == K::Item {
         node.children().next().unwrap_or_else(|| node.clone())
     } else {
@@ -465,7 +467,7 @@ fn unwrap_item(node: &SyntaxNode) -> SyntaxNode {
     }
 }
 
-fn type_ref_of(node: &SyntaxNode) -> Option<SyntaxNode> {
+pub(crate) fn type_ref_of(node: &SyntaxNode) -> Option<SyntaxNode> {
     node.children().find(|child| child.kind() == K::TypeRef)
 }
 
@@ -835,7 +837,7 @@ fn resolve_types(
     }
 }
 
-fn resolve_type(
+pub(crate) fn resolve_type(
     node: &SyntaxNode,
     project: &Project,
     module_index: usize,
@@ -882,303 +884,6 @@ fn resolve_type(
                 Ty::Error
             }
         },
-    }
-}
-
-fn check_bodies(
-    root: &SyntaxNode,
-    module_index: usize,
-    project: &Project,
-    file: usize,
-    diagnostics: &mut Vec<HirDiagnostic>,
-) {
-    let module = &project.modules[module_index];
-
-    for raw in root.children() {
-        let node = unwrap_item(&raw);
-        match node.kind() {
-            K::FnDef => {
-                let mut checker = Checker::new(project, module_index, file, diagnostics);
-                checker.check_fn(&node, &[]);
-            }
-            K::SpriteDef | K::StageDef => {
-                let is_stage = node.kind() == K::StageDef;
-                let (name, _) = if is_stage {
-                    ("stage".to_owned(), span_of(&node))
-                } else {
-                    first_ident(&node).unwrap_or_else(|| ("sprite".to_owned(), span_of(&node)))
-                };
-                let Some(Def::Sprite(id)) = module.lookup(&name) else {
-                    continue;
-                };
-                let vars: Vec<(String, Ty)> = project.sprites[id.index()]
-                    .vars
-                    .iter()
-                    .map(|var| (var.name.clone(), var.ty.clone()))
-                    .collect();
-
-                for child in node.children() {
-                    match child.kind() {
-                        K::FnDef => {
-                            let mut checker =
-                                Checker::new(project, module_index, file, diagnostics);
-                            checker.check_fn(&child, &vars);
-                        }
-                        K::HandlerDef => {
-                            let mut checker =
-                                Checker::new(project, module_index, file, diagnostics);
-                            checker.check_handler(&child, &vars);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-struct Checker<'a> {
-    project: &'a Project,
-    module_index: usize,
-    file: usize,
-    diagnostics: &'a mut Vec<HirDiagnostic>,
-    scopes: Vec<HashMap<String, Ty>>,
-}
-
-impl<'a> Checker<'a> {
-    fn new(
-        project: &'a Project,
-        module_index: usize,
-        file: usize,
-        diagnostics: &'a mut Vec<HirDiagnostic>,
-    ) -> Self {
-        Self {
-            project,
-            module_index,
-            file,
-            diagnostics,
-            scopes: vec![HashMap::new()],
-        }
-    }
-
-    fn error(&mut self, span: Span, message: String) {
-        self.diagnostics.push(HirDiagnostic {
-            file: self.file,
-            span,
-            message,
-        });
-    }
-
-    fn push_scope(&mut self) {
-        self.scopes.push(HashMap::new());
-    }
-
-    fn pop_scope(&mut self) {
-        self.scopes.pop();
-    }
-
-    fn declare(&mut self, name: String, ty: Ty) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, ty);
-        }
-    }
-
-    fn lookup(&self, name: &str) -> Option<Ty> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(ty) = scope.get(name) {
-                return Some(ty.clone());
-            }
-        }
-        let module = &self.project.modules[self.module_index];
-        module
-            .lookup(name)
-            .map(|def| self.project.def_ty(def))
-            .or_else(|| BUILTINS.contains(&name).then_some(Ty::Unknown))
-    }
-
-    fn lookup_def(&self, name: &str) -> Option<Def> {
-        if self.scopes.iter().any(|scope| scope.contains_key(name)) {
-            return None;
-        }
-        self.project.modules[self.module_index].lookup(name)
-    }
-
-    fn check_fn(&mut self, node: &SyntaxNode, outer: &[(String, Ty)]) {
-        self.push_scope();
-        for (name, ty) in outer {
-            self.declare(name.clone(), ty.clone());
-        }
-
-        if let Some(list) = node.children().find(|child| child.kind() == K::ParamList) {
-            for param in list.children().filter(|child| child.kind() == K::Param) {
-                if let Some((name, _)) = first_ident(&param) {
-                    self.declare(name, Ty::Unknown);
-                }
-            }
-        }
-
-        if let Some(body) = node.children().find(|child| child.kind() == K::Block) {
-            self.walk_block(&body);
-        }
-
-        self.pop_scope();
-    }
-
-    fn check_handler(&mut self, node: &SyntaxNode, vars: &[(String, Ty)]) {
-        self.push_scope();
-        for (name, ty) in vars {
-            self.declare(name.clone(), ty.clone());
-        }
-
-        for child in node.children() {
-            match child.kind() {
-                K::ArgList => {
-                    for argument in child.children() {
-                        self.walk_expr(&argument);
-                    }
-                }
-                K::Block => self.walk_block(&child),
-                _ => {}
-            }
-        }
-
-        self.pop_scope();
-    }
-
-    fn walk_block(&mut self, node: &SyntaxNode) {
-        self.push_scope();
-        for child in node.children() {
-            self.walk_stmt(&child);
-        }
-        self.pop_scope();
-    }
-
-    fn walk_stmt(&mut self, node: &SyntaxNode) {
-        match node.kind() {
-            K::LetStmt | K::VarDecl => {
-                let name = first_ident(node).map(|(name, _)| name);
-                let declared = if let Some(type_ref) =
-                    node.children().find(|child| child.kind() == K::TypeRef)
-                {
-                    resolve_type(
-                        &type_ref,
-                        self.project,
-                        self.module_index,
-                        self.file,
-                        self.diagnostics,
-                    )
-                } else {
-                    Ty::Unknown
-                };
-
-                for child in node.children() {
-                    if child.kind() != K::TypeRef {
-                        self.walk_expr(&child);
-                    }
-                }
-
-                if let Some(name) = name {
-                    self.declare(name, declared);
-                }
-            }
-            _ => {
-                for child in node.children() {
-                    self.walk_expr(&child);
-                }
-            }
-        }
-    }
-
-    fn walk_expr(&mut self, node: &SyntaxNode) {
-        match node.kind() {
-            K::PathExpr => self.resolve_path(node),
-            K::CallExpr => {
-                self.check_call_arity(node);
-                for child in node.children() {
-                    self.walk_expr(&child);
-                }
-            }
-            K::FieldExpr => {
-                if let Some(base) = node.children().next() {
-                    self.walk_expr(&base);
-                }
-            }
-            K::ForExpr => {
-                self.push_scope();
-                if let Some((name, _)) = first_ident(node) {
-                    self.declare(name, Ty::Unknown);
-                }
-                for child in node.children() {
-                    self.walk_expr(&child);
-                }
-                self.pop_scope();
-            }
-            K::Block => self.walk_block(node),
-            K::LiteralExpr => {}
-            _ => {
-                for child in node.children() {
-                    self.walk_expr(&child);
-                }
-            }
-        }
-    }
-
-    fn resolve_path(&mut self, node: &SyntaxNode) {
-        let idents: Vec<SyntaxToken> = node
-            .children_with_tokens()
-            .filter_map(|element| element.into_token())
-            .filter(|token| token.kind() == K::Ident)
-            .collect();
-
-        // Qualified paths (`intrinsic::sqrt`) name an external surface; leave them to
-        // the intrinsic table rather than the module graph.
-        if idents.len() != 1 {
-            return;
-        }
-
-        let name = idents[0].text();
-        if self.lookup(name).is_none() {
-            let span = span_of_token(&idents[0]);
-            self.error(span, format!("cannot find `{name}` in this scope"));
-        }
-    }
-
-    fn check_call_arity(&mut self, node: &SyntaxNode) {
-        let Some(callee) = node.children().next() else {
-            return;
-        };
-        if callee.kind() != K::PathExpr {
-            return;
-        }
-
-        let idents: Vec<SyntaxToken> = callee
-            .children_with_tokens()
-            .filter_map(|element| element.into_token())
-            .filter(|token| token.kind() == K::Ident)
-            .collect();
-        if idents.len() != 1 {
-            return;
-        }
-
-        let name = idents[0].text();
-        let Some(Def::Fn(id)) = self.lookup_def(name) else {
-            return;
-        };
-
-        let expected = self.project.fns[id.index()].params.len();
-        let found = node
-            .children()
-            .find(|child| child.kind() == K::ArgList)
-            .map_or(0, |args| args.children().count());
-
-        if expected != found {
-            let span = span_of(node);
-            self.error(
-                span,
-                format!("`{name}` takes {expected} argument(s), found {found}"),
-            );
-        }
     }
 }
 
@@ -1327,5 +1032,91 @@ mod tests {
         let analysis = analyze(&sources);
         assert_eq!(analysis.diagnostics, Vec::new());
         assert_eq!(analysis.project.modules.len(), 1);
+    }
+
+    #[test]
+    fn reports_a_type_mismatch() {
+        let found = messages(&[("a.hd", "module a\nfn f() {\n    let x: f64 = \"hi\"\n}\n")]);
+        assert!(
+            found
+                .iter()
+                .any(|m| m.contains("expected `f64`, found `str`")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn widens_integers_to_floats() {
+        let found = messages(&[("a.hd", "module a\nfn f() {\n    let x: f64 = 1\n}\n")]);
+        assert_eq!(found, Vec::<String>::new(), "{found:?}");
+    }
+
+    #[test]
+    fn reports_a_non_bool_condition() {
+        let found = messages(&[("a.hd", "module a\nfn f() {\n    if 1 {\n    }\n}\n")]);
+        assert!(
+            found
+                .iter()
+                .any(|m| m.contains("expected `bool`, found `i64`")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn checks_call_argument_types() {
+        let found = messages(&[(
+            "a.hd",
+            "module a\nfn g(x: f64) {\n}\nfn f() {\n    g(\"s\")\n}\n",
+        )]);
+        assert!(
+            found
+                .iter()
+                .any(|m| m.contains("expected `f64`, found `str`")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn checks_the_tail_expression_against_the_return_type() {
+        let found = messages(&[("a.hd", "module a\nfn f() -> f64 {\n    \"s\"\n}\n")]);
+        assert!(
+            found
+                .iter()
+                .any(|m| m.contains("expected `f64`, found `str`")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn checks_struct_literal_fields() {
+        let found = messages(&[(
+            "a.hd",
+            "module a\nstruct V {\n    x: f64\n}\nfn f() -> V {\n    .{ z: 1.0 }\n}\n",
+        )]);
+        assert!(
+            found.iter().any(|m| m.contains("struct has no field `z`")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn types_a_field_access_from_the_struct() {
+        let found = messages(&[(
+            "a.hd",
+            "module a\nstruct V {\n    x: f64\n}\nfn f(v: V) {\n    let n: f64 = v.x\n}\n",
+        )]);
+        assert_eq!(found, Vec::<String>::new(), "{found:?}");
+    }
+
+    #[test]
+    fn reports_indexing_a_non_list() {
+        let found = messages(&[(
+            "a.hd",
+            "module a\nfn f() {\n    let n: f64 = 1.0\n    let q = n[0]\n}\n",
+        )]);
+        assert!(
+            found.iter().any(|m| m.contains("`f64` cannot be indexed")),
+            "{found:?}"
+        );
     }
 }

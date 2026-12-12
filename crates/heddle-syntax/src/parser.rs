@@ -644,9 +644,15 @@ impl<'src> Parser<'src> {
             if lbp < min_bp {
                 break;
             }
+            let operator = self.current();
             self.wrap_from(checkpoint, SyntaxKind::BinaryExpr);
             self.bump();
-            self.expr_bp(rbp);
+            if operator == TokenKind::As {
+                // `x as f64` takes a type on the right, not an expression.
+                self.type_ref();
+            } else {
+                self.expr_bp(rbp);
+            }
             self.finish();
         }
     }
@@ -1048,6 +1054,26 @@ sprite Player {
                 .filter(|node| node.kind() == SyntaxKind::HandlerDef)
                 .count(),
             4
+        );
+    }
+
+    #[test]
+    fn casts_take_a_type_on_the_right() {
+        let file = parse("fn f() { 1 as f64 }").syntax();
+        let cast = file
+            .descendants()
+            .find(|node| node.kind() == SyntaxKind::BinaryExpr)
+            .expect("a binary expression");
+        assert!(
+            cast.children()
+                .any(|child| child.kind() == SyntaxKind::TypeRef),
+            "the right-hand side should be a TypeRef"
+        );
+        assert!(
+            !cast
+                .descendants()
+                .any(|child| child.kind() == SyntaxKind::PathExpr),
+            "the type must not be parsed as a value"
         );
     }
 
