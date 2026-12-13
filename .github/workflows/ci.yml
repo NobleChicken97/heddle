@@ -134,6 +134,20 @@ jobs:
             exit 1
           fi
 
+      - name: a failure inside a helper is attributed to its test
+        run: |
+          set +e
+          output=$(cargo run -q -p heddle-cli -- test tests/fixtures/fail --steps 60 2>&1)
+          status=$?
+          set -e
+          echo "$output"
+          test "$status" -ne 0
+          echo "$output" | grep -q 'FAIL  a helper assertion fails'
+          if echo "$output" | grep -q 'no test named'; then
+            echo "a recorded failure was not attributed to a test"
+            exit 1
+          fi
+
       - name: the optimiser preserves behaviour
         run: |
           cargo run -q -p heddle-cli -- build examples --out dist/raw.sb3 --no-opt

@@ -371,43 +371,52 @@ struct TestReport {
     failed: Vec<String>,
     /// Tests declared in source that never started.
     missed: Vec<String>,
+    /// Failure entries that name no declared test.
+    ///
+    /// These are never silently dropped: a run with any of them is not green, because a
+    /// recorded failure that cannot be attributed still means the code is wrong.
+    unattributed: Vec<String>,
 }
 
 /// Reads the harness lists out of a trace.
 ///
 /// `expected` is the list of `test` block names the source declared. A test that never
 /// appears in `heddle_tests_run` is reported as missed, not passed, so a test that crashes
-/// or loops forever cannot pass silently.
+/// or loops forever cannot pass silently. Failure entries are attributed by their `"name: "`
+/// prefix; one that matches no declared test is reported as unattributed and fails the run.
 fn interpret_tests(expected: &[String], trace: &Trace) -> TestReport {
     let stage = trace.targets.get("Stage [stage]");
     let ran: std::collections::BTreeSet<String> = stage
         .and_then(|target| target.lists.get("heddle_tests_run"))
         .map(|names| names.iter().cloned().collect())
         .unwrap_or_default();
-    let failed_names: std::collections::BTreeSet<String> = stage
+    let entries: Vec<String> = stage
         .and_then(|target| target.lists.get("heddle_tests_failed"))
-        .map(|entries| {
-            entries
-                .iter()
-                .map(|entry| {
-                    entry
-                        .split_once(": ")
-                        .map_or_else(|| entry.clone(), |(name, _)| name.to_owned())
-                })
-                .collect()
-        })
+        .cloned()
         .unwrap_or_default();
+
+    let mut attributed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut unattributed = Vec::new();
+    for entry in entries {
+        match entry.split_once(": ") {
+            Some((name, _)) if expected.iter().any(|candidate| candidate == name) => {
+                attributed.insert(name.to_owned());
+            }
+            _ => unattributed.push(entry),
+        }
+    }
 
     let mut report = TestReport::default();
     for name in expected {
         if !ran.contains(name) {
             report.missed.push(name.clone());
-        } else if failed_names.contains(name) {
+        } else if attributed.contains(name) {
             report.failed.push(name.clone());
         } else {
             report.passed.push(name.clone());
         }
     }
+    report.unattributed = unattributed;
     report
 }
 
@@ -483,6 +492,9 @@ fn cmd_test(args: &[String]) -> ExitCode {
     for name in &report.missed {
         println!("  MISS  {name} (did not run)");
     }
+    for entry in &report.unattributed {
+        println!("  FAIL  (no test named) {entry}");
+    }
     if let Some(entries) = trace
         .targets
         .get("Stage [stage]")
@@ -494,15 +506,16 @@ fn cmd_test(args: &[String]) -> ExitCode {
     }
 
     println!(
-        "ran {} of {}: {} passed, {} failed, {} missed",
+        "ran {} of {}: {} passed, {} failed, {} missed, {} unattributed",
         report.passed.len() + report.failed.len(),
         built.tests.len(),
         report.passed.len(),
         report.failed.len(),
-        report.missed.len()
+        report.missed.len(),
+        report.unattributed.len()
     );
 
-    if report.failed.is_empty() && report.missed.is_empty() {
+    if report.failed.is_empty() && report.missed.is_empty() && report.unattributed.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -941,6 +954,25 @@ mod tests {
         let report = interpret_tests(&expected, &Trace::default());
         assert_eq!(report.missed, expected);
         assert!(report.passed.is_empty());
+        assert!(report.failed.is_empty());
+    }
+
+    #[test]
+    fn interpret_never_swallows_a_failure_that_names_no_test() {
+        let expected = names(&["only"]);
+        let report = interpret_tests(&expected, &stage(&["only"], &["ghost: assert failed"]));
+        assert_eq!(report.unattributed, names(&["ghost: assert failed"]));
+        assert!(report.failed.is_empty());
+        // The test itself did not fail by name, so it still reports as passed; the run is
+        // not green because `unattributed` is non-empty (see `cmd_test`).
+        assert_eq!(report.passed, expected);
+    }
+
+    #[test]
+    fn interpret_reports_an_entry_without_a_name_verbatim() {
+        let expected = names(&["only"]);
+        let report = interpret_tests(&expected, &stage(&["only"], &["assert failed"]));
+        assert_eq!(report.unattributed, names(&["assert failed"]));
         assert!(report.failed.is_empty());
     }
 }

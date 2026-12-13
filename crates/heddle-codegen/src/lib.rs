@@ -156,9 +156,9 @@ pub fn compile_with(
         fn_defs: BTreeMap::new(),
         inlining: Vec::new(),
         test_mode: options.test_mode,
-        in_test: None,
         test_run: None,
         test_log: None,
+        test_current: None,
     };
     compiler.run();
 
@@ -482,9 +482,9 @@ struct Compiler<'a> {
     fn_defs: BTreeMap<String, (usize, SyntaxNode)>,
     inlining: Vec<String>,
     test_mode: bool,
-    in_test: Option<String>,
     test_run: Option<ListInfo>,
     test_log: Option<ListInfo>,
+    test_current: Option<VarInfo>,
 }
 
 impl Compiler<'_> {
@@ -2886,32 +2886,18 @@ impl Compiler<'_> {
 
     // ---- tests ----------------------------------------------------------------
 
-    /// Number of `test` blocks across every source file.
-    fn test_count(&self) -> usize {
-        self.files
-            .iter()
-            .map(|parsed| {
-                parsed
-                    .syntax()
-                    .descendants()
-                    .filter(|node| node.kind() == SyntaxKind::TestDef)
-                    .count()
-            })
-            .sum()
-    }
-
-    /// Creates the two stage lists a test run writes to.
+    /// Creates the stage lists and variable a test run writes to.
     ///
     /// `heddle_tests_run` records which tests started; `heddle_tests_failed` records each
-    /// failed assertion. They are globals on the stage so any sprite's test can append to
-    /// them. The names avoid the `__heddle_` temporary prefix on purpose: the headless trace
-    /// filters that prefix, and the runner has to read these back.
+    /// failed assertion; `heddle_test_current` holds the name of the test that is running,
+    /// so an assertion inside a function the test calls can name itself without the name
+    /// being baked into the function body. They are globals on the stage so any sprite's
+    /// test can write to them. The names avoid the `__heddle_` temporary prefix on purpose:
+    /// the headless trace filters that prefix, and the runner has to read these back.
     fn install_test_harness(&mut self) {
-        if self.test_count() == 0 {
-            return;
-        }
         let run_id = format!("l{}", hash_hex("Stage:heddle_tests_run"));
         let failed_id = format!("l{}", hash_hex("Stage:heddle_tests_failed"));
+        let current_id = self.variable_id("Stage", "heddle_test_current");
         if let Some(stage) = self.targets.first_mut() {
             stage
                 .lists
@@ -2919,6 +2905,10 @@ impl Compiler<'_> {
             stage.lists.insert(
                 failed_id.clone(),
                 ("heddle_tests_failed".to_owned(), Vec::new()),
+            );
+            stage.variables.insert(
+                current_id.clone(),
+                ("heddle_test_current".to_owned(), Value::from("")),
             );
         }
         self.test_run = Some(ListInfo::scalar(
@@ -2931,6 +2921,11 @@ impl Compiler<'_> {
             failed_id,
             ValTy::Text,
         ));
+        self.test_current = Some(VarInfo {
+            name: "heddle_test_current".to_owned(),
+            id: current_id,
+            ty: ValTy::Text,
+        });
     }
 
     /// Emits one `test` block as a green-flag script.
@@ -2949,6 +2944,16 @@ impl Compiler<'_> {
             last: Some(hat_id),
         };
 
+        // Name the running test before anything else, so an assertion inside a function this
+        // test calls can attribute its failure without the name being baked into the callee.
+        if let Some(current) = self.test_current.clone() {
+            let mut set = Block::new("data_setvariableto");
+            set.fields
+                .insert("VARIABLE".to_owned(), json!([current.name, current.id]));
+            set.inputs.insert("VALUE".to_owned(), input::text(&name));
+            self.push(&mut chain, set);
+        }
+
         // Record that the test started, so one that never finishes is still visible.
         if let Some(run) = self.test_run.clone() {
             let mut add = Block::new("data_addtolist");
@@ -2958,22 +2963,26 @@ impl Compiler<'_> {
             self.push(&mut chain, add);
         }
 
-        self.in_test = Some(name);
         if let Some(body) = node
             .children()
             .find(|child| child.kind() == SyntaxKind::Block)
         {
             self.emit_statements(file, &body, &mut chain, None);
         }
-        self.in_test = None;
     }
 
     /// Emits an `assert`/`assert_eq`/`assert_ne` statement as a failure-only check.
+    ///
+    /// In test mode this is valid anywhere a statement is, including inside a function a
+    /// test calls: the failure message reads the test name from `heddle_test_current` at run
+    /// time instead of closing over the test that is being emitted. That is exact for a
+    /// synchronous test (the documented requirement) and `heddle test` refuses to report a
+    /// run green when a recorded failure names no test.
     fn emit_assertion(&mut self, file: usize, call: &SyntaxNode, callee: &str, chain: &mut Chain) {
-        let Some(name) = self.in_test.clone() else {
+        if self.test_current.is_none() {
             self.report(file, call, "assertions are only valid inside a test block");
             return;
-        };
+        }
         let args = call_args(call);
         let fail_condition = match callee {
             "assert" => {
@@ -3011,11 +3020,41 @@ impl Compiler<'_> {
             _ => return,
         };
 
-        self.emit_test_failure(chain, fail_condition, &format!("{name}: {callee} failed"));
+        let Some(message) = self.test_message(callee) else {
+            return;
+        };
+        self.emit_test_failure(chain, fail_condition, message);
+    }
+
+    /// Builds `join(join(heddle_test_current, ": "), "<callee> failed")` as an input.
+    ///
+    /// The runner splits an entry on the first `": "`, so the shape of the message is part
+    /// of the contract between codegen and `heddle test`.
+    fn test_message(&mut self, callee: &str) -> Option<Value> {
+        let current = self.test_current.clone()?;
+        let read = self.variable_block(&current);
+
+        let mut inner = Block::new("operator_join");
+        inner
+            .inputs
+            .insert("STRING1".to_owned(), input::block(&read));
+        inner.inputs.insert("STRING2".to_owned(), input::text(": "));
+        let inner_id = self.push_block(inner);
+
+        let mut outer = Block::new("operator_join");
+        outer
+            .inputs
+            .insert("STRING1".to_owned(), input::block(&inner_id));
+        outer.inputs.insert(
+            "STRING2".to_owned(),
+            input::text(&format!("{callee} failed")),
+        );
+        let outer_id = self.push_block(outer);
+        Some(input::block(&outer_id))
     }
 
     /// Emits `if <condition> { add_to(heddle_tests_failed, message) }`.
-    fn emit_test_failure(&mut self, chain: &mut Chain, condition: Value, message: &str) {
+    fn emit_test_failure(&mut self, chain: &mut Chain, condition: Value, message: Value) {
         let Some(log) = self.test_log.clone() else {
             return;
         };
@@ -3031,7 +3070,7 @@ impl Compiler<'_> {
         let mut add = Block::new("data_addtolist");
         add.fields
             .insert("LIST".to_owned(), json!([log.name, log.id]));
-        add.inputs.insert("ITEM".to_owned(), input::text(message));
+        add.inputs.insert("ITEM".to_owned(), message);
         self.push(&mut inner, add);
 
         if let Some(first) = inner.first {
@@ -3659,6 +3698,14 @@ mod tests {
 
     fn sprite_blocks(out: &super::Output) -> &std::collections::BTreeMap<String, super::Block> {
         &out.sb3.project.targets[1].blocks
+    }
+
+    fn stage_variables(out: &super::Output) -> Vec<String> {
+        out.sb3.project.targets[0]
+            .variables
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     #[test]
@@ -4369,6 +4416,86 @@ mod tests {
             .filter(|block| block.opcode == "data_addtolist")
             .count();
         assert!(appends >= 2, "expected a run marker and a failure log");
+    }
+
+    #[test]
+    fn an_assert_inside_a_function_a_test_calls_is_allowed() {
+        let src = "sprite Cat {
+    fn expect_positive(n: f64) {
+        assert(n > 0.0)
+    }
+    test \"helpers can assert\" {
+        expect_positive(1.0)
+    }
+}";
+        let out = build_in_test_mode(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn a_function_assertion_is_attributed_at_run_time() {
+        // The callee's body is emitted once, so the test name cannot be baked into it: the
+        // message joins the running test's name from `heddle_test_current` instead.
+        let src = "sprite Cat {
+    fn expect_positive(n: f64) {
+        assert(n > 0.0)
+    }
+    test \"helpers can assert\" {
+        expect_positive(1.0)
+    }
+}";
+        let out = build_in_test_mode(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        let variables = stage_variables(&out);
+        assert!(
+            variables.contains(&"heddle_test_current".to_owned()),
+            "{variables:?}"
+        );
+
+        let blocks = sprite_blocks(&out);
+        let reads = blocks
+            .values()
+            .filter(|block| block.opcode == "data_variable")
+            .filter(|block| block.fields["VARIABLE"][0] == "heddle_test_current")
+            .count();
+        assert_eq!(reads, 1, "the assertion reads the current test's name");
+        let joins: Vec<&super::Block> = blocks
+            .values()
+            .filter(|block| block.opcode == "operator_join")
+            .collect();
+        assert_eq!(joins.len(), 2, "name, separator and message are joined");
+        for join in joins {
+            assert!(
+                join.inputs.contains_key("STRING1") && join.inputs.contains_key("STRING2"),
+                "a join takes STRING1/STRING2: {:?}",
+                join.inputs
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_names_itself_before_it_runs() {
+        let src = "sprite Cat { fn f() { assert(true) } test \"names itself\" { f() } }";
+        let out = build_in_test_mode(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        let blocks = sprite_blocks(&out);
+        let set = blocks
+            .values()
+            .find(|block| {
+                block.opcode == "data_setvariableto"
+                    && block
+                        .fields
+                        .get("VARIABLE")
+                        .is_some_and(|field| field[0] == "heddle_test_current")
+            })
+            .expect("a test sets heddle_test_current");
+        assert!(
+            set.inputs["VALUE"].to_string().contains("names itself"),
+            "{:?}",
+            set.inputs
+        );
     }
 
     #[test]

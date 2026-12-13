@@ -1,0 +1,14 @@
+//! A fixture that must fail from inside a helper the test calls. The helper returns a
+//! value, so it is never inlined: the failure has to be attributed to the running test
+//! through `heddle_test_current`, or `heddle test` reports it as unattributed.
+
+sprite Cat {
+    fn scaled(n: f64) -> f64 {
+        assert(n > 100.0)
+        n * 2.0
+    }
+
+    test "a helper assertion fails" {
+        assert_eq(scaled(1.0), 2.0)
+    }
+}

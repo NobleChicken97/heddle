@@ -26,7 +26,8 @@ and every build is byte-for-byte reproducible.
 > values, and every example round-trips through build → decompile → build with a
 > differential VM check. `heddle diff` compares two projects structurally. `heddle run`
 > executes a project headlessly through the real VM, and `heddle test` compiles `test`
-> blocks and runs their assertions there. The block-graph optimizer is next. See
+> blocks and runs their assertions there, attributing a failure raised inside a helper to
+> the test that called it. The block-graph optimizer is next. See
 > [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why

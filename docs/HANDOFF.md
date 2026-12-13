@@ -28,7 +28,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 135 tests: 40 syntax, 26 hir, 39 codegen, 3 cli, 13 sb3, 7 vmt, 7 driver.
+- 140 tests: 40 syntax, 26 hir, 42 codegen, 5 cli, 13 sb3, 7 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -55,6 +55,17 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **`heddle test`: assertions inside helpers.** `assert`, `assert_eq` and `assert_ne` are
+  now valid anywhere in test mode, including in a function a test calls. The message is
+  assembled at run time from a new stage variable, `heddle_test_current`, which each test
+  sets to its own name before it runs, so a callee emitted once can still name the test that
+  reached it. `heddle test` also refuses to report a run green when a recorded failure names
+  no declared test: `TestReport::unattributed` makes the exit non-zero instead of the entry
+  being dropped by the `"name: "` prefix match. `tests/fixtures/pass` now asserts from a
+  value-returning helper (which the inliner deliberately does not copy, so the call path is
+  what carries the name), `tests/fixtures/fail/helper.hd` fails from inside one, and CI
+  asserts both the non-zero exit and the attribution.
 
 - **`heddle test`**: a `test "name" { ... }` block (contextual keyword, so `test` stays a
   usable name) inside a `sprite` or `stage`, with `assert(cond)`, `assert_eq(a, b)` and
@@ -124,19 +135,30 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
    substituted after) and a blunt purity rule that would reject most real loops. A narrow
    v1 is possible, but a silent miscompile is the wrong trade before `heddle-ir` has a
    def-use graph. Record an ADR when it lands.
-2. The inliner should consume `Effects` next (today it uses a syntax scan for `return`).
+2. **The inliner consuming `Effects`: retired, with reasons in ADR-0005.** `return` is not a
+   caller-visible effect (it stops the callee's own script), so `Effects` has no field for it
+   and adding one would have to be excluded from the fixpoint merge; and `yields` is not
+   needed because scratch-vm gives every stack frame its parent's `warpMode`
+   (`src/engine/thread.js:247`), so a non-warp callee called from a warp caller already runs
+   warped. Revisit when MIR makes `return` an explicit edge.
 3. Decompiler round 2: preserve struct-of-arrays structure instead of flattening to scalar
    lists; block-level `heddle diff` already exists.
-4. `heddle test` follow-ups: allow `assert*` inside procedures a test calls (carry the test
-   name through the call), and let a test declare its own expected steps instead of a fixed
-   `--steps`.
+4. `heddle test` follow-ups: let a test declare its own expected steps instead of one fixed
+   `--steps`, and teach the runner to run tests in a defined order (today every `test` is a
+   green-flag script, so they all start in the same step).
+5. The name in `heddle_test_current` is exact for a synchronous test (the documented
+   requirement) and can mislabel a failure if a test yields before asserting. Making that
+   impossible needs a per-call name argument rather than a global; only worth it if
+   asynchronous tests become supported.
 
 ## Known gaps
 
 - Transformations still live in the emitter; there is no MIR rewrite pass yet.
 - Hoisting deferred (see above); no dead-variable elimination.
-- `heddle test`: tests live inside a sprite/stage, assertions must be directly in the test
-  body, and the run uses a fixed step count (tests should be synchronous).
+- `heddle test`: tests live inside a sprite/stage, and the run uses a fixed step count (tests
+  should be synchronous). A test name reaches its callees through `heddle_test_current`, so a
+  test that yields before asserting can mislabel its own failure; the run is never green on
+  an unattributed failure.
 - Structs: chained field access (`a.b.c`), struct params/returns, and sprite-level
   `var v: Vec2` bindings are diagnosed rather than lowered.
 - Packed lists: `delete_at` and `contains` are diagnosed; nested struct fields fall back

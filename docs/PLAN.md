@@ -16,6 +16,7 @@ Status: accepted 2026-12-12. Phase: M2 in progress.
 | M5 optimizer, step 2 | done | inlines unit, non-warp, non-recursive procedures with no `return`, then prunes uncalled definitions and their prototypes; see ADR-0005 |
 | M4 run bridge | done | `heddle run` executes a project headlessly through `heddle-vmt` (Node bridge) and prints variables, lists and position; `--json` emits the trace; CLI equivalent of the probe |
 | M4 source tests | done | `test "name" { assert(...) }` blocks compile to green-flag scripts; `heddle test` builds only the tests and reads `heddle_tests_run` / `heddle_tests_failed` back from the VM trace; a passing fixture is green and a failing one exits non-zero in CI |
+| M4 test helpers | done | `assert*` is valid inside a function a test calls: the failure names the running test through the `heddle_test_current` stage variable, and `heddle test` refuses to go green when a recorded failure names no test (fixtures and a CI step cover both) |
 | M7 decompiler | partial | `heddle decompile` reconstructs handlers, control flow, procedures, return slots, lists, motion/looks/sound and reporters; all seven examples round-trip through `decompile -> build -> VM diff` |
 | M7 diff | done | `heddle diff` compares targets, variables, lists, costumes and opcode multisets; CI proves identical builds match and optimised/raw differ |
 

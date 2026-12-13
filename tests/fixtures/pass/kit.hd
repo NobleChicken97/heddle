@@ -6,6 +6,11 @@ sprite Cat {
         n * 2.0
     }
 
+    fn doubled_positive(n: f64) -> f64 {
+        assert(n > 0.0)
+        n * 2.0
+    }
+
     test "double doubles" {
         assert_eq(double(21.0), 42.0)
     }
@@ -13,5 +18,9 @@ sprite Cat {
     test "comparisons and arithmetic" {
         let n: f64 = 5.0
         assert(n >= 5.0 && n != 4.0)
+    }
+
+    test "a helper may assert" {
+        assert_eq(doubled_positive(2.0), 4.0)
     }
 }
