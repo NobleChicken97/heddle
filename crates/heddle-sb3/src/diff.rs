@@ -47,44 +47,53 @@ impl Change {
 }
 
 /// Diffs two projects. An empty result means they are structurally identical.
+///
+/// Targets are paired **by position**, not by name: Scratch permits two sprites to share a
+/// name, and naming the pair would silently compare only one of them. A duplicated name is
+/// labelled `Cat#2` so the report still says which one changed.
 #[must_use]
 pub fn diff_projects(left: &Project, right: &Project) -> Vec<Change> {
-    let left_targets: BTreeMap<&str, &Target> = left
-        .targets
-        .iter()
-        .map(|target| (target.name.as_str(), target))
-        .collect();
-    let right_targets: BTreeMap<&str, &Target> = right
-        .targets
-        .iter()
-        .map(|target| (target.name.as_str(), target))
-        .collect();
-
-    let names: BTreeSet<&str> = left_targets
-        .keys()
-        .copied()
-        .chain(right_targets.keys().copied())
-        .collect();
-
     let mut changes = Vec::new();
-    for name in names {
-        match (left_targets.get(name), right_targets.get(name)) {
+    let count = left.targets.len().max(right.targets.len());
+
+    for index in 0..count {
+        match (left.targets.get(index), right.targets.get(index)) {
+            (Some(before), Some(after)) => {
+                let scope = label(left, index);
+                compare_target(&scope, before, after, &mut changes);
+            }
             (Some(_), None) => changes.push(Change {
-                scope: name.to_owned(),
+                scope: label(left, index),
                 kind: ChangeKind::Removed,
                 detail: "target removed".to_owned(),
             }),
             (None, Some(_)) => changes.push(Change {
-                scope: name.to_owned(),
+                scope: label(right, index),
                 kind: ChangeKind::Added,
                 detail: "target added".to_owned(),
             }),
-            (Some(left), Some(right)) => compare_target(name, left, right, &mut changes),
             (None, None) => {}
         }
     }
 
     changes
+}
+
+fn label(project: &Project, index: usize) -> String {
+    let target = &project.targets[index];
+    let total = project
+        .targets
+        .iter()
+        .filter(|other| other.name == target.name)
+        .count();
+    if total <= 1 {
+        return target.name.clone();
+    }
+    let occurrence = project.targets[..=index]
+        .iter()
+        .filter(|other| other.name == target.name)
+        .count();
+    format!("{}#{occurrence}", target.name)
 }
 
 fn compare_target(scope: &str, left: &Target, right: &Target, changes: &mut Vec<Change>) {
@@ -286,6 +295,33 @@ mod tests {
         assert!(changes.iter().any(|change| {
             change.detail.contains("looks_say") && change.detail.ends_with("1 -> 2")
         }));
+    }
+
+    #[test]
+    fn duplicate_target_names_are_compared_positionally() {
+        fn two_cats(second_value: i64) -> Project {
+            let stage = Target::stage();
+            let mut first = Target::sprite("Cat", 1);
+            first
+                .variables
+                .insert("v1".to_owned(), ("result".to_owned(), Value::from(1)));
+            let mut second = Target::sprite("Cat2", 2);
+            // Target::sprite deduplicates the name; force the duplicate the model permits.
+            second.name = "Cat".to_owned();
+            second.variables.insert(
+                "v2".to_owned(),
+                ("result".to_owned(), Value::from(second_value)),
+            );
+            Project {
+                targets: vec![stage, first, second],
+                ..Project::default()
+            }
+        }
+
+        let changes = diff_projects(&two_cats(2), &two_cats(3));
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].scope, "Cat#2");
+        assert!(changes[0].detail.contains("result"));
     }
 
     #[test]

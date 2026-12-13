@@ -33,7 +33,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 164 tests: 42 syntax, 30 hir, 49 codegen, 13 cli, 16 sb3, 7 vmt, 7 driver.
+- 165 tests: 42 syntax, 30 hir, 49 codegen, 13 cli, 17 sb3, 7 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -62,6 +62,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **`heddle diff` pairs targets by position.** Two sprites may share a name — the aggregate
+  build does — and a name-keyed diff compared only one of each. Positional pairing reports
+  every target and labels duplicates `Cat#2`, so the aggregate diff is complete. A
+  regression test diffs two projects with duplicate `Cat`s and requires the change to be
+  attributed to `Cat#2`.
 
 - **`heddle test --json` and `--filter`.** The runner can now hand its results to CI instead
   of a human. `--json` prints one object —
@@ -235,9 +241,6 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
    asynchronous tests become supported.
-4. `heddle diff` pairs targets by name, so a project with duplicate sprite names compares
-   only one of each (the aggregate round-trip hides its duplicate sprites this way). Pair
-   by position, as the HIR and codegen already do, and the aggregate diff becomes complete.
 
 ## Known gaps
 
@@ -246,9 +249,7 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   eight examples. The two that still differ do so for known reasons, not index arithmetic:
   `bounce` has a variable sanitised from `step.x` to `step_x`, and `function` materialises
   call temporaries as variables, so the optimiser cannot re-inline a procedure now called
-  through a temporary. The VM traces match (principle 6: the VM is the oracle). Note that
-  `heddle diff` pairs targets by name, so a project with duplicate sprite names (the
-  aggregate) compares only one of each; diffing the per-example projects is the real check.
+  through a temporary. The VM traces match (principle 6: the VM is the oracle).
 - Decompiler: a packed group needs at least two field columns to be recognised, and field
   types are inferred only as `f64` or `str`; a one-field struct list or a bool field comes
   back flat or numeric. A group whose appends are partial or reordered also stays flat.
