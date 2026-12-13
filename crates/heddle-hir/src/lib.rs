@@ -223,6 +223,12 @@ pub struct Module {
     pub items: BTreeMap<String, Def>,
     /// Names brought in by `use`.
     pub imports: BTreeMap<String, Def>,
+    /// Sprite and stage declarations in source order.
+    ///
+    /// Two sprites may share a name: Scratch targets are paired by position, not by name,
+    /// so [`items`](Self::items) can hold only the first declaration of a name. Anything
+    /// that needs the variables or the body of a *specific* sprite must use this list.
+    pub sprites: Vec<SpriteId>,
 }
 
 impl Module {
@@ -405,6 +411,7 @@ pub fn analyze(sources: &[Source<'_>]) -> Analysis {
             file: *index,
             items: BTreeMap::new(),
             imports: BTreeMap::new(),
+            sprites: Vec::new(),
         });
         by_key.insert(key, module_index);
         file_module[*index] = Some(module_index);
@@ -795,14 +802,27 @@ fn register_item(
                 vars: Vec::new(),
                 span,
             });
-            declare(
-                &mut project.modules[module_index],
-                file,
-                &name,
-                span,
-                Def::Sprite(id),
-                diagnostics,
-            );
+            project.modules[module_index].sprites.push(id);
+            if is_stage {
+                // A project has exactly one stage, so a second `stage` is a mistake.
+                declare(
+                    &mut project.modules[module_index],
+                    file,
+                    &name,
+                    span,
+                    Def::Sprite(id),
+                    diagnostics,
+                );
+            } else {
+                // Duplicate sprite names are legal: Scratch pairs targets by position, so
+                // two `sprite Cat` blocks are two sprites that happen to share a name.
+                // `items` keeps the first declaration, and everything that needs a
+                // particular sprite indexes `Module::sprites` by position instead.
+                project.modules[module_index]
+                    .items
+                    .entry(name)
+                    .or_insert(Def::Sprite(id));
+            }
 
             // Functions declared inside a sprite are callable from its handlers.
             for child in node.children() {
@@ -1099,34 +1119,43 @@ fn resolve_types(
                 project.globals[id.index()].ty = ty;
             }
             K::SpriteDef | K::StageDef => {
-                let is_stage = node.kind() == K::StageDef;
-                let (name, _) = if is_stage {
-                    ("stage".to_owned(), span_of(&node))
-                } else {
-                    first_ident(&node).unwrap_or_else(|| ("sprite".to_owned(), span_of(&node)))
-                };
-                let Some(Def::Sprite(id)) = project.modules[module_index].lookup(&name) else {
-                    continue;
-                };
-                let vars = node
-                    .children()
-                    .filter(|child| child.kind() == K::VarDecl)
-                    .filter_map(|declaration| {
-                        let (var_name, var_span) = first_ident(&declaration)?;
-                        let ty = type_ref_of(&declaration).map_or(Ty::Error, |type_ref| {
-                            resolve_type(&type_ref, project, module_index, file, diagnostics)
-                        });
-                        Some(VarDef {
-                            name: var_name,
-                            ty,
-                            span: var_span,
-                        })
-                    })
-                    .collect();
-                project.sprites[id.index()].vars = vars;
+                // Sprites are handled below, in a top-level pass that pairs each node
+                // with its declaration by position: a name lookup would hand every
+                // same-named sprite the first one's id.
             }
             _ => {}
         }
+    }
+
+    // Sprite and stage variables, paired positionally with pass 1's declarations.
+    // `root.children()` is the same walk `register_items` uses, so index `i` here is the
+    // i-th sprite or stage of the file, whatever its name.
+    let mut sprite_cursor = 0_usize;
+    for raw in root.children() {
+        let node = unwrap_item(&raw);
+        if !matches!(node.kind(), K::SpriteDef | K::StageDef) {
+            continue;
+        }
+        let Some(&id) = project.modules[module_index].sprites.get(sprite_cursor) else {
+            break;
+        };
+        sprite_cursor += 1;
+        let vars = node
+            .children()
+            .filter(|child| child.kind() == K::VarDecl)
+            .filter_map(|declaration| {
+                let (var_name, var_span) = first_ident(&declaration)?;
+                let ty = type_ref_of(&declaration).map_or(Ty::Error, |type_ref| {
+                    resolve_type(&type_ref, project, module_index, file, diagnostics)
+                });
+                Some(VarDef {
+                    name: var_name,
+                    ty,
+                    span: var_span,
+                })
+            })
+            .collect();
+        project.sprites[id.index()].vars = vars;
     }
 }
 
@@ -1299,6 +1328,44 @@ mod tests {
             "module a\nsprite P {\n    var speed: f64 = 1.0\n    when flag {\n        speed += 1.0\n    }\n}\n",
         )]);
         assert_eq!(found, Vec::<String>::new());
+    }
+
+    #[test]
+    fn duplicate_sprite_names_are_distinct_targets() {
+        // Scratch pairs targets by position, so two sprites may share a name. Each must
+        // keep its own variables: a name-keyed lookup used to hand the second sprite's
+        // variables to the first, and every handler then failed to resolve its own.
+        let sources = [Source {
+            path: "a.hd",
+            text: "module a\nsprite Cat {\n    var a: f64 = 0\n    when flag {\n        a += 1\n    }\n}\nsprite Cat {\n    var b: f64 = 0\n    when flag {\n        b += 1\n    }\n}\n",
+        }];
+        let analysis = analyze(&sources);
+        assert_eq!(analysis.diagnostics, Vec::new());
+
+        let vars: Vec<Vec<&str>> = analysis
+            .project
+            .sprites
+            .iter()
+            .map(|sprite| sprite.vars.iter().map(|var| var.name.as_str()).collect())
+            .collect();
+        assert_eq!(vars, vec![vec!["a"], vec!["b"]]);
+
+        let ids = &analysis.project.modules[0].sprites;
+        assert_eq!(ids.len(), 2, "both declarations keep a distinct sprite id");
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn a_second_stage_is_still_an_error() {
+        // Unlike a sprite, a project has exactly one stage.
+        let found = messages(&[(
+            "a.hd",
+            "module a\nstage {\n    costume \"backdrop1\"\n}\nstage {\n    costume \"backdrop1\"\n}\n",
+        )]);
+        assert!(
+            found.iter().any(|m| m.contains("defined more than once")),
+            "{found:?}"
+        );
     }
 
     #[test]

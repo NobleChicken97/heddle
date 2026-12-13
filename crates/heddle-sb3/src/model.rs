@@ -63,7 +63,9 @@ impl Default for Meta {
 pub struct Target {
     /// Whether this target is the stage.
     pub is_stage: bool,
-    /// Display name, unique within the project.
+    /// Display name. Scratch does not require it to be unique, and Heddle keeps it that
+    /// way: two `sprite Cat` blocks are two targets that happen to share a name, paired
+    /// with their declarations by position.
     pub name: String,
     /// Global variable on the stage; local variable on a sprite.
     #[serde(default)]

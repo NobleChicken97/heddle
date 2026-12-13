@@ -4506,6 +4506,69 @@ mod tests {
                 .any(|b| b.opcode == "motion_changeyby"),
             "the second sprite's script leaked into the first"
         );
+
+        // Each target owns exactly its own variable: the names collide, the targets do not.
+        let names = |target: &heddle_sb3::Target| {
+            let mut names: Vec<String> = target
+                .variables
+                .values()
+                .map(|(name, _)| name.clone())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(first), vec!["a".to_owned()]);
+        assert_eq!(names(second), vec!["b".to_owned()]);
+    }
+
+    #[test]
+    fn a_decompiled_aggregate_recompiles() {
+        // An aggregate build puts every example into one project, so it carries several
+        // targets with the same name. Decompiling it used to produce source that would
+        // not compile: the duplicate `sprite` declarations were rejected, and the
+        // name-keyed scope handed one sprite's variables to the other.
+        let src = "struct Row { x: f64 y: f64 }\n\
+                   sprite Cat { var step: f64 = 0 when flag { step = 2 change_x(step) } }\n\
+                   sprite Cat { var xs: list<f64> = [1, 2, 3] when flag { add_to(xs, 4) say(xs[0]) } }\n\
+                   sprite Cat { var row: list<Row> = [] when flag { add_to(row, .{ x: 1, y: 2 }) say(row[0].x) } }\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        assert_eq!(out.sb3.project.targets.len(), 4, "stage plus three sprites");
+
+        let bytes = out.sb3.to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        assert_eq!(
+            decompiled.source.matches("sprite Cat").count(),
+            3,
+            "{}",
+            decompiled.source
+        );
+
+        let analysis = analyze(&[Source {
+            path: "round.hd",
+            text: &decompiled.source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{}",
+            analysis.diagnostics,
+            decompiled.source
+        );
+
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(&decompiled.source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}", rebuilt.diagnostics);
+        assert_eq!(
+            rebuilt.sb3.project.targets.len(),
+            4,
+            "the rebuilt project keeps all three same-named sprites"
+        );
     }
 
     #[test]

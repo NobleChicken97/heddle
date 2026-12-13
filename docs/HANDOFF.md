@@ -15,6 +15,8 @@ and what to do next. Keep it short enough to read first and specific enough to a
   value-returning functions, `for` ranges, sensing/motion reporters, and source maps.
 - Every generated project has been executed in a real `scratch-vm` via
   `tools/vm-probe/probe.js`, not just inspected.
+- The aggregate project round-trips too: `decompile dist/hello.sb3` → `build` → VM diff,
+  which is a CI step as of this slice.
 
 ## What works today
 
@@ -29,7 +31,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 154 tests: 42 syntax, 28 hir, 46 codegen, 9 cli, 15 sb3, 7 vmt, 7 driver.
+- 157 tests: 42 syntax, 30 hir, 47 codegen, 9 cli, 15 sb3, 7 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -38,7 +40,8 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 - Pipeline: `.github/workflows/ci.yml` (rustfmt, clippy, test matrix linux/macos/windows
   plus MSRV 1.85, e2e build + determinism + real VM + `heddle test` (pass fixture green,
-  fail fixture non-zero), rustdoc, weekly schedule).
+  fail fixture non-zero), decompile round-trip for every example and for the aggregate,
+  rustdoc, weekly schedule).
 - Release: `.github/workflows/release.yml` on `v*` tags.
 - First run [49005316721](https://github.com/NobleChicken97/heddle/actions/runs/49005316721)
   was 7/8 green: every job passed except `test (ubuntu-latest, 1.85)`.
@@ -57,6 +60,21 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **A decompiled aggregate compiles again.** The aggregate build (`heddle build examples
+  --out dist/hello.sb3`) puts every example into one project, so it carries several
+  targets with the same name. Decompiling it produced `sprite Cat` five times, and that
+  source did not compile: `heddle-hir` rejected the repeats (`Cat` is defined more than
+  once) and, worse, the duplicate silently stole the first sprite's scope, so every handler
+  in it reported its own variables as missing — 20+ phantom errors from one cause. Sprites
+  now pair with their declarations **by position** in both HIR passes (a new
+  `Module::sprites` list holds declaration order), duplicate sprite names are legal because
+  Scratch permits them and `heddle-codegen` has paired targets positionally since the
+  same-name bug fix, and a second `stage` is still an error. `dist/hello.sb3` now decompiles
+  to source that `heddle check` accepts, rebuilds to 9 targets, and matches the original
+  in the VM after 40 steps. `duplicate_sprite_names_are_distinct_targets` (HIR) and
+  `a_decompiled_aggregate_recompiles` (codegen) fail without the fix; CI now round-trips
+  the aggregate as well as the per-example projects.
 
 - **Decompiler round 2: struct-of-arrays comes back as a struct.** A packed
   `list<Struct>` used to decompile to flattened columns (`var bullets_x: list<f64>`,
@@ -162,18 +180,23 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Loop-invariant hoisting: deferred to MIR.** A design review of the direct-CST emitter
+1. **Decompiler: fold a literal Scratch index back to a literal Heddle index.** `zero_based`
+   in `heddle-sb3/src/decompile.rs` always writes `(N) - 1`, so rebuilding re-emits the
+   boundary `operator_add` the optimiser had folded into the literal. When the item index is
+   a numeric literal the 0-based index is a literal too (`xs[0]`), which removes the
+   structural noise on every list index. Small, local, checkable with `heddle diff`.
+2. **Loop-invariant hoisting: deferred to MIR.** A design review of the direct-CST emitter
    found a two-phase identity problem (names must be analysed before scopes exist, ids
    substituted after) and a blunt purity rule that would reject most real loops. A narrow
    v1 is possible, but a silent miscompile is the wrong trade before `heddle-ir` has a
    def-use graph. Record an ADR when it lands.
-2. **The inliner consuming `Effects`: retired, with reasons in ADR-0005.** `return` is not a
+3. **The inliner consuming `Effects`: retired, with reasons in ADR-0005.** `return` is not a
    caller-visible effect (it stops the callee's own script), so `Effects` has no field for it
    and adding one would have to be excluded from the fixpoint merge; and `yields` is not
    needed because scratch-vm gives every stack frame its parent's `warpMode`
    (`src/engine/thread.js:247`), so a non-warp callee called from a warp caller already runs
    warped. Revisit when MIR makes `return` an explicit edge.
-3. The name in `heddle_test_current` is exact for a synchronous test (the documented
+4. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
    asynchronous tests become supported.
@@ -181,11 +204,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ## Known gaps
 
 - Transformations still live in the emitter; there is no MIR rewrite pass yet.
-- Decompiling the *aggregate* `dist/hello.sb3` (every example merged into one project) does
-  not recompile: `heddle decompile` writes source, and `heddle build` on it reports
-  `expected str, found f64`. The per-example round-trips are green and CI covers only those.
-  Not caused by the ordered-test work (normal builds are untouched by it); worth a look
-  before decompiling a merged project.
+- A decompiled aggregate is behaviourally equal but not structurally identical: the
+  decompiler materialises call temporaries as `let` variables and writes 0-based indices as
+  `xs[(1) - 1]`, so rebuilding re-adds the boundary `+1` the optimiser had folded away and
+  cannot re-inline a procedure that is now called through a temporary. `heddle diff` on
+  `hello.sb3` vs its round-trip still reports a few `operator_add`s and variables on two
+  targets; the VM traces match (principle 6 — the VM is the oracle). Folding a literal
+  Scratch index back to a literal Heddle index would remove the `operator_add` noise and is
+  the obvious next fidelity fix.
 - Decompiler: a packed group needs at least two field columns to be recognised, and field
   types are inferred only as `f64` or `str`; a one-field struct list or a bool field comes
   back flat or numeric. A group whose appends are partial or reordered also stays flat.

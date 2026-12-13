@@ -24,6 +24,9 @@ pub(crate) fn check_bodies(
     diagnostics: &mut Vec<HirDiagnostic>,
 ) {
     let module = &project.modules[module_index];
+    // Sprites pair with their declarations by position, not by name: two sprites may
+    // share a name, and `items` holds only the first of them.
+    let mut sprite_cursor = 0_usize;
 
     for raw in root.children() {
         let node = unwrap_item(&raw);
@@ -37,15 +40,11 @@ pub(crate) fn check_bodies(
                 checker.check_global(&node);
             }
             K::SpriteDef | K::StageDef => {
-                let is_stage = node.kind() == K::StageDef;
-                let (name, _) = if is_stage {
-                    ("stage".to_owned(), span_of(&node))
-                } else {
-                    first_ident(&node).unwrap_or_else(|| ("sprite".to_owned(), span_of(&node)))
-                };
-                let Some(Def::Sprite(id)) = module.lookup(&name) else {
+                let Some(&id) = module.sprites.get(sprite_cursor) else {
+                    sprite_cursor += 1;
                     continue;
                 };
+                sprite_cursor += 1;
                 let vars: Vec<(String, Ty)> = project.sprites[id.index()]
                     .vars
                     .iter()

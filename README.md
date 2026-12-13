@@ -23,8 +23,10 @@ and every build is byte-for-byte reproducible.
 > nothing calls; `heddle bench` reports the block reduction. `heddle check --effects` prints
 > each function's inferred effects (`pure / yield / mutate / volatile / spawn`). `heddle
 > decompile` turns an `.sb3` back into Heddle source, including procedures, return values and struct-of-arrays collections
-> (a packed `list<Struct>` comes back as a struct, not flattened columns), and every example round-trips through build → decompile → build with a
-> differential VM check. `heddle diff` compares two projects structurally. `heddle run`
+> (a packed `list<Struct>` comes back as a struct, not flattened columns), and every example, plus the
+> aggregate project with all of them in one file, round-trips through build → decompile → build with a
+> differential VM check. Sprites pair with targets by position, so two `sprite Cat` blocks are two
+> distinct sprites that share a name, and a decompiled aggregate still compiles. `heddle diff` compares two projects structurally. `heddle run`
 > executes a project headlessly through the real VM, and `heddle test` compiles `test`
 > blocks and runs their assertions there, attributing a failure raised inside a helper to
 > the test that called it. Tests run in declared order: one green-flag script hands each
