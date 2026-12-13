@@ -52,10 +52,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49064607194](https://github.com/NobleChicken97/heddle/actions/runs/49064607194)
-  on `40c834b`, 8/8: the decompiler now rebuilds struct-of-arrays collections, so the
-  eight-example `build -> decompile -> build` differential runs through the reconstructed
-  `struct` / `list<Struct>` / field-access path instead of flattened columns.
+- Latest green run: [49071698014](https://github.com/NobleChicken97/heddle/actions/runs/49071698014)
+  on `d60ecde`, 8/8: a decompiled aggregate now compiles, and the `build, determinism,
+  real VM` job round-trips `dist/hello.sb3` as well as the eight per-example projects.
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
