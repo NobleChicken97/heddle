@@ -42,8 +42,8 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 - Pipeline: `.github/workflows/ci.yml` (rustfmt, clippy, test matrix linux/macos/windows
   plus MSRV 1.85, e2e build + determinism + real VM + `heddle test` (pass fixture green,
-  fail fixture non-zero), decompile round-trip for every example and for the aggregate,
-  rustdoc, weekly schedule).
+  fail fixture non-zero, `--json` parsed and `--filter` proven to cut the run), decompile
+  round-trip for every example and for the aggregate, rustdoc, weekly schedule).
 - Release: `.github/workflows/release.yml` on `v*` tags.
 - First run [49005316721](https://github.com/NobleChicken97/heddle/actions/runs/49005316721)
   was 7/8 green: every job passed except `test (ubuntu-latest, 1.85)`.
@@ -54,9 +54,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49071698014](https://github.com/NobleChicken97/heddle/actions/runs/49071698014)
-  on `d60ecde`, 8/8: a decompiled aggregate now compiles, and the `build, determinism,
-  real VM` job round-trips `dist/hello.sb3` as well as the eight per-example projects.
+- Latest green run: [49119355357](https://github.com/NobleChicken97/heddle/actions/runs/49119355357)
+  on `b1b5b3d`, 8/8: `heddle test --json`/`--filter` is parsed by a new CI step (a passing
+  report, a filtered report at 240 steps, a failing report, and an unmatched filter that must
+  exit non-zero), alongside the decompiler round-trip for the examples and the aggregate.
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
