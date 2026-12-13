@@ -4425,6 +4425,71 @@ mod tests {
     }
 
     #[test]
+    fn a_literal_list_index_round_trips_without_the_boundary_add() {
+        let src = "sprite Cat {\n    var xs: list<f64> = []\n    var n: f64 = 0\n    when flag {\n        add_to(xs, 7.0)\n        add_to(xs, 8.0)\n        xs[0] = 9.0\n        n = xs[1]\n        say(n)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3.to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+
+        assert!(
+            decompiled.source.contains("xs[0] = 9"),
+            "a literal index must decompile as a literal, not `xs[(1) - 1]`: {}",
+            decompiled.source
+        );
+        assert!(
+            decompiled.source.contains("n = xs[1]"),
+            "{}",
+            decompiled.source
+        );
+
+        let parsed = parse(&decompiled.source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{}",
+            parsed.errors(),
+            decompiled.source
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-index.hd",
+            text: &decompiled.source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{}",
+            analysis.diagnostics,
+            decompiled.source
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(&decompiled.source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+            },
+        );
+        assert!(
+            rebuilt.ok(),
+            "{:?}\n{}",
+            rebuilt.diagnostics,
+            decompiled.source
+        );
+
+        for (index, target) in rebuilt.sb3.project.targets.iter().enumerate() {
+            let adds = target
+                .blocks
+                .values()
+                .filter(|block| block.opcode == "operator_add")
+                .count();
+            assert_eq!(
+                adds, 0,
+                "target {index} re-added the index boundary after the round trip: {}",
+                decompiled.source
+            );
+        }
+    }
+
+    #[test]
     fn decompiled_source_parses_and_recompiles() {
         let src = "sprite Cat { var n: f64 = 0 when flag { repeat 3 { n += 1.0 } if n > 2.0 { say(\"big\") } } }";
         let out = build(src);

@@ -31,7 +31,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 157 tests: 42 syntax, 30 hir, 47 codegen, 9 cli, 15 sb3, 7 vmt, 7 driver.
+- 159 tests: 42 syntax, 30 hir, 48 codegen, 9 cli, 16 sb3, 7 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -59,6 +59,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **Literal list indices decompile as literals.** `zero_based` used to write `(N) - 1` for
+  every index, so a round trip re-introduced the boundary `operator_add` that the optimiser
+  had folded into a literal. A whole-number Scratch index of at least one now decompiles to
+  the zero-based literal (`xs[0]`, `letter_at("abc", 0)`), while computed indices keep the
+  subtraction (`delete_at(xs, (n) - 1)`). `inventory.hd` round-trips to 9 blocks on both
+  sides, and a codegen test asserts the rebuild contains no `operator_add` at all.
 
 - **A decompiled aggregate compiles again.** The aggregate build (`heddle build examples
   --out dist/hello.sb3`) puts every example into one project, so it carries several
@@ -147,7 +154,7 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   control flow, procedures, return slots (a `{fn}$ret` write becomes `return`, or a tail
   expression), call temporaries (`call$N` pairs become `let`), lists, motion/looks/sound,
   and the reporter set. Unknown opcodes become comments plus warnings, never guesses.
-  All seven examples round-trip: build -> decompile -> build -> VM diff (`--normalise`
+  All eight examples round-trip: build -> decompile -> build -> VM diff (`--normalise`
   for sanitised names).
 - Two more bugs found on the way: an explicit `stage { ... }` with no costume produced an
   invalid sb3 (stages now always start with a backdrop costume), and hoisted string locals
@@ -179,11 +186,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: fold a literal Scratch index back to a literal Heddle index.** `zero_based`
-   in `heddle-sb3/src/decompile.rs` always writes `(N) - 1`, so rebuilding re-emits the
-   boundary `operator_add` the optimiser had folded into the literal. When the item index is
-   a numeric literal the 0-based index is a literal too (`xs[0]`), which removes the
-   structural noise on every list index. Small, local, checkable with `heddle diff`.
+1. **`heddle test --json` and `--filter`.** Machine-readable results
+   (`{total, passed, failed, missed, tests:[{name, ok, message}]}`) plus substring
+   filtering, so external CI can consume the report without scraping human output. Build on
+   the existing `TestReport`; no compiler changes expected.
 2. **Loop-invariant hoisting: deferred to MIR.** A design review of the direct-CST emitter
    found a two-phase identity problem (names must be analysed before scopes exist, ids
    substituted after) and a blunt purity rule that would reject most real loops. A narrow

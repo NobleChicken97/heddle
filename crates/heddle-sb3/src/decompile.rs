@@ -929,7 +929,13 @@ impl Emitter<'_> {
         (seen.len() == width).then_some(after)
     }
 
+    /// Writes a Scratch one-based index as a Heddle zero-based one. A literal index folds
+    /// into a literal, so `xs[0]` decompiles to `xs[0]` instead of `xs[(1) - 1]`; anything
+    /// else keeps the boundary subtraction, which is the only place it may exist.
     fn zero_based(&mut self, block: &Block, input: &str) -> String {
+        if let Some(index) = block.inputs.get(input).and_then(literal_index) {
+            return format!("{}", index - 1.0);
+        }
         let index = self.input(block, input);
         format!("({index}) - 1")
     }
@@ -1317,6 +1323,26 @@ fn numeric(value: &Value) -> bool {
     }
 }
 
+/// The value of a numeric literal input (`[1, [4, "2"]]`) when it is a whole number at
+/// least one, which is exactly the set of Scratch indices that fold into a literal
+/// zero-based index. A fractional or non-positive index keeps the boundary subtraction.
+fn literal_index(value: &Value) -> Option<f64> {
+    let parts = value.as_array()?;
+    if parts.first().and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let primitive = parts.get(1)?.as_array()?;
+    if !matches!(primitive.first().and_then(Value::as_u64), Some(4..=8)) {
+        return None;
+    }
+    let index = match primitive.get(1)? {
+        Value::String(text) => text.parse::<f64>().ok()?,
+        Value::Number(number) => number.as_f64()?,
+        _ => return None,
+    };
+    (index >= 1.0 && index.fract() == 0.0).then_some(index)
+}
+
 /// Whether an input is the text primitive `[1, [10, "..."]]`.
 fn is_text_input(value: &Value) -> bool {
     value
@@ -1647,13 +1673,95 @@ mod tests {
             source.contains("add_to(bullets, .{ x: 3, y: 4 })"),
             "back-to-back appends must chunk into separate records: {source}"
         );
-        assert!(source.contains("bullets[(1) - 1].x"), "{source}");
+        assert!(source.contains("bullets[0].x"), "{source}");
         assert!(source.contains("length(bullets)"), "{source}");
         assert!(
             !source.contains("bullets_x"),
             "columns must not flatten: {source}"
         );
 
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    fn list_index_project(scratch_index: serde_json::Value) -> Project {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .lists
+            .insert("l1".to_owned(), ("xs".to_owned(), Vec::new()));
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("n".to_owned(), Value::from(0)));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+
+        let mut read = Block::new("data_itemoflist");
+        read.fields.insert("LIST".to_owned(), json!(["xs", "l1"]));
+        read.inputs
+            .insert("INDEX".to_owned(), scratch_index.clone());
+
+        let mut set = Block::new("data_setvariableto");
+        set.fields.insert("VARIABLE".to_owned(), json!(["n", "v1"]));
+        set.inputs.insert("VALUE".to_owned(), json!([3, "read"]));
+
+        let mut delete = Block::new("data_deleteoflist");
+        delete.fields.insert("LIST".to_owned(), json!(["xs", "l1"]));
+        delete.inputs.insert("INDEX".to_owned(), json!([3, "idx"]));
+
+        let mut index = Block::new("data_variable");
+        index
+            .fields
+            .insert("VARIABLE".to_owned(), json!(["n", "v1"]));
+
+        let mut say = Block::new("looks_say");
+        say.inputs
+            .insert("MESSAGE".to_owned(), json!([3, "letter"]));
+
+        let mut letter = Block::new("operator_letter_of");
+        letter
+            .inputs
+            .insert("STRING".to_owned(), input::text("abc"));
+        letter.inputs.insert("LETTER".to_owned(), scratch_index);
+
+        hat.next = Some("s".to_owned());
+        set.next = Some("d".to_owned());
+        delete.next = Some("y".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("read".to_owned(), read);
+        sprite.blocks.insert("s".to_owned(), set);
+        sprite.blocks.insert("d".to_owned(), delete);
+        sprite.blocks.insert("idx".to_owned(), index);
+        sprite.blocks.insert("y".to_owned(), say);
+        sprite.blocks.insert("letter".to_owned(), letter);
+
+        Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        }
+    }
+
+    #[test]
+    fn literal_indices_fold_to_zero_based_literals() {
+        let decompiled = decompile_project(&list_index_project(input::number(2.0)));
+        let source = &decompiled.source;
+        assert!(
+            source.contains("n = xs[1]"),
+            "a literal Scratch index must fold, not re-add: {source}"
+        );
+        assert!(
+            source.contains("letter_at(\"abc\", 1)"),
+            "the letter index is zero-based too: {source}"
+        );
+        assert!(
+            !source.contains("(2) - 1"),
+            "a literal index must not keep the boundary subtraction: {source}"
+        );
+        assert!(
+            source.contains("delete_at(xs, (n) - 1)"),
+            "a computed index still needs the subtraction: {source}"
+        );
         let parsed = heddle_syntax::parse(source);
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
     }
