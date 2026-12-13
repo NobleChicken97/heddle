@@ -160,6 +160,53 @@ jobs:
             exit 1
           fi
 
+      - name: machine-readable results, and filtering
+        run: |
+          set -euo pipefail
+          cargo run -q -p heddle-cli -- test tests/fixtures/pass --json > dist/tests.json
+          node -e '
+            const d = require("./dist/tests.json");
+            if (d.total !== 7 || d.passed !== 7 || d.failed !== 0 || d.missed !== 0) {
+              throw new Error(JSON.stringify(d));
+            }
+            if (!d.tests.every((t) => t.ok === true && t.message === null)) {
+              throw new Error(JSON.stringify(d.tests));
+            }
+          '
+          # A filter compiles and runs only the matching tests, so the run is shorter and a
+          # test that does not match consumes no steps from the ones that do.
+          cargo run -q -p heddle-cli -- test tests/fixtures/pass \
+            --filter "hundred" --json > dist/one.json
+          node -e '
+            const d = require("./dist/one.json");
+            if (d.total !== 1 || d.tests.length !== 1) {
+              throw new Error(JSON.stringify(d));
+            }
+            if (d.tests[0].name !== "a hundred iterations" || d.steps !== 240) {
+              throw new Error(JSON.stringify(d));
+            }
+          '
+          if cargo run -q -p heddle-cli -- test tests/fixtures/pass --filter "no such test" --json; then
+            echo "expected a filter that matches no test to fail"
+            exit 1
+          fi
+          # A failing run still emits a parseable report, and the failure carries its message.
+          set +e
+          cargo run -q -p heddle-cli -- test tests/fixtures/fail --json > dist/fail.json
+          status=$?
+          set -e
+          test "$status" -ne 0
+          node -e '
+            const d = require("./dist/fail.json");
+            const failed = d.tests.filter((t) => t.ok === false);
+            if (d.failed !== 2 || failed.length !== 2) {
+              throw new Error(JSON.stringify(d));
+            }
+            if (!failed.every((t) => typeof t.message === "string" && t.message.length > 0)) {
+              throw new Error(JSON.stringify(failed));
+            }
+          '
+
       - name: the optimiser preserves behaviour
         run: |
           cargo run -q -p heddle-cli -- build examples --out dist/raw.sb3 --no-opt

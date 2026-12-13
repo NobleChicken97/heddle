@@ -26,14 +26,17 @@ and every build is byte-for-byte reproducible.
 > (a packed `list<Struct>` comes back as a struct, not flattened columns), and every example, plus the
 > aggregate project with all of them in one file, round-trips through build → decompile → build with a
 > differential VM check. Sprites pair with targets by position, so two `sprite Cat` blocks are two
-> distinct sprites that share a name, and a decompiled aggregate still compiles. `heddle diff` compares two projects structurally. `heddle run`
+> distinct sprites that share a name, and a decompiled aggregate still compiles. A literal list or letter index comes back as a literal (`xs[0]`), not `xs[(1) - 1]`, so rebuilding does not re-add the boundary `operator_add` the optimiser had folded away. `heddle diff` compares two projects structurally. `heddle run`
 > executes a project headlessly through the real VM, and `heddle test` compiles `test`
 > blocks and runs their assertions there, attributing a failure raised inside a helper to
 > the test that called it. Tests run in declared order: one green-flag script hands each
 > test to the next, so a test that yields cannot interleave with the one after it, and a
 > test may declare how many runtime steps it needs (`test "name" steps 120 { ... }`), which
-> the runner sums into the length of the run. The block-graph optimizer is next. See
-> [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
+> the runner sums into the length of the run. `--filter TEXT` compiles and runs only the tests
+> whose name contains TEXT, so a focused run pays only for those tests; `--json` prints one
+> machine-readable report (`total`, `passed`, `failed`, `missed`, `steps`, per-test
+> `{name, ok, message}`, and any `unattributed` failures) instead of human text. The
+> block-graph optimizer is next. See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why
 

@@ -27,11 +27,13 @@ heddle build examples --out dist/hello.sb3
 heddle run dist/hello.sb3 --steps 30      # headless trace: variables, lists, position
 heddle test tests/fixtures/pass           # compile + run `test` blocks in the real VM
                                           # (declared order, declared step budgets)
+heddle test tests/fixtures/pass --filter hundred --json
+                                          # one machine-readable report, matching tests only
 heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 159 tests: 42 syntax, 30 hir, 48 codegen, 9 cli, 16 sb3, 7 vmt, 7 driver.
+- 164 tests: 42 syntax, 30 hir, 49 codegen, 13 cli, 16 sb3, 7 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -59,6 +61,37 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **`heddle test --json` and `--filter`.** The runner can now hand its results to CI instead
+  of a human. `--json` prints one object —
+  `{total, passed, failed, missed, steps, tests:[{name, ok, message}], unattributed}` — with
+  tests in declared order, the failure message attached to the test it names, and a missed
+  test reported as `ok: false, message: "did not run"` so a consumer that only checks `ok`
+  cannot read it as green. `--filter TEXT` keeps only the tests whose name contains TEXT. It
+  is applied in codegen (`Options::test_filter`) **before** emission, not to the report: the
+  compile-time list must stay intact because the broadcast chain is numbered by position, so
+  `test_order` holds the selected indices and the emitted chain is contiguous
+  (`heddle_test_0`, `heddle_test_1`, ...) with skipped tests absent. The step budget and the
+  expected names come from the same predicate (`test_matches_filter`), so project and report
+  cannot disagree. A filter that matches no declared test is an error, not a green run with
+  zero tests. `a_filter_emits_only_matching_tests_and_renumbers_the_chain` (codegen),
+  `a_filter_keeps_only_matching_tests_in_declared_order`,
+  `the_json_report_is_well_formed_and_counts_every_declared_test` and the JSON escaper test
+  (CLI) fail without the change; CI parses a passing report, a filtered report (`total 1`,
+  `steps 240`), a failing report (`ok: false` with a message), and asserts the unmatched
+  filter exits non-zero.
+
+- **Decompiler: a literal index folds back to a literal.** `zero_based` wrote `(N) - 1` for
+  every list and letter index, so rebuilding a decompiled project re-emitted the boundary
+  `operator_add` the optimiser had already folded into the literal (`xs[(1) - 1]` instead of
+  `xs[0]`). A whole-number Scratch index of at least one now decompiles to its literal
+  zero-based value; a computed or fractional index still keeps the subtraction, which
+  remains the only place it exists. `heddle diff` now reports no structural differences on
+  six of the eight examples (previously several `operator_add`s each); `bounce` differs only
+  because `step.x` is sanitised to `step_x`, and `function` only because call temporaries
+  come back as variables. `literal_indices_fold_to_zero_based_literals` (sb3) and
+  `a_literal_list_index_round_trips_without_the_boundary_add` (codegen) fail without the
+  change, and the VM diff for every example and the aggregate is still clean.
 
 - **Literal list indices decompile as literals.** `zero_based` used to write `(N) - 1` for
   every index, so a round trip re-introduced the boundary `operator_add` that the optimiser
@@ -186,37 +219,35 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **`heddle test --json` and `--filter`.** Machine-readable results
-   (`{total, passed, failed, missed, tests:[{name, ok, message}]}`) plus substring
-   filtering, so external CI can consume the report without scraping human output. Build on
-   the existing `TestReport`; no compiler changes expected.
-2. **Loop-invariant hoisting: deferred to MIR.** A design review of the direct-CST emitter
+1. **Loop-invariant hoisting: deferred to MIR.** A design review of the direct-CST emitter
    found a two-phase identity problem (names must be analysed before scopes exist, ids
    substituted after) and a blunt purity rule that would reject most real loops. A narrow
    v1 is possible, but a silent miscompile is the wrong trade before `heddle-ir` has a
    def-use graph. Record an ADR when it lands.
-3. **The inliner consuming `Effects`: retired, with reasons in ADR-0005.** `return` is not a
+2. **The inliner consuming `Effects`: retired, with reasons in ADR-0005.** `return` is not a
    caller-visible effect (it stops the callee's own script), so `Effects` has no field for it
    and adding one would have to be excluded from the fixpoint merge; and `yields` is not
    needed because scratch-vm gives every stack frame its parent's `warpMode`
    (`src/engine/thread.js:247`), so a non-warp callee called from a warp caller already runs
    warped. Revisit when MIR makes `return` an explicit edge.
-4. The name in `heddle_test_current` is exact for a synchronous test (the documented
+3. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
    asynchronous tests become supported.
+4. `heddle diff` pairs targets by name, so a project with duplicate sprite names compares
+   only one of each (the aggregate round-trip hides its duplicate sprites this way). Pair
+   by position, as the HIR and codegen already do, and the aggregate diff becomes complete.
 
 ## Known gaps
 
 - Transformations still live in the emitter; there is no MIR rewrite pass yet.
-- A decompiled aggregate is behaviourally equal but not structurally identical: the
-  decompiler materialises call temporaries as `let` variables and writes 0-based indices as
-  `xs[(1) - 1]`, so rebuilding re-adds the boundary `+1` the optimiser had folded away and
-  cannot re-inline a procedure that is now called through a temporary. `heddle diff` on
-  `hello.sb3` vs its round-trip still reports a few `operator_add`s and variables on two
-  targets; the VM traces match (principle 6 — the VM is the oracle). Folding a literal
-  Scratch index back to a literal Heddle index would remove the `operator_add` noise and is
-  the obvious next fidelity fix.
+- A decompiled aggregate is behaviourally equal, and structurally identical for six of the
+  eight examples. The two that still differ do so for known reasons, not index arithmetic:
+  `bounce` has a variable sanitised from `step.x` to `step_x`, and `function` materialises
+  call temporaries as variables, so the optimiser cannot re-inline a procedure now called
+  through a temporary. The VM traces match (principle 6: the VM is the oracle). Note that
+  `heddle diff` pairs targets by name, so a project with duplicate sprite names (the
+  aggregate) compares only one of each; diffing the per-example projects is the real check.
 - Decompiler: a packed group needs at least two field columns to be recognised, and field
   types are inferred only as `f64` or `str`; a one-field struct list or a bool field comes
   back flat or numeric. A group whose appends are partial or reordered also stays flat.
@@ -226,7 +257,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   counter for the whole project, so a test that overruns its share can use the steps the
   later tests declared, and a test that never finishes stops the chain (the rest are
   reported as missed). Tests should be synchronous; a test that yields before asserting can
-  mislabel its own failure, and the run is never green on an unattributed failure.
+  mislabel its own failure, and the run is never green on an unattributed failure. A filter
+  is a plain substring of the declared name, and the JSON report counts only the selected
+  tests.
 - Structs: chained field access (`a.b.c`), struct params/returns, and sprite-level
   `var v: Vec2` bindings are diagnosed rather than lowered.
 - Packed lists: `delete_at` and `contains` are diagnosed; nested struct fields fall back

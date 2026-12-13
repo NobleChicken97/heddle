@@ -67,6 +67,8 @@ fn print_help() {
     println!("    --json    print the observed state as JSON");
     println!("  test        compile only the `test` blocks and run them in the VM");
     println!("    --steps   steps each test gets, overriding its declared budget");
+    println!("    --filter  run only tests whose name contains this substring");
+    println!("    --json    print the results as JSON");
     println!("  bench       compare optimised and unoptimised block counts");
     println!("  decompile   turn an .sb3 back into Heddle source");
     println!("    --out     write to a file instead of stdout");
@@ -97,7 +99,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         index += 1;
     }
 
-    let built = match build_project(&roots, optimize, false) {
+    let built = match build_project(&roots, optimize, false, None) {
         Ok(built) => built,
         Err(code) => return code,
     };
@@ -151,12 +153,34 @@ struct TestSpec {
     steps: Option<u32>,
 }
 
+/// The tests this run will execute, in declared order.
+///
+/// Filters by the same predicate [`heddle_codegen`] uses, so the expected names and the
+/// step budget always describe exactly the tests the compiled project contains.
+fn select_tests(tests: &[heddle_hir::TestDef], filter: Option<&str>) -> Vec<TestSpec> {
+    tests
+        .iter()
+        .filter(|test| heddle_codegen::test_matches_filter(&test.name, filter))
+        .map(|test| TestSpec {
+            name: test.name.clone(),
+            steps: test.steps,
+        })
+        .collect()
+}
+
 /// Collects, analyses and compiles sources into a project without writing anything.
 ///
 /// Diagnostics are printed here so `build`, `run` and `test` report them identically;
 /// callers only decide what to do with a finished project or exit on the returned code.
 /// `test_mode` compiles only the `test` blocks and the assertion harness.
-fn build_project(roots: &[String], optimize: bool, test_mode: bool) -> Result<Built, ExitCode> {
+/// `test_filter` keeps only the tests whose name contains that substring before anything is
+/// compiled, so a filtered run executes the matching tests and nothing else.
+fn build_project(
+    roots: &[String],
+    optimize: bool,
+    test_mode: bool,
+    test_filter: Option<&str>,
+) -> Result<Built, ExitCode> {
     let files = match collect(roots) {
         Ok(files) => files,
         Err(message) => {
@@ -203,6 +227,14 @@ fn build_project(roots: &[String], optimize: bool, test_mode: bool) -> Result<Bu
         return Err(ExitCode::FAILURE);
     }
 
+    if let Some(filter) = test_filter {
+        let selected = select_tests(&analysis.project.tests, Some(filter));
+        if !analysis.project.tests.is_empty() && selected.is_empty() {
+            eprintln!("heddle: no test name contains `{filter}`");
+            return Err(ExitCode::FAILURE);
+        }
+    }
+
     let parses: Vec<heddle_syntax::Parse> = sources.iter().map(|file| parse(&file.text)).collect();
     let output = compile_with(
         &analysis.project,
@@ -210,6 +242,7 @@ fn build_project(roots: &[String], optimize: bool, test_mode: bool) -> Result<Bu
         Options {
             optimize,
             test_mode,
+            test_filter: test_filter.map(str::to_owned),
         },
     );
 
@@ -237,15 +270,7 @@ fn build_project(roots: &[String], optimize: bool, test_mode: bool) -> Result<Bu
         map_json: output.map.to_json(&map_files),
         blocks: output.blocks,
         stats: output.stats,
-        tests: analysis
-            .project
-            .tests
-            .iter()
-            .map(|test| TestSpec {
-                name: test.name.clone(),
-                steps: test.steps,
-            })
-            .collect(),
+        tests: select_tests(&analysis.project.tests, test_filter),
     })
 }
 
@@ -345,7 +370,7 @@ fn project_bytes(path: &Path) -> Result<Vec<u8>, ExitCode> {
         return Err(ExitCode::FAILURE);
     };
 
-    let built = build_project(&[root.display().to_string()], true, false)?;
+    let built = build_project(&[root.display().to_string()], true, false, None)?;
     built.sb3.to_bytes().map_err(|error| {
         eprintln!("heddle: could not encode the project: {error}");
         ExitCode::FAILURE
@@ -388,6 +413,11 @@ struct TestReport {
     /// These are never silently dropped: a run with any of them is not green, because a
     /// recorded failure that cannot be attributed still means the code is wrong.
     unattributed: Vec<String>,
+    /// Recorded failure entries per failed test, joined for the JSON report.
+    ///
+    /// The human output prints the raw entries; the machine report needs them attached to
+    /// the test they name, so a consumer never has to parse a log line.
+    messages: std::collections::BTreeMap<String, String>,
 }
 
 /// Reads the harness lists out of a trace.
@@ -407,12 +437,13 @@ fn interpret_tests(expected: &[String], trace: &Trace) -> TestReport {
         .cloned()
         .unwrap_or_default();
 
-    let mut attributed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut attributed: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
     let mut unattributed = Vec::new();
     for entry in entries {
         match entry.split_once(": ") {
             Some((name, _)) if expected.iter().any(|candidate| candidate == name) => {
-                attributed.insert(name.to_owned());
+                attributed.entry(name.to_owned()).or_default().push(entry);
             }
             _ => unattributed.push(entry),
         }
@@ -422,14 +453,87 @@ fn interpret_tests(expected: &[String], trace: &Trace) -> TestReport {
     for name in expected {
         if !ran.contains(name) {
             report.missed.push(name.clone());
-        } else if attributed.contains(name) {
+        } else if let Some(entries) = attributed.get(name) {
             report.failed.push(name.clone());
+            report.messages.insert(name.clone(), entries.join("; "));
         } else {
             report.passed.push(name.clone());
         }
     }
     report.unattributed = unattributed;
     report
+}
+
+impl TestReport {
+    /// Machine-readable form of the report, for CI that should not scrape human output.
+    ///
+    /// The shape is `{total, passed, failed, missed, steps, tests: [{name, ok, message}],
+    /// unattributed}`. `total` counts declared tests, so `passed + failed + missed == total`.
+    /// A missed test is `ok: false` with `message: "did not run"`: it did not pass, and a
+    /// consumer that only looks at `ok` must not read it as green.
+    fn to_json(&self, steps: u32) -> String {
+        let mut tests =
+            Vec::with_capacity(self.passed.len() + self.failed.len() + self.missed.len());
+        for name in &self.passed {
+            tests.push(format!(
+                "{{\"name\":{},\"ok\":true,\"message\":null}}",
+                json_string(name)
+            ));
+        }
+        for name in &self.failed {
+            let message = self
+                .messages
+                .get(name)
+                .map_or_else(|| "null".to_owned(), |message| json_string(message));
+            tests.push(format!(
+                "{{\"name\":{},\"ok\":false,\"message\":{message}}}",
+                json_string(name)
+            ));
+        }
+        for name in &self.missed {
+            tests.push(format!(
+                "{{\"name\":{},\"ok\":false,\"message\":\"did not run\"}}",
+                json_string(name)
+            ));
+        }
+
+        let unattributed: Vec<String> = self
+            .unattributed
+            .iter()
+            .map(|entry| json_string(entry))
+            .collect();
+        format!(
+            "{{\"total\":{},\"passed\":{},\"failed\":{},\"missed\":{},\"steps\":{},\"tests\":[{}],\"unattributed\":[{}]}}",
+            self.passed.len() + self.failed.len() + self.missed.len(),
+            self.passed.len(),
+            self.failed.len(),
+            self.missed.len(),
+            steps,
+            tests.join(","),
+            unattributed.join(",")
+        )
+    }
+}
+
+/// Encodes one string as a JSON string literal, including the surrounding quotes.
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            control if (control as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", control as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Runtime steps to give a test run.
@@ -451,6 +555,8 @@ fn run_steps(step_override: Option<u32>, tests: &[TestSpec]) -> u32 {
 /// Command `test`: compile only the `test` blocks and run them in the headless VM.
 fn cmd_test(args: &[String]) -> ExitCode {
     let mut step_override: Option<u32> = None;
+    let mut filter: Option<String> = None;
+    let mut json = false;
     let mut roots: Vec<String> = Vec::new();
     let mut index = 0;
 
@@ -470,6 +576,17 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--filter" | "-f" => match args.get(index + 1) {
+                Some(value) => {
+                    filter = Some(value.clone());
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --filter expects a substring of a test name");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--json" => json = true,
             other if !other.starts_with('-') => roots.push(other.to_owned()),
             other => {
                 eprintln!("heddle: unknown option `{other}`");
@@ -480,11 +597,11 @@ fn cmd_test(args: &[String]) -> ExitCode {
     }
 
     if roots.is_empty() {
-        eprintln!("usage: heddle test <path...> [--steps N]");
+        eprintln!("usage: heddle test <path...> [--steps N] [--filter TEXT] [--json]");
         return ExitCode::FAILURE;
     }
 
-    let built = match build_project(&roots, true, true) {
+    let built = match build_project(&roots, true, true, filter.as_deref()) {
         Ok(built) => built,
         Err(code) => return code,
     };
@@ -513,42 +630,46 @@ fn cmd_test(args: &[String]) -> ExitCode {
 
     let names: Vec<String> = built.tests.iter().map(|test| test.name.clone()).collect();
     let report = interpret_tests(&names, &trace);
-    println!(
-        "running {} test{} in {steps} steps, one after another",
-        built.tests.len(),
-        if built.tests.len() == 1 { "" } else { "s" }
-    );
-    for name in &report.passed {
-        println!("  ok    {name}");
-    }
-    for name in &report.failed {
-        println!("  FAIL  {name}");
-    }
-    for name in &report.missed {
-        println!("  MISS  {name} (did not run)");
-    }
-    for entry in &report.unattributed {
-        println!("  FAIL  (no test named) {entry}");
-    }
-    if let Some(entries) = trace
-        .targets
-        .get("Stage [stage]")
-        .and_then(|stage| stage.lists.get("heddle_tests_failed"))
-    {
-        for entry in entries {
-            println!("        {entry}");
+    if json {
+        println!("{}", report.to_json(steps));
+    } else {
+        println!(
+            "running {} test{} in {steps} steps, one after another",
+            built.tests.len(),
+            if built.tests.len() == 1 { "" } else { "s" }
+        );
+        for name in &report.passed {
+            println!("  ok    {name}");
         }
-    }
+        for name in &report.failed {
+            println!("  FAIL  {name}");
+        }
+        for name in &report.missed {
+            println!("  MISS  {name} (did not run)");
+        }
+        for entry in &report.unattributed {
+            println!("  FAIL  (no test named) {entry}");
+        }
+        if let Some(entries) = trace
+            .targets
+            .get("Stage [stage]")
+            .and_then(|stage| stage.lists.get("heddle_tests_failed"))
+        {
+            for entry in entries {
+                println!("        {entry}");
+            }
+        }
 
-    println!(
-        "ran {} of {}: {} passed, {} failed, {} missed, {} unattributed",
-        report.passed.len() + report.failed.len(),
-        built.tests.len(),
-        report.passed.len(),
-        report.failed.len(),
-        report.missed.len(),
-        report.unattributed.len()
-    );
+        println!(
+            "ran {} of {}: {} passed, {} failed, {} missed, {} unattributed",
+            report.passed.len() + report.failed.len(),
+            built.tests.len(),
+            report.passed.len(),
+            report.failed.len(),
+            report.missed.len(),
+            report.unattributed.len()
+        );
+    }
 
     if report.failed.is_empty() && report.missed.is_empty() && report.unattributed.is_empty() {
         ExitCode::SUCCESS
@@ -628,6 +749,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             Options {
                 optimize: true,
                 test_mode: false,
+                test_filter: None,
             },
         );
         let raw = compile_with(
@@ -636,6 +758,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             Options {
                 optimize: false,
                 test_mode: false,
+                test_filter: None,
             },
         );
         if !optimised.diagnostics.is_empty() {
@@ -934,7 +1057,7 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{TestSpec, interpret_tests, run_steps};
+    use super::{TestSpec, interpret_tests, json_string, run_steps, select_tests};
     use heddle_vmt::{TargetTrace, Trace};
     use std::collections::BTreeMap;
 
@@ -1047,5 +1170,66 @@ mod tests {
         let tests = vec![spec("a", Some(u32::MAX)), spec("b", Some(u32::MAX))];
         assert_eq!(run_steps(None, &tests), u32::MAX);
         assert_eq!(run_steps(Some(u32::MAX), &tests), u32::MAX);
+    }
+
+    fn test_def(name: &str) -> heddle_hir::TestDef {
+        heddle_hir::TestDef {
+            name: name.to_owned(),
+            steps: None,
+            module: heddle_hir::ModulePath(Vec::new()),
+            file: 0,
+            span: heddle_syntax::Span::default(),
+        }
+    }
+
+    #[test]
+    fn a_filter_keeps_only_matching_tests_in_declared_order() {
+        let tests = vec![
+            test_def("first counts up"),
+            test_def("a hundred iterations"),
+            test_def("second sees the finished first test"),
+        ];
+        let selected = select_tests(&tests, Some("hundred"));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "a hundred iterations");
+
+        // No filter selects everything, and a filter that matches nothing selects nothing.
+        // The caller distinguishes the latter from a source with no tests at all.
+        assert_eq!(select_tests(&tests, None).len(), 3);
+        assert!(select_tests(&tests, Some("no such test")).is_empty());
+    }
+
+    #[test]
+    fn the_json_report_is_well_formed_and_counts_every_declared_test() {
+        let expected = names(&["a", "b", "c"]);
+        let trace = stage(&["a", "b"], &["b: assert_eq failed: 1 is not 2"]);
+        let report = interpret_tests(&expected, &trace);
+        assert_eq!(
+            report.to_json(90),
+            "{\"total\":3,\"passed\":1,\"failed\":1,\"missed\":1,\"steps\":90,\"tests\":[\
+             {\"name\":\"a\",\"ok\":true,\"message\":null},\
+             {\"name\":\"b\",\"ok\":false,\"message\":\"b: assert_eq failed: 1 is not 2\"},\
+             {\"name\":\"c\",\"ok\":false,\"message\":\"did not run\"}],\"unattributed\":[]}"
+        );
+    }
+
+    #[test]
+    fn the_json_report_carries_an_unattributed_failure() {
+        let report = interpret_tests(
+            &names(&["only"]),
+            &stage(&["only"], &["ghost: assert failed"]),
+        );
+        let json = report.to_json(7);
+        assert!(
+            json.contains("\"unattributed\":[\"ghost: assert failed\"]"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn json_strings_escape_quotes_newlines_and_control_characters() {
+        assert_eq!(json_string("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(json_string("a\nb\tc\\d"), "\"a\\nb\\tc\\\\d\"");
+        assert_eq!(json_string("\u{1}"), "\"\\u0001\"");
     }
 }

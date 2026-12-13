@@ -76,7 +76,7 @@ pub struct Output {
 }
 
 /// Compilation options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// Fold constants, apply algebraic identities, and drop constant branches.
     pub optimize: bool,
@@ -84,6 +84,13 @@ pub struct Options {
     ///
     /// A normal build ignores `test` blocks; `heddle test` uses this to run only the tests.
     pub test_mode: bool,
+    /// Run only the tests whose name contains this substring.
+    ///
+    /// Filtering happens here, not in the caller, because the test chain is numbered by
+    /// position in the analyser's list: keeping the list intact and selecting positions is
+    /// what lets the chain stay contiguous (`heddle_test_0`, `heddle_test_1`, ...) while the
+    /// tests that do not match are never emitted.
+    pub test_filter: Option<String>,
 }
 
 impl Default for Options {
@@ -91,8 +98,18 @@ impl Default for Options {
         Self {
             optimize: true,
             test_mode: false,
+            test_filter: None,
         }
     }
+}
+
+/// Whether a test is part of this run: no filter, or its name contains the filter.
+///
+/// `heddle test` uses the same predicate to build the step budget and the expected names,
+/// so the project and the report can never disagree about which tests ran.
+#[must_use]
+pub fn test_matches_filter(name: &str, filter: Option<&str>) -> bool {
+    filter.is_none_or(|filter| name.contains(filter))
 }
 
 /// Counts of what the optimizer changed.
@@ -159,6 +176,17 @@ pub fn compile_with(
         test_run: None,
         test_log: None,
         test_current: None,
+        test_order: if options.test_mode {
+            project
+                .tests
+                .iter()
+                .enumerate()
+                .filter(|(_, test)| test_matches_filter(&test.name, options.test_filter.as_deref()))
+                .map(|(index, _)| index)
+                .collect()
+        } else {
+            Vec::new()
+        },
     };
     compiler.run();
 
@@ -485,6 +513,11 @@ struct Compiler<'a> {
     test_run: Option<ListInfo>,
     test_log: Option<ListInfo>,
     test_current: Option<VarInfo>,
+    /// Indices into `project.tests` of the tests this run emits, in declared order.
+    ///
+    /// The chain is numbered by position in this list, so a filter leaves a contiguous run
+    /// (`heddle_test_0`, `heddle_test_1`, ...) instead of gaps at the skipped tests.
+    test_order: Vec<usize>,
 }
 
 impl Compiler<'_> {
@@ -2950,7 +2983,16 @@ impl Compiler<'_> {
             return;
         };
 
-        let message = Self::test_broadcast(index);
+        // A filtered run never emits the tests that do not match, so its chain has no gap.
+        let Some(position) = self
+            .test_order
+            .iter()
+            .position(|candidate| *candidate == index)
+        else {
+            return;
+        };
+
+        let message = Self::test_broadcast(position);
         let broadcast = self.broadcast_id(&message);
         let mut hat = Block::hat("event_whenbroadcastreceived", 0, *y);
         hat.fields
@@ -2991,9 +3033,9 @@ impl Compiler<'_> {
 
         // Hand over to the next test in declared order. A test that never reaches this
         // point stops the chain, so the tests behind it are reported as missed, not passed.
-        if let Some(next) = index
+        if let Some(next) = position
             .checked_add(1)
-            .filter(|next| *next < self.project.tests.len())
+            .filter(|next| *next < self.test_order.len())
         {
             let message = Self::test_broadcast(next);
             let broadcast = self.broadcast_id(&message);
@@ -3011,13 +3053,15 @@ impl Compiler<'_> {
     /// One green-flag hat for the whole project is what makes the order defined: without
     /// it every test is its own green-flag script and they all start in the same step.
     fn emit_test_sequencer(&mut self) {
-        let Some(first) = self.project.tests.first() else {
+        let Some(index) = self.test_order.first().copied() else {
             return;
         };
+        let test = &self.project.tests[index];
+        let (file, span) = (test.file, test.span);
 
         self.active = 0;
-        self.active_file = first.file;
-        self.span = first.span;
+        self.active_file = file;
+        self.span = span;
 
         let y = self.targets.first().map_or(0, |stage| {
             stage
@@ -3771,11 +3815,16 @@ mod tests {
             Options {
                 optimize,
                 test_mode: false,
+                test_filter: None,
             },
         )
     }
 
     fn build_in_test_mode(src: &str) -> super::Output {
+        build_in_test_mode_filtered(src, None)
+    }
+
+    fn build_in_test_mode_filtered(src: &str, filter: Option<&str>) -> super::Output {
         let analysis = analyze(&[Source {
             path: "main.hd",
             text: src,
@@ -3786,6 +3835,7 @@ mod tests {
             Options {
                 optimize: true,
                 test_mode: true,
+                test_filter: filter.map(str::to_owned),
             },
         )
     }
@@ -4405,6 +4455,7 @@ mod tests {
             Options {
                 optimize: true,
                 test_mode: false,
+                test_filter: None,
             },
         );
         assert!(
@@ -4466,6 +4517,7 @@ mod tests {
             Options {
                 optimize: true,
                 test_mode: false,
+                test_filter: None,
             },
         );
         assert!(
@@ -4521,6 +4573,7 @@ mod tests {
             Options {
                 optimize: true,
                 test_mode: false,
+                test_filter: None,
             },
         );
         assert!(rebuilt.ok(), "{:?}", rebuilt.diagnostics);
@@ -4626,6 +4679,7 @@ mod tests {
             Options {
                 optimize: true,
                 test_mode: false,
+                test_filter: None,
             },
         );
         assert!(rebuilt.ok(), "{:?}", rebuilt.diagnostics);
@@ -4831,6 +4885,30 @@ mod tests {
                 .any(|(opcode, _)| opcode == "data_setvariableto");
             assert!(named, "test `{name}` names itself before it runs");
         }
+    }
+
+    #[test]
+    fn a_filter_emits_only_matching_tests_and_renumbers_the_chain() {
+        let src = "sprite Cat {
+    test \"alpha one\" { assert(true) }
+    test \"beta two\" { assert(true) }
+    test \"beta three\" { assert(true) }
+}";
+        let out = build_in_test_mode_filtered(src, Some("beta"));
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        let blocks = sprite_blocks(&out);
+        let receivers = blocks
+            .values()
+            .filter(|block| block.opcode == "event_whenbroadcastreceived")
+            .count();
+        assert_eq!(receivers, 2, "only the matching tests are emitted");
+
+        // The chain has no gap where the skipped test used to be: the two survivors are
+        // numbered 0 and 1, so the stage's `heddle_test_0` starts the first of them.
+        assert!(receiver_hat(blocks, "heddle_test_0").is_some());
+        assert!(receiver_hat(blocks, "heddle_test_1").is_some());
+        assert!(receiver_hat(blocks, "heddle_test_2").is_none());
     }
 
     #[test]
