@@ -123,10 +123,16 @@ impl<'src> Parser<'src> {
 
     /// Text of the current non-trivia token, or `""` at end of input.
     fn current_text(&self) -> &'src str {
+        self.nth_text(0)
+    }
+
+    /// Text of the `n`th non-trivia token, or `""` at end of input.
+    fn nth_text(&self, n: usize) -> &'src str {
         self.tokens
             .iter()
             .skip(self.pos)
-            .find(|token| !token.kind.is_trivia())
+            .filter(|token| !token.kind.is_trivia())
+            .nth(n)
             .map_or("", |token| token.text(self.src))
     }
 
@@ -134,12 +140,13 @@ impl<'src> Parser<'src> {
     ///
     /// `test` is a contextual keyword: it stays an [`Ident`](TokenKind::Ident) so existing
     /// code that uses `test` as a name keeps parsing. The shape is only a test block when a
-    /// string literal and an opening brace follow.
+    /// string literal and either an opening brace or a `steps` budget follow it.
     fn looks_like_test(&self) -> bool {
         self.at(TokenKind::Ident)
             && self.current_text() == "test"
             && self.nth(1) == TokenKind::Str
-            && self.nth(2) == TokenKind::LBrace
+            && (self.nth(2) == TokenKind::LBrace
+                || (self.nth(2) == TokenKind::Ident && self.nth_text(2) == "steps"))
     }
 
     fn eat_trivia(&mut self) {
@@ -551,6 +558,12 @@ impl<'src> Parser<'src> {
         // Consume the contextual `test` keyword and its name.
         self.bump();
         self.expect(TokenKind::Str);
+        // An optional step budget, so a slow test can ask for more than the default:
+        // `test "name" steps 120 { ... }`. The value is checked where the name is read.
+        if self.at(TokenKind::Ident) && self.current_text() == "steps" {
+            self.bump();
+            self.expect(TokenKind::Int);
+        }
         if self.at(TokenKind::LBrace) {
             self.block();
         } else {
@@ -1141,6 +1154,37 @@ sprite Cat {
                 .syntax()
                 .descendants()
                 .any(|node| node.kind() == SyntaxKind::TestDef)
+        );
+    }
+
+    #[test]
+    fn a_test_can_declare_its_own_step_budget() {
+        let src = "sprite Cat {\n    test \"slow\" steps 120 { assert(true) }\n}\n";
+        let parsed = parse(src);
+        assert!(parsed.ok(), "{:?}", parsed.errors());
+        assert_eq!(text_of(src), src);
+
+        let test = parsed
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == SyntaxKind::TestDef)
+            .expect("the budgeted test parses");
+        let header: Vec<String> = test
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .filter(|token| !token.kind().is_trivia())
+            .map(|token| token.text().to_owned())
+            .collect();
+        assert_eq!(
+            header[..4],
+            ["test", "\"slow\"", "steps", "120"],
+            "{header:?}"
+        );
+        // The body still parses as a block, not as part of the header.
+        assert!(
+            test.children()
+                .any(|child| child.kind() == SyntaxKind::Block),
+            "a budgeted test keeps its body"
         );
     }
 

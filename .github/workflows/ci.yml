@@ -123,9 +123,21 @@ jobs:
           grep -q '"Folder"' dist/trace.json
           grep -q '"label": "heddle"' dist/trace.json
 
-      - name: source-level tests pass in the real VM
+      - name: source-level tests pass in the real VM, in order, on their declared budgets
         run: |
-          cargo run -q -p heddle-cli -- test tests/fixtures/pass --steps 60
+          set -euo pipefail
+          cargo run -q -p heddle-cli -- test tests/fixtures/pass | tee dist/pass.txt
+          # `tests/fixtures/pass/order.hd` only passes if the second test starts after the
+          # first has finished, and `budget.hd` only if a declared budget is summed into the
+          # run: a single fixed allowance for the whole run is 60, so more than 60 proves the
+          # budgets were added rather than replaced.
+          declared=$(grep -oE 'in [0-9]+ steps' dist/pass.txt | grep -oE '[0-9]+')
+          test "$declared" -gt 60
+          # `--steps N` gives every test N steps, so the run is N times the number of tests.
+          count=$(grep -cE '^  (ok|FAIL|MISS)' dist/pass.txt)
+          override=$(cargo run -q -p heddle-cli -- test tests/fixtures/pass --steps 30 \
+            | grep -oE 'in [0-9]+ steps' | grep -oE '[0-9]+')
+          test "$override" -eq $((30 * count))
 
       - name: a failing test exits non-zero
         run: |

@@ -66,7 +66,7 @@ fn print_help() {
     println!("    --steps   runtime steps to execute (default 60)");
     println!("    --json    print the observed state as JSON");
     println!("  test        compile only the `test` blocks and run them in the VM");
-    println!("    --steps   runtime steps to execute (default 60)");
+    println!("    --steps   steps each test gets, overriding its declared budget");
     println!("  bench       compare optimised and unoptimised block counts");
     println!("  decompile   turn an .sb3 back into Heddle source");
     println!("    --out     write to a file instead of stdout");
@@ -138,8 +138,17 @@ struct Built {
     blocks: usize,
     /// What the optimizer did.
     stats: Stats,
-    /// Names of the `test` blocks, in source order.
-    tests: Vec<String>,
+    /// The `test` blocks, in source order.
+    tests: Vec<TestSpec>,
+}
+
+/// One `test` block as the runner needs it: what to report and how long it may run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TestSpec {
+    /// The name the test records in `heddle_tests_run`.
+    name: String,
+    /// Steps the test declared with `steps N`, or `None` for the default.
+    steps: Option<u32>,
 }
 
 /// Collects, analyses and compiles sources into a project without writing anything.
@@ -232,7 +241,10 @@ fn build_project(roots: &[String], optimize: bool, test_mode: bool) -> Result<Bu
             .project
             .tests
             .iter()
-            .map(|test| test.name.clone())
+            .map(|test| TestSpec {
+                name: test.name.clone(),
+                steps: test.steps,
+            })
             .collect(),
     })
 }
@@ -420,9 +432,25 @@ fn interpret_tests(expected: &[String], trace: &Trace) -> TestReport {
     report
 }
 
+/// Runtime steps to give a test run.
+///
+/// The tests run one after another, so the VM's single step counter covers the whole
+/// chain: the run length is the sum of the declared budgets, and `--steps` replaces every
+/// budget with one value. A test that declares nothing gets [`heddle_vmt::DEFAULT_STEPS`],
+/// and the run always gets at least one step so the VM has something to execute.
+fn run_steps(step_override: Option<u32>, tests: &[TestSpec]) -> u32 {
+    let total = match step_override {
+        Some(steps) => steps.saturating_mul(u32::try_from(tests.len()).unwrap_or(u32::MAX)),
+        None => tests.iter().fold(0_u32, |total, test| {
+            total.saturating_add(test.steps.unwrap_or(heddle_vmt::DEFAULT_STEPS))
+        }),
+    };
+    total.max(1)
+}
+
 /// Command `test`: compile only the `test` blocks and run them in the headless VM.
 fn cmd_test(args: &[String]) -> ExitCode {
-    let mut steps = heddle_vmt::DEFAULT_STEPS;
+    let mut step_override: Option<u32> = None;
     let mut roots: Vec<String> = Vec::new();
     let mut index = 0;
 
@@ -430,7 +458,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         match args[index].as_str() {
             "--steps" | "-n" => match args.get(index + 1).map(|value| value.parse::<u32>()) {
                 Some(Ok(parsed)) => {
-                    steps = parsed;
+                    step_override = Some(parsed);
                     index += 1;
                 }
                 Some(Err(_)) => {
@@ -474,6 +502,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     };
 
+    let steps = run_steps(step_override, &built.tests);
     let trace = match heddle_vmt::run(&bytes, steps) {
         Ok(trace) => trace,
         Err(error) => {
@@ -482,7 +511,13 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     };
 
-    let report = interpret_tests(&built.tests, &trace);
+    let names: Vec<String> = built.tests.iter().map(|test| test.name.clone()).collect();
+    let report = interpret_tests(&names, &trace);
+    println!(
+        "running {} test{} in {steps} steps, one after another",
+        built.tests.len(),
+        if built.tests.len() == 1 { "" } else { "s" }
+    );
     for name in &report.passed {
         println!("  ok    {name}");
     }
@@ -899,7 +934,7 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::interpret_tests;
+    use super::{TestSpec, interpret_tests, run_steps};
     use heddle_vmt::{TargetTrace, Trace};
     use std::collections::BTreeMap;
 
@@ -974,5 +1009,43 @@ mod tests {
         let report = interpret_tests(&expected, &stage(&["only"], &["assert failed"]));
         assert_eq!(report.unattributed, names(&["assert failed"]));
         assert!(report.failed.is_empty());
+    }
+
+    fn spec(name: &str, steps: Option<u32>) -> TestSpec {
+        TestSpec {
+            name: name.to_owned(),
+            steps,
+        }
+    }
+
+    #[test]
+    fn a_run_without_an_override_sums_the_declared_budgets() {
+        // Tests run one after another, so each declared budget adds to the run length.
+        let tests = vec![spec("a", Some(200)), spec("b", None), spec("c", Some(10))];
+        assert_eq!(
+            run_steps(None, &tests),
+            200 + heddle_vmt::DEFAULT_STEPS + 10
+        );
+    }
+
+    #[test]
+    fn steps_overrides_every_budget() {
+        let tests = vec![spec("a", Some(200)), spec("b", None)];
+        assert_eq!(run_steps(Some(30), &tests), 60);
+    }
+
+    #[test]
+    fn a_run_always_gets_at_least_one_step() {
+        // A project started but never stepped has not run; 0 steps would report a miss for
+        // every test without executing anything.
+        assert_eq!(run_steps(Some(0), &[spec("a", Some(0))]), 1);
+        assert_eq!(run_steps(None, &[]), 1);
+    }
+
+    #[test]
+    fn a_huge_budget_saturates_instead_of_wrapping() {
+        let tests = vec![spec("a", Some(u32::MAX)), spec("b", Some(u32::MAX))];
+        assert_eq!(run_steps(None, &tests), u32::MAX);
+        assert_eq!(run_steps(Some(u32::MAX), &tests), u32::MAX);
     }
 }

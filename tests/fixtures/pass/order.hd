@@ -1,0 +1,19 @@
+//! Tests run in declared order, one after another.
+//
+// The first test yields inside a loop, so it cannot finish in the step it starts. The
+// second test asserts what the first one finished writing: that only holds when it is
+// started after the first has finished, not in the same step as it.
+
+sprite Cat {
+    var counter: f64 = 0
+
+    test "first counts up" steps 40 {
+        repeat 5 {
+            counter += 1.0
+        }
+    }
+
+    test "second sees the finished first test" {
+        assert_eq(counter, 5.0)
+    }
+}

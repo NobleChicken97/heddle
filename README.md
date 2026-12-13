@@ -27,7 +27,10 @@ and every build is byte-for-byte reproducible.
 > differential VM check. `heddle diff` compares two projects structurally. `heddle run`
 > executes a project headlessly through the real VM, and `heddle test` compiles `test`
 > blocks and runs their assertions there, attributing a failure raised inside a helper to
-> the test that called it. The block-graph optimizer is next. See
+> the test that called it. Tests run in declared order: one green-flag script hands each
+> test to the next, so a test that yields cannot interleave with the one after it, and a
+> test may declare how many runtime steps it needs (`test "name" steps 120 { ... }`), which
+> the runner sums into the length of the run. The block-graph optimizer is next. See
 > [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why

@@ -496,6 +496,9 @@ impl Compiler<'_> {
             self.install_test_harness();
         }
         self.emit_scripts();
+        if self.test_mode {
+            self.emit_test_sequencer();
+        }
         if self.optimize {
             self.prune_uncalled_procedures();
         }
@@ -2928,14 +2931,30 @@ impl Compiler<'_> {
         });
     }
 
-    /// Emits one `test` block as a green-flag script.
+    /// Emits one `test` block as a broadcast receiver in the test chain.
+    ///
+    /// The stage's flag hat broadcasts the first test; each test broadcasts the next when
+    /// its body is done. One hat per test would start every test in the same step, so a
+    /// test that yields could interleave with the next one.
     fn emit_test_script(&mut self, file: usize, node: &SyntaxNode, y: &mut i64) {
         let Some(name) = test_name(node) else {
             self.report(file, node, "a test block needs a name string");
             return;
         };
         self.set_span(node);
-        let hat = Block::hat("event_whenflagclicked", 0, *y);
+
+        let Some(index) = self.test_index(file, node) else {
+            // The analyser and the emitter disagree about which tests exist; say so rather
+            // than silently emitting a test the chain never starts.
+            self.report(file, node, "internal: test block is not registered");
+            return;
+        };
+
+        let message = Self::test_broadcast(index);
+        let broadcast = self.broadcast_id(&message);
+        let mut hat = Block::hat("event_whenbroadcastreceived", 0, *y);
+        hat.fields
+            .insert("BROADCAST_OPTION".to_owned(), json!([message, broadcast]));
         let hat_id = self.push_block(hat);
         *y += 200;
 
@@ -2969,6 +2988,83 @@ impl Compiler<'_> {
         {
             self.emit_statements(file, &body, &mut chain, None);
         }
+
+        // Hand over to the next test in declared order. A test that never reaches this
+        // point stops the chain, so the tests behind it are reported as missed, not passed.
+        if let Some(next) = index
+            .checked_add(1)
+            .filter(|next| *next < self.project.tests.len())
+        {
+            let message = Self::test_broadcast(next);
+            let broadcast = self.broadcast_id(&message);
+            let mut start = Block::new("event_broadcast");
+            start.inputs.insert(
+                "BROADCAST_INPUT".to_owned(),
+                input::broadcast(&message, &broadcast),
+            );
+            self.push(&mut chain, start);
+        }
+    }
+
+    /// Emits the stage script that starts the test chain.
+    ///
+    /// One green-flag hat for the whole project is what makes the order defined: without
+    /// it every test is its own green-flag script and they all start in the same step.
+    fn emit_test_sequencer(&mut self) {
+        let Some(first) = self.project.tests.first() else {
+            return;
+        };
+
+        self.active = 0;
+        self.active_file = first.file;
+        self.span = first.span;
+
+        let y = self.targets.first().map_or(0, |stage| {
+            stage
+                .blocks
+                .values()
+                .filter_map(|block| block.y)
+                .max()
+                .unwrap_or(0)
+        }) + 200;
+
+        let hat = Block::hat("event_whenflagclicked", 0, y);
+        let hat_id = self.push_block(hat);
+        let mut chain = Chain {
+            first: Some(hat_id.clone()),
+            last: Some(hat_id),
+        };
+
+        let message = Self::test_broadcast(0);
+        let broadcast = self.broadcast_id(&message);
+        let mut start = Block::new("event_broadcast");
+        start.inputs.insert(
+            "BROADCAST_INPUT".to_owned(),
+            input::broadcast(&message, &broadcast),
+        );
+        self.push(&mut chain, start);
+    }
+
+    /// The broadcast message that starts the `index`th test of the run.
+    ///
+    /// Numbered rather than named: the name a human reads is the one written into
+    /// `heddle_tests_run`, and two tests may legitimately share a display name.
+    fn test_broadcast(index: usize) -> String {
+        format!("heddle_test_{index}")
+    }
+
+    /// Where `node` sits in `Project::tests`, matched on file and span.
+    ///
+    /// The position decides the chain order, so it comes from the analyser's list rather
+    /// than from a counter here: a counter would silently renumber the chain if the
+    /// emitter ever visited a target out of source order.
+    fn test_index(&self, file: usize, node: &SyntaxNode) -> Option<usize> {
+        let range = node.text_range();
+        let span = Span::new(u32::from(range.start()), u32::from(range.end()));
+        self.project
+            .tests
+            .iter()
+            .position(|test| test.file == file && test.span == span)
     }
 
     /// Emits an `assert`/`assert_eq`/`assert_ne` statement as a failure-only check.
@@ -3658,6 +3754,8 @@ fn literal_element(expr: &SyntaxNode) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::{Options, compile_with};
     use heddle_hir::{Source, analyze};
     use heddle_syntax::parse;
@@ -4359,6 +4457,67 @@ mod tests {
             .collect()
     }
 
+    fn stage_blocks(out: &super::Output) -> &BTreeMap<String, super::Block> {
+        &out.sb3.project.targets[0].blocks
+    }
+
+    /// Top-level green-flag scripts in a target.
+    fn flag_hats(out: &super::Output, target: usize) -> usize {
+        out.sb3.project.targets[target]
+            .blocks
+            .values()
+            .filter(|block| block.top_level && block.opcode == "event_whenflagclicked")
+            .count()
+    }
+
+    fn flag_hat(blocks: &BTreeMap<String, super::Block>) -> Option<String> {
+        blocks
+            .iter()
+            .find(|(_, block)| block.top_level && block.opcode == "event_whenflagclicked")
+            .map(|(id, _)| id.clone())
+    }
+
+    /// The hat of the stack that listens for `message`.
+    fn receiver_hat(blocks: &BTreeMap<String, super::Block>, message: &str) -> Option<String> {
+        blocks
+            .iter()
+            .find(|(_, block)| {
+                block.top_level
+                    && block.opcode == "event_whenbroadcastreceived"
+                    && broadcast_of(block).as_deref() == Some(message)
+            })
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Every block reachable from `hat` by following `next`, as `(opcode, broadcast name)`.
+    ///
+    /// Following the links is the only order in which the VM runs a stack; the block map
+    /// is keyed by hash, so reading it directly would say nothing about execution order.
+    fn stack_from(
+        blocks: &BTreeMap<String, super::Block>,
+        hat: &str,
+    ) -> Vec<(String, Option<String>)> {
+        let mut stack = Vec::new();
+        let mut cursor = Some(hat.to_owned());
+        while let Some(current) = cursor {
+            let Some(block) = blocks.get(&current) else {
+                break;
+            };
+            stack.push((block.opcode.clone(), broadcast_of(block)));
+            cursor = block.next.clone();
+        }
+        stack
+    }
+
+    /// The broadcast message a block names, whether it is a hat field or a broadcast input.
+    fn broadcast_of(block: &super::Block) -> Option<String> {
+        if let Some(field) = block.fields.get("BROADCAST_OPTION") {
+            return field.get(0)?.as_str().map(str::to_owned);
+        }
+        let input = block.inputs.get("BROADCAST_INPUT")?;
+        input.get(1)?.get(1)?.as_str().map(str::to_owned)
+    }
+
     #[test]
     fn a_normal_build_ignores_test_blocks() {
         let src = "sprite Cat { test \"works\" { assert(true) } when flag { say(1.0) } }";
@@ -4389,15 +4548,11 @@ mod tests {
             "{lists:?}"
         );
 
+        // The only green-flag script is the stage sequencer that starts the chain.
+        assert_eq!(flag_hats(&out, 0), 1, "the stage starts the run");
+        assert_eq!(flag_hats(&out, 1), 0, "a test is a broadcast receiver");
+
         let blocks = sprite_blocks(&out);
-        assert_eq!(
-            blocks
-                .values()
-                .filter(|block| block.opcode == "event_whenflagclicked")
-                .count(),
-            1,
-            "the test is the only green-flag script"
-        );
         assert!(
             !blocks
                 .values()
@@ -4416,6 +4571,136 @@ mod tests {
             .filter(|block| block.opcode == "data_addtolist")
             .count();
         assert!(appends >= 2, "expected a run marker and a failure log");
+    }
+
+    #[test]
+    fn the_test_chain_follows_declared_order() {
+        let src = "sprite Cat {
+    test \"first\" { assert(true) }
+    test \"second\" { assert(true) }
+    test \"third\" { assert(true) }
+}";
+        let out = build_in_test_mode(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        // One flag hat for the whole project, on the stage, and it only starts the chain.
+        assert_eq!(flag_hats(&out, 0), 1);
+        assert_eq!(flag_hats(&out, 1), 0);
+        let stage = stage_blocks(&out);
+        let start = stack_from(stage, &flag_hat(stage).expect("the stage starts the run"));
+        assert_eq!(
+            start,
+            vec![
+                ("event_whenflagclicked".to_owned(), None),
+                (
+                    "event_broadcast".to_owned(),
+                    Some("heddle_test_0".to_owned())
+                )
+            ],
+            "{start:?}"
+        );
+
+        // Each test listens for its own number and hands over to the next one, so the
+        // order the VM starts them in is the order they were declared in.
+        let blocks = sprite_blocks(&out);
+        let expected = [
+            (0, "first", Some("heddle_test_1")),
+            (1, "second", Some("heddle_test_2")),
+            (2, "third", None),
+        ];
+        for (index, name, next) in expected {
+            let message = format!("heddle_test_{index}");
+            let hat = receiver_hat(blocks, &message)
+                .unwrap_or_else(|| panic!("test `{name}` listens for {message}"));
+            let stack = stack_from(blocks, &hat);
+            let sends: Vec<Option<String>> = stack
+                .iter()
+                .filter(|(opcode, _)| opcode == "event_broadcast")
+                .map(|(_, message)| message.clone())
+                .collect();
+            assert_eq!(
+                sends,
+                next.map(|next| vec![Some(next.to_owned())])
+                    .unwrap_or_default(),
+                "test `{name}` hands over to {next:?}"
+            );
+            // The name the test records is the one written in the source.
+            let recorded = stack.iter().any(|(opcode, _)| opcode == "data_addtolist");
+            assert!(recorded, "test `{name}` records that it started");
+            let named = stack
+                .iter()
+                .any(|(opcode, _)| opcode == "data_setvariableto");
+            assert!(named, "test `{name}` names itself before it runs");
+        }
+    }
+
+    #[test]
+    fn a_single_test_is_started_by_the_sequencer_and_ends_the_chain() {
+        let src = "sprite Cat { test \"only\" { assert(true) } }";
+        let out = build_in_test_mode(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        // The stage broadcasts test 0 and the test broadcasts nothing back.
+        let stage = stage_blocks(&out);
+        let start = stack_from(stage, &flag_hat(stage).expect("the stage starts the run"));
+        assert_eq!(
+            start.last().and_then(|(_, message)| message.clone()),
+            Some("heddle_test_0".to_owned()),
+            "{start:?}"
+        );
+
+        let blocks = sprite_blocks(&out);
+        let hat = receiver_hat(blocks, "heddle_test_0").expect("the test listens for its number");
+        let stack = stack_from(blocks, &hat);
+        assert_eq!(
+            stack
+                .iter()
+                .filter(|(opcode, _)| opcode == "event_broadcast")
+                .count(),
+            0,
+            "the last test ends the chain: {stack:?}"
+        );
+    }
+
+    #[test]
+    fn tests_in_two_sprites_share_one_ordered_chain() {
+        let src = "sprite Cat {
+    test \"cat one\" { assert(true) }
+    test \"cat two\" { assert(true) }
+}
+sprite Dog {
+    test \"dog one\" { assert(true) }
+}";
+        let out = build_in_test_mode(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        assert_eq!(flag_hats(&out, 0), 1, "only the stage starts the run");
+        assert_eq!(flag_hats(&out, 1), 0);
+        assert_eq!(flag_hats(&out, 2), 0);
+
+        // Cat holds tests 0 and 1, Dog holds test 2, and the chain crosses targets.
+        let cat = stack_from(
+            sprite_blocks(&out),
+            &receiver_hat(sprite_blocks(&out), "heddle_test_0").expect("cat runs first"),
+        );
+        assert_eq!(
+            cat.last().and_then(|(_, message)| message.clone()),
+            Some("heddle_test_1".to_owned()),
+            "{cat:?}"
+        );
+
+        let dog = stack_from(
+            &out.sb3.project.targets[2].blocks,
+            &receiver_hat(&out.sb3.project.targets[2].blocks, "heddle_test_2")
+                .expect("dog runs last"),
+        );
+        assert_eq!(
+            dog.iter()
+                .filter(|(opcode, _)| opcode == "event_broadcast")
+                .count(),
+            0,
+            "the chain ends in the last test: {dog:?}"
+        );
     }
 
     #[test]

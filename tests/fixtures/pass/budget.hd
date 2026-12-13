@@ -1,0 +1,21 @@
+//! A test that declares its own step budget.
+//
+// `heddle test` runs the tests one after another, so the VM's single step count for the run
+// is the sum of the budgets: `steps N` where a test asks for one, 60 where it does not. This
+// test asks for 240 and runs a hundred loop iterations inside it; CI checks that the reported
+// run length is more than one test's default allowance, which only holds if the budgets are
+// summed rather than replaced by a single fixed value.
+
+sprite Cat {
+    test "a hundred iterations" steps 240 {
+        let n: f64 = 0.0
+        repeat 100 {
+            n += 1.0
+        }
+        assert_eq(n, 100.0)
+    }
+
+    test "a test that declares no budget still runs" {
+        assert(true)
+    }
+}

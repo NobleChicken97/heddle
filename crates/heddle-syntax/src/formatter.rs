@@ -346,6 +346,16 @@ mod tests {
     }
 
     #[test]
+    fn keeps_a_test_step_budget_on_the_header_line() {
+        let out = format("sprite Cat{test \"slow\"steps 120{assert(true)}}");
+        assert_eq!(
+            out,
+            "sprite Cat {\n    test \"slow\" steps 120 {\n        assert(true)\n    }\n}\n"
+        );
+        assert_eq!(out, format(&out), "not idempotent with a budget");
+    }
+
+    #[test]
     fn keeps_struct_literals_inline() {
         let out = format("fn f(){let v=.{x:1.0,y:2.0}}");
         assert!(out.contains("= .{ x: 1.0, y: 2.0 }"), "{out:?}");

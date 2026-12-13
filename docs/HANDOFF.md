@@ -24,11 +24,12 @@ heddle fmt [--check] std      # canonical formatting, idempotent
 heddle build examples --out dist/hello.sb3
 heddle run dist/hello.sb3 --steps 30      # headless trace: variables, lists, position
 heddle test tests/fixtures/pass           # compile + run `test` blocks in the real VM
+                                          # (declared order, declared step budgets)
 heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 140 tests: 40 syntax, 26 hir, 42 codegen, 5 cli, 13 sb3, 7 vmt, 7 driver.
+- 151 tests: 42 syntax, 28 hir, 45 codegen, 9 cli, 13 sb3, 7 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -56,6 +57,20 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **`heddle test`: declared order and per-test step budgets.** Every test used to be its own
+  green-flag script, so they all started in the same step. Now the stage emits one flag hat
+  that broadcasts `heddle_test_0`, each test is `when broadcast(heddle_test_N)`, and each
+  one broadcasts the next when its body is done, so the order the VM starts them in is the
+  order they were declared in. A test that never finishes stops the chain, and the tests
+  behind it stay *missed* rather than passing. `test "name" steps 120 { ... }` declares a
+  budget: the runner sums the budgets (`--steps N` gives every test N) into the VM's single
+  step count. `tests/fixtures/pass/order.hd` proves the order — its first test yields inside
+  a loop and its second asserts what the first finished writing, so it fails under the old
+  concurrent start and passes now. `tests/fixtures/pass/budget.hd` declares `steps 240`, and
+  CI asserts the run's step count exceeds one default allowance (60) and that `--steps`
+  scales with the test count. `heddle test` prints `running N tests in S steps, one after
+  another` before the results.
+
 - **`heddle test`: assertions inside helpers.** `assert`, `assert_eq` and `assert_ne` are
   now valid anywhere in test mode, including in a function a test calls. The message is
   assembled at run time from a new stage variable, `heddle_test_current`, which each test
@@ -77,8 +92,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   that never started is a *miss*, not a pass, so a crashed or looping test cannot pass
   silently. `tests/fixtures/pass` is green and `tests/fixtures/fail` exits non-zero in CI.
   Limits for v1: tests must be inside a sprite/stage (a top-level `test` is diagnosed),
-  assertions must sit directly in the test body (not in a called function), and the run is
-  a fixed step count (`--steps`, default 60), so tests should be synchronous.
+  assertions had to sit directly in the test body, and the run was a single fixed step
+  count (`--steps`, default 60). The second and third limits are superseded by the two
+  entries above; tests should still be synchronous.
 - Optimizer step 1 in `heddle-codegen` (the `heddle-opt` crate is still empty):
   constant folding over arithmetic, comparisons, logical operators and text joins;
   algebraic identities (`x+0`, `x*1`, `x/1`, `x-0`); constant-branch elimination.
@@ -143,10 +159,7 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
    warped. Revisit when MIR makes `return` an explicit edge.
 3. Decompiler round 2: preserve struct-of-arrays structure instead of flattening to scalar
    lists; block-level `heddle diff` already exists.
-4. `heddle test` follow-ups: let a test declare its own expected steps instead of one fixed
-   `--steps`, and teach the runner to run tests in a defined order (today every `test` is a
-   green-flag script, so they all start in the same step).
-5. The name in `heddle_test_current` is exact for a synchronous test (the documented
+4. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
    asynchronous tests become supported.
@@ -154,11 +167,18 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ## Known gaps
 
 - Transformations still live in the emitter; there is no MIR rewrite pass yet.
+- Decompiling the *aggregate* `dist/hello.sb3` (every example merged into one project) does
+  not recompile: `heddle decompile` writes source, and `heddle build` on it reports
+  `expected str, found f64`. The per-example round-trips are green and CI covers only those.
+  Not caused by the ordered-test work (normal builds are untouched by it); worth a look
+  before decompiling a merged project.
 - Hoisting deferred (see above); no dead-variable elimination.
-- `heddle test`: tests live inside a sprite/stage, and the run uses a fixed step count (tests
-  should be synchronous). A test name reaches its callees through `heddle_test_current`, so a
-  test that yields before asserting can mislabel its own failure; the run is never green on
-  an unattributed failure.
+- `heddle test`: tests live inside a sprite/stage and run one after another in declared
+  order. A budget is a share of the run, not a hard per-test cap: the VM exposes one step
+  counter for the whole project, so a test that overruns its share can use the steps the
+  later tests declared, and a test that never finishes stops the chain (the rest are
+  reported as missed). Tests should be synchronous; a test that yields before asserting can
+  mislabel its own failure, and the run is never green on an unattributed failure.
 - Structs: chained field access (`a.b.c`), struct params/returns, and sprite-level
   `var v: Vec2` bindings are diagnosed rather than lowered.
 - Packed lists: `delete_at` and `contains` are diagnosed; nested struct fields fall back

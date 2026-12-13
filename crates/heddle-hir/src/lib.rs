@@ -197,6 +197,13 @@ pub struct SpriteDef {
 pub struct TestDef {
     /// Name as written between the quotes.
     pub name: String,
+    /// Runtime steps the test declares it needs, from `test "name" steps N { ... }`.
+    ///
+    /// `None` means the test did not ask for a budget and the runner's default applies.
+    /// The budget exists because tests run one after another: a test that loops needs more
+    /// than the default share of the run, and asking for it here is what keeps a slow test
+    /// from being reported as a miss.
+    pub steps: Option<u32>,
     /// Declaring module.
     pub module: ModulePath,
     /// Index of the file that declares it.
@@ -844,12 +851,53 @@ fn collect_tests(
             });
             continue;
         };
+
+        let steps = match test_steps(&node) {
+            Ok(steps) => steps,
+            Err(message) => {
+                diagnostics.push(HirDiagnostic {
+                    file,
+                    span: span_of(&node),
+                    message,
+                });
+                None
+            }
+        };
+
         project.tests.push(TestDef {
             name,
+            steps,
             module: module.clone(),
             file,
             span: span_of(&node),
         });
+    }
+}
+
+/// Reads a test block's optional `steps N` budget from its header.
+///
+/// Returns `Err` with the diagnostic text when a budget is present but is not a positive
+/// whole number: silently falling back to the default would hide a typo in the one place
+/// the user is asking for more room.
+fn test_steps(node: &SyntaxNode) -> Result<Option<u32>, String> {
+    let header: Vec<SyntaxToken> = node
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| !token.kind().is_trivia())
+        .collect();
+
+    let Some(index) = header.iter().position(|token| token.text() == "steps") else {
+        return Ok(None);
+    };
+    let budget = header
+        .get(index + 1)
+        .filter(|token| token.kind() == K::Int)
+        .and_then(|token| token.text().parse::<u32>().ok())
+        .filter(|steps| *steps > 0);
+
+    match budget {
+        Some(steps) => Ok(Some(steps)),
+        None => Err("a test's step budget must be a whole number above zero".to_owned()),
     }
 }
 
@@ -1268,6 +1316,34 @@ mod tests {
             .map(|test| test.name.as_str())
             .collect();
         assert_eq!(names, vec!["adds", "doubles"]);
+        assert!(
+            analysis
+                .project
+                .tests
+                .iter()
+                .all(|test| test.steps.is_none()),
+            "a test that declares no budget keeps the runner's default"
+        );
+    }
+
+    #[test]
+    fn a_test_step_budget_is_carried_into_hir() {
+        let sources = [Source {
+            path: "a.hd",
+            text: "module a\nsprite P {\n    test \"slow\" steps 120 {\n        assert(true)\n    }\n}\n",
+        }];
+        let analysis = analyze(&sources);
+        assert_eq!(analysis.diagnostics, Vec::new());
+        assert_eq!(analysis.project.tests[0].steps, Some(120));
+    }
+
+    #[test]
+    fn a_zero_step_budget_is_diagnosed() {
+        let found = messages(&[(
+            "a.hd",
+            "module a\nsprite P {\n    test \"slow\" steps 0 {\n        assert(true)\n    }\n}\n",
+        )]);
+        assert!(found.iter().any(|m| m.contains("step budget")), "{found:?}");
     }
 
     #[test]
