@@ -18,7 +18,7 @@ Status: accepted 2026-12-12. Phase: M2 in progress.
 | M4 source tests | done | `test "name" { assert(...) }` blocks compile to scripts the runner starts in declared order; `heddle test` builds only the tests and reads `heddle_tests_run` / `heddle_tests_failed` back from the VM trace; a passing fixture is green and a failing one exits non-zero in CI |
 | M4 test helpers | done | `assert*` is valid inside a function a test calls: the failure names the running test through the `heddle_test_current` stage variable, and `heddle test` refuses to go green when a recorded failure names no test (fixtures and a CI step cover both) |
 | M4 ordered tests | done | one stage green-flag script starts a broadcast chain, so tests run one after another in declared order instead of all starting in the same step; a test may declare `steps N`, which the runner sums into the run length; `tests/fixtures/pass/order.hd` passes only when the order holds, and CI asserts the run is longer than one default allowance and that `--steps` scales with the test count |
-| M7 decompiler | partial | `heddle decompile` reconstructs handlers, control flow, procedures, return slots, lists, motion/looks/sound and reporters; all seven examples round-trip through `decompile -> build -> VM diff` |
+| M7 decompiler | partial | `heddle decompile` reconstructs handlers, control flow, procedures, return slots, lists, motion/looks/sound and reporters, and turns a packed `list<Struct>` back into a struct plus a list of structs instead of flattened columns; every example round-trips through `decompile -> build -> VM diff` |
 | M7 diff | done | `heddle diff` compares targets, variables, lists, costumes and opcode multisets; CI proves identical builds match and optimised/raw differ |
 
 ### M3 struct-of-arrays
@@ -34,6 +34,12 @@ Limits, stated rather than hidden: the collection starts empty (its initialiser 
 semantics need a design decision (delete from every column; does `contains` mean "any
 row matches" or "any cell matches"?). Nested struct fields currently fall back to the
 number column.
+
+The decompiler reverses the packing when the evidence is unambiguous: a group of at least
+two empty `base.field` lists whose appends form complete records (each record appends every
+field once, in the same order) and whose clears cover the whole group becomes a `struct`
+and a `list<Struct>` again. A partial or reordered append leaves the columns flat rather
+than guessing.
 
 ### M3 list semantics
 

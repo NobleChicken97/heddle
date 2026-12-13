@@ -4354,6 +4354,77 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_packed_struct_list_stays_packed() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var bullets: list<Vec2> = []\n    var result: f64 = 0\n    when flag {\n        add_to(bullets, .{ x: 1.0, y: 2.0 })\n        add_to(bullets, .{ x: 3.0, y: 4.0 })\n        bullets[0].x = 10.0\n        bullets[0].x += 5.0\n        result = bullets[0].x + length(bullets)\n        say(result)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3.to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+
+        assert!(
+            decompiled.source.contains("struct "),
+            "a packed list must come back as a struct: {}",
+            decompiled.source
+        );
+        assert!(
+            decompiled.source.contains("list<"),
+            "a packed list must come back as a list of structs: {}",
+            decompiled.source
+        );
+        assert!(
+            decompiled.source.contains(".x"),
+            "field access must survive: {}",
+            decompiled.source
+        );
+        assert!(
+            !decompiled.source.contains("bullets_x"),
+            "columns must not flatten: {}",
+            decompiled.source
+        );
+
+        let parsed = parse(&decompiled.source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{}",
+            parsed.errors(),
+            decompiled.source
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-packed.hd",
+            text: &decompiled.source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{}",
+            analysis.diagnostics,
+            decompiled.source
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(&decompiled.source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+            },
+        );
+        assert!(
+            rebuilt.ok(),
+            "{:?}\n{}",
+            rebuilt.diagnostics,
+            decompiled.source
+        );
+
+        let target = &rebuilt.sb3.project.targets[1];
+        let mut names: Vec<String> = target
+            .lists
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["bullets.x".to_owned(), "bullets.y".to_owned()]);
+    }
+
+    #[test]
     fn decompiled_source_parses_and_recompiles() {
         let src = "sprite Cat { var n: f64 = 0 when flag { repeat 3 { n += 1.0 } if n > 2.0 { say(\"big\") } } }";
         let out = build(src);

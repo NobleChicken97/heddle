@@ -22,8 +22,8 @@ and every build is byte-for-byte reproducible.
 > identities, removes constant branches, inlines small procedures and drops definitions
 > nothing calls; `heddle bench` reports the block reduction. `heddle check --effects` prints
 > each function's inferred effects (`pure / yield / mutate / volatile / spawn`). `heddle
-> decompile` turns an `.sb3` back into Heddle source, including procedures and return
-> values, and every example round-trips through build → decompile → build with a
+> decompile` turns an `.sb3` back into Heddle source, including procedures, return values and struct-of-arrays collections
+> (a packed `list<Struct>` comes back as a struct, not flattened columns), and every example round-trips through build → decompile → build with a
 > differential VM check. `heddle diff` compares two projects structurally. `heddle run`
 > executes a project headlessly through the real VM, and `heddle test` compiles `test`
 > blocks and runs their assertions there, attributing a failure raised inside a helper to

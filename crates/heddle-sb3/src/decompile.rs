@@ -9,6 +9,12 @@
 //! here: value-returning functions (a `{fn}$ret` variable plus `stop this script`) become
 //! `return` statements, and the `procedures_call` + `call$N = {fn}$ret` pair becomes
 //! `let call_N = f(...)`, so a returning call inside an expression survives a round trip.
+//!
+//! Struct-of-arrays collections are reconstructed too. A `list<Struct>` lowers to one
+//! Scratch list per field (`bullets.x`, `bullets.y`); a group of empty, index-aligned
+//! columns whose appends and clears line up becomes a `struct` plus a `list<Struct>`
+//! declaration again, with `add_to(bullets, .{ ... })` and `bullets[i].x` in place of the
+//! flattened columns. Anything that does not line up stays a set of scalar lists.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -27,6 +33,28 @@ pub struct Decompiled {
     pub warnings: Vec<String>,
 }
 
+/// One column of a reconstructed struct-of-arrays collection.
+#[derive(Debug, Clone)]
+struct PackedColumn {
+    /// Scratch list name, for example `bullets.x`.
+    scratch: String,
+    /// Heddle field identifier.
+    field: String,
+    /// Heddle field type, `f64` or `str`.
+    ty: &'static str,
+}
+
+/// A group of Scratch lists that codegen emitted for one `list<Struct>`.
+#[derive(Debug, Clone)]
+struct PackedGroup {
+    /// Scratch base name, for example `bullets`.
+    base: String,
+    /// Reconstructed struct name, for example `BulletsRow`.
+    struct_ident: String,
+    /// Columns in the order the struct declares them.
+    columns: Vec<PackedColumn>,
+}
+
 /// Decompiles `.sb3` bytes.
 ///
 /// # Errors
@@ -40,16 +68,39 @@ pub fn decompile_bytes(bytes: &[u8]) -> io::Result<Decompiled> {
 /// Decompiles an already-parsed project.
 #[must_use]
 pub fn decompile_project(project: &Project) -> Decompiled {
-    let mut source = String::new();
     let mut warnings = Vec::new();
 
+    // Reconstruct struct-of-arrays collections before emitting any target: a `struct`
+    // definition is module-level and shared by every sprite that uses it.
+    let mut per_target: Vec<Vec<PackedGroup>> = Vec::with_capacity(project.targets.len());
+    let mut used = struct_name_taken(project);
     for target in &project.targets {
+        let mut groups = detect_packed(target);
+        assign_struct_names(&mut groups, &mut used);
+        per_target.push(groups);
+    }
+
+    let mut source = String::new();
+    {
+        let mut ordered: Vec<&PackedGroup> = per_target.iter().flatten().collect();
+        ordered.sort_by(|left, right| left.struct_ident.cmp(&right.struct_ident));
+        for group in ordered {
+            source.push_str(&format!("struct {} {{\n", group.struct_ident));
+            for column in &group.columns {
+                source.push_str(&format!("    {}: {}\n", column.field, column.ty));
+            }
+            source.push_str("}\n\n");
+        }
+    }
+
+    for (target, groups) in project.targets.iter().zip(per_target) {
         let mut emitter = Emitter {
             target,
             out: String::new(),
             indent: 0,
             warnings: Vec::new(),
             names: build_names(target),
+            groups,
             ret_var: None,
             depth: 0,
         };
@@ -71,6 +122,8 @@ struct Emitter<'a> {
     indent: usize,
     warnings: Vec<String>,
     names: BTreeMap<String, String>,
+    /// Reconstructed struct-of-arrays collections in this target.
+    groups: Vec<PackedGroup>,
     ret_var: Option<String>,
     depth: usize,
 }
@@ -110,6 +163,10 @@ impl Emitter<'_> {
             declarations.push(format!("var {}: {ty} = {initial}", self.name(name)));
         }
         for (name, items) in self.target.lists.values() {
+            // A struct-of-arrays column is reconstructed as one field of its collection.
+            if self.packed_lookup(name).is_some() {
+                continue;
+            }
             let text = list_is_text(self.target, name) || items.iter().any(|value| !numeric(value));
             let elem = if text { "str" } else { "f64" };
             let body = items
@@ -118,6 +175,12 @@ impl Emitter<'_> {
                 .collect::<Vec<_>>()
                 .join(", ");
             declarations.push(format!("var {}: list<{elem}> = [{body}]", self.name(name)));
+        }
+        for group in 0..self.groups.len() {
+            let base = self.groups[group].base.clone();
+            let base = self.name(&base);
+            let struct_ident = self.groups[group].struct_ident.clone();
+            declarations.push(format!("var {base}: list<{struct_ident}> = []"));
         }
         let had_declarations = !declarations.is_empty();
         for declaration in declarations {
@@ -296,6 +359,30 @@ impl Emitter<'_> {
             };
             cursor = block.next.clone();
 
+            // A struct-of-arrays append is a run of one `add to list` per field, in
+            // declaration order; fuse the whole run back into `add_to(base, .{ ... })`.
+            if block.opcode == "data_addtolist" {
+                if let Some(group) = self.packed_group(&block) {
+                    if let Some((line, after)) = self.fused_add(group, &block) {
+                        self.line(&line);
+                        cursor = after;
+                        continue;
+                    }
+                }
+            }
+            // Likewise a `clear_list` on a packed collection clears every column.
+            if block.opcode == "data_deletealloflist" {
+                if let Some(group) = self.packed_group(&block) {
+                    if let Some(after) = self.fused_clear(group, &block) {
+                        let base = self.groups[group].base.clone();
+                        let base = self.name(&base);
+                        self.line(&format!("clear_list({base})"));
+                        cursor = after;
+                        continue;
+                    }
+                }
+            }
+
             // `{fn}$ret = value` is the compiler's `return`. In tail position the value
             // is the block's tail expression instead, which is how Heddle source writes it.
             if let Some(ret) = self.ret_var.clone() {
@@ -380,10 +467,18 @@ impl Emitter<'_> {
                 self.line(&format!("clear_list({list})"));
             }
             "data_replaceitemoflist" => {
-                let list = self.list_name(block);
+                let raw = self.field(block, "LIST").unwrap_or_default();
                 let index = self.zero_based(block, "INDEX");
                 let item = self.input(block, "ITEM");
-                self.line(&format!("{list}[{index}] = {item}"));
+                if let Some((group, column)) = self.packed_lookup(&raw) {
+                    let base = self.groups[group].base.clone();
+                    let base = self.name(&base);
+                    let field = self.groups[group].columns[column].field.clone();
+                    self.line(&format!("{base}[{index}].{field} = {item}"));
+                } else {
+                    let list = self.name(&raw);
+                    self.line(&format!("{list}[{index}] = {item}"));
+                }
             }
             "control_if" => {
                 let condition = self.input(block, "CONDITION");
@@ -633,13 +728,28 @@ impl Emitter<'_> {
                 format!("random({from}, {to})")
             }
             "data_itemoflist" => {
-                let list = self.list_name(&block);
+                let raw = self.field(&block, "LIST").unwrap_or_default();
                 let index = self.zero_based(&block, "INDEX");
-                format!("{list}[{index}]")
+                if let Some((group, column)) = self.packed_lookup(&raw) {
+                    let base = self.groups[group].base.clone();
+                    let base = self.name(&base);
+                    let field = self.groups[group].columns[column].field.clone();
+                    format!("{base}[{index}].{field}")
+                } else {
+                    let list = self.name(&raw);
+                    format!("{list}[{index}]")
+                }
             }
             "data_lengthoflist" => {
-                let list = self.list_name(&block);
-                format!("length({list})")
+                let raw = self.field(&block, "LIST").unwrap_or_default();
+                if let Some((group, _)) = self.packed_lookup(&raw) {
+                    let base = self.groups[group].base.clone();
+                    let base = self.name(&base);
+                    format!("length({base})")
+                } else {
+                    let list = self.name(&raw);
+                    format!("length({list})")
+                }
             }
             "data_listcontainsitem" => {
                 let list = self.list_name(&block);
@@ -744,6 +854,81 @@ impl Emitter<'_> {
         self.name(&name)
     }
 
+    /// The packed group a Scratch list name belongs to, if it is a struct column.
+    fn packed_lookup(&self, scratch: &str) -> Option<(usize, usize)> {
+        self.groups.iter().enumerate().find_map(|(group, info)| {
+            info.columns
+                .iter()
+                .position(|column| column.scratch == scratch)
+                .map(|column| (group, column))
+        })
+    }
+
+    /// The packed group referenced by a block's `LIST` field, if any.
+    fn packed_group(&self, block: &Block) -> Option<usize> {
+        let name = self.field(block, "LIST")?;
+        self.packed_lookup(&name).map(|(group, _)| group)
+    }
+
+    /// Fuses one record's run of `data_addtolist` over a group into
+    /// `add_to(base, .{ ... })`.
+    ///
+    /// Returns the source line and the block after the record, or `None` when the block
+    /// does not start a complete record (group detection guarantees this cannot happen for
+    /// a reconstructed collection).
+    fn fused_add(&mut self, group: usize, first: &Block) -> Option<(String, Option<Id>)> {
+        let columns = self.groups[group].columns.clone();
+        let width = columns.len();
+        let mut chain = vec![first.clone()];
+        let mut next = first.next.clone();
+        while chain.len() < width {
+            let id = next.clone()?;
+            let block = self.target.blocks.get(&id)?.clone();
+            if block.opcode != "data_addtolist" || self.packed_group(&block) != Some(group) {
+                return None;
+            }
+            chain.push(block.clone());
+            next = block.next.clone();
+        }
+        let mut parts = Vec::with_capacity(width);
+        for (block, column) in chain.iter().zip(&columns) {
+            if field_text(block, "LIST").as_deref() != Some(column.scratch.as_str()) {
+                return None;
+            }
+            let item = self.input(block, "ITEM");
+            parts.push(format!("{}: {item}", column.field));
+        }
+        let base = self.groups[group].base.clone();
+        let base = self.name(&base);
+        Some((format!("add_to({base}, .{{ {} }})", parts.join(", ")), next))
+    }
+
+    /// Fuses one record's run of `data_deletealloflist` over a group into
+    /// `clear_list(base)`.
+    fn fused_clear(&mut self, group: usize, first: &Block) -> Option<Option<Id>> {
+        let width = self.groups[group].columns.len();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut after = None;
+        let mut current = Some(first.clone());
+        while let Some(block) = current {
+            if block.opcode != "data_deletealloflist" || self.packed_group(&block) != Some(group) {
+                return None;
+            }
+            let name = field_text(&block, "LIST").unwrap_or_default();
+            if !seen.insert(name) {
+                return None;
+            }
+            after = block.next.clone();
+            if seen.len() == width {
+                break;
+            }
+            current = after
+                .clone()
+                .and_then(|id| self.target.blocks.get(&id).cloned());
+        }
+        (seen.len() == width).then_some(after)
+    }
+
     fn zero_based(&mut self, block: &Block, input: &str) -> String {
         let index = self.input(block, input);
         format!("({index}) - 1")
@@ -797,6 +982,294 @@ impl Emitter<'_> {
             self.warnings.push(message);
         }
     }
+}
+
+/// Groups of Scratch lists that codegen emitted for one `list<Struct>`.
+///
+/// A group is only reconstructed when the evidence is unambiguous: at least two empty
+/// lists share a `base.` prefix, every `add to list` over them appears as one complete
+/// run that appends each field once, and every `delete all` clears the whole group.
+/// Anything else stays a set of scalar lists, exactly as the decompiler treated it before.
+fn detect_packed(target: &Target) -> Vec<PackedGroup> {
+    let mut by_base: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (name, items) in target.lists.values() {
+        if !items.is_empty() {
+            continue;
+        }
+        let Some((base, field)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if base.is_empty() || field.is_empty() {
+            continue;
+        }
+        by_base
+            .entry(base.to_owned())
+            .or_default()
+            .push((name.clone(), field.to_owned()));
+    }
+
+    let mut groups = Vec::new();
+    for (base, columns) in by_base {
+        if columns.len() < 2 {
+            continue;
+        }
+        let mut fields: Vec<&str> = columns.iter().map(|(_, field)| field.as_str()).collect();
+        fields.sort_unstable();
+        fields.dedup();
+        if fields.len() != columns.len() {
+            continue; // two columns claim the same field name: ambiguous
+        }
+        let field_idents: BTreeSet<String> = fields.iter().map(|field| ident(field)).collect();
+        if field_idents.len() != columns.len() {
+            continue; // two field names sanitise to the same identifier
+        }
+        let Some(order) = add_order(target, &columns) else {
+            continue;
+        };
+        if !deletealls_complete(target, &columns) {
+            continue;
+        }
+        let by_scratch: BTreeMap<&str, &str> = columns
+            .iter()
+            .map(|(scratch, field)| (scratch.as_str(), field.as_str()))
+            .collect();
+        let columns: Vec<PackedColumn> = order
+            .iter()
+            .map(|scratch| PackedColumn {
+                scratch: scratch.clone(),
+                field: ident(by_scratch[scratch.as_str()]),
+                ty: if column_is_text(target, scratch) {
+                    "str"
+                } else {
+                    "f64"
+                },
+            })
+            .collect();
+        groups.push(PackedGroup {
+            base,
+            struct_ident: String::new(),
+            columns,
+        });
+    }
+    groups
+}
+
+/// The field order, as Scratch list names, inferred from the appends.
+///
+/// Returns `None` when the appends do not form complete, consistently ordered runs, so a
+/// group with a partial or reordered append is left flat rather than guessed at.
+fn add_order(target: &Target, columns: &[(String, String)]) -> Option<Vec<String>> {
+    let set: BTreeSet<&str> = columns
+        .iter()
+        .map(|(scratch, _)| scratch.as_str())
+        .collect();
+    let add_ids: Vec<&Id> = target
+        .blocks
+        .iter()
+        .filter(|(_, block)| {
+            block.opcode == "data_addtolist"
+                && field_text(block, "LIST").is_some_and(|name| set.contains(name.as_str()))
+        })
+        .map(|(id, _)| id)
+        .collect();
+
+    if add_ids.is_empty() {
+        // No append anywhere: fall back to name order, which is self-consistent with the
+        // declaration we emit.
+        let mut order: Vec<String> = columns.iter().map(|(scratch, _)| scratch.clone()).collect();
+        order.sort();
+        return Some(order);
+    }
+
+    let mut order: Option<Vec<String>> = None;
+    let mut covered = 0usize;
+    for id in &add_ids {
+        let block = target.blocks.get(*id)?;
+        if !is_run_start(target, block, &set) {
+            continue;
+        }
+        let mut run = Vec::new();
+        let mut cursor = Some((*id).clone());
+        while let Some(current) = cursor {
+            let Some(block) = target.blocks.get(&current) else {
+                break;
+            };
+            if block.opcode != "data_addtolist" {
+                break;
+            }
+            let Some(name) = field_text(block, "LIST") else {
+                break;
+            };
+            if !set.contains(name.as_str()) {
+                break;
+            }
+            run.push(name);
+            cursor = block.next.clone();
+        }
+        // Back-to-back appends form one long chain; chunk it back into records.
+        let width = columns.len();
+        if run.len() % width != 0 {
+            return None;
+        }
+        for chunk in run.chunks(width) {
+            let unique: BTreeSet<&str> = chunk.iter().map(String::as_str).collect();
+            if unique.len() != width {
+                return None;
+            }
+            match &order {
+                Some(first) if first.as_slice() != chunk => return None,
+                Some(_) => {}
+                None => order = Some(chunk.to_vec()),
+            }
+        }
+        covered += run.len();
+    }
+    (order.is_some() && covered == add_ids.len()).then_some(order.unwrap())
+}
+
+/// Whether a block begins a run: its parent is not another block of the same opcode over
+/// the same columns.
+fn is_run_start(target: &Target, block: &Block, set: &BTreeSet<&str>) -> bool {
+    match block
+        .parent
+        .as_ref()
+        .and_then(|parent| target.blocks.get(parent))
+    {
+        None => true,
+        Some(parent) => {
+            parent.opcode != block.opcode
+                || !field_text(parent, "LIST").is_some_and(|name| set.contains(name.as_str()))
+        }
+    }
+}
+
+/// Whether every `delete all` over the group clears the whole group, as a `clear_list` on
+/// a packed collection does.
+fn deletealls_complete(target: &Target, columns: &[(String, String)]) -> bool {
+    let set: BTreeSet<&str> = columns
+        .iter()
+        .map(|(scratch, _)| scratch.as_str())
+        .collect();
+    let clear_ids: Vec<&Id> = target
+        .blocks
+        .iter()
+        .filter(|(_, block)| {
+            block.opcode == "data_deletealloflist"
+                && field_text(block, "LIST").is_some_and(|name| set.contains(name.as_str()))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if clear_ids.is_empty() {
+        return true;
+    }
+    let mut covered = 0usize;
+    for id in &clear_ids {
+        let Some(block) = target.blocks.get(*id) else {
+            return false;
+        };
+        if !is_run_start(target, block, &set) {
+            continue;
+        }
+        let mut run = Vec::new();
+        let mut cursor = Some((*id).clone());
+        while let Some(current) = cursor {
+            let Some(block) = target.blocks.get(&current) else {
+                break;
+            };
+            if block.opcode != "data_deletealloflist" {
+                break;
+            }
+            let Some(name) = field_text(block, "LIST") else {
+                break;
+            };
+            if !set.contains(name.as_str()) {
+                break;
+            }
+            run.push(name);
+            cursor = block.next.clone();
+        }
+        let width = columns.len();
+        if run.len() % width != 0 {
+            return false;
+        }
+        for chunk in run.chunks(width) {
+            let unique: BTreeSet<&str> = chunk.iter().map(String::as_str).collect();
+            if unique.len() != width {
+                return false;
+            }
+        }
+        covered += run.len();
+    }
+    covered == clear_ids.len()
+}
+
+/// Whether any value stored in a column is text.
+fn column_is_text(target: &Target, name: &str) -> bool {
+    target.blocks.values().any(|block| {
+        field_text(block, "LIST").as_deref() == Some(name)
+            && block
+                .inputs
+                .get("ITEM")
+                .is_some_and(|value| value_is_text(target, value, 3))
+    })
+}
+
+/// Identifiers already taken in the generated source's type namespace.
+fn struct_name_taken(project: &Project) -> BTreeSet<String> {
+    let mut used = BTreeSet::new();
+    used.insert("stage".to_owned());
+    for target in &project.targets {
+        used.insert(ident(&target.name));
+        for (name, _) in target.variables.values() {
+            used.insert(ident(name));
+        }
+        for (name, _) in target.lists.values() {
+            used.insert(ident(name));
+            if let Some((base, _)) = name.rsplit_once('.') {
+                used.insert(ident(base));
+            }
+        }
+    }
+    used
+}
+
+/// Gives each group a unique, deterministic struct name derived from its base list.
+fn assign_struct_names(groups: &mut [PackedGroup], used: &mut BTreeSet<String>) {
+    for group in groups.iter_mut() {
+        let base = format!("{}Row", pascal(&group.base));
+        let mut candidate = base.clone();
+        let mut suffix = 2;
+        while used.contains(&candidate) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        used.insert(candidate.clone());
+        group.struct_ident = candidate;
+    }
+}
+
+/// A Scratch base name as a PascalCase type name.
+fn pascal(name: &str) -> String {
+    let mut out = String::new();
+    let mut upper = true;
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() || character == '_' {
+            if upper && character.is_ascii_alphabetic() {
+                out.push(character.to_ascii_uppercase());
+            } else {
+                out.push(character);
+            }
+            upper = false;
+        } else {
+            upper = true;
+        }
+    }
+    if out.is_empty() {
+        out.push_str("Row");
+    } else if out.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
 }
 
 fn build_names(target: &Target) -> BTreeMap<String, String> {
@@ -1062,5 +1535,136 @@ mod tests {
         assert_eq!(ident("2fast"), "_2fast");
         assert_eq!(ident("if"), "if_");
         assert_eq!(ident("name with spaces"), "name_with_spaces");
+    }
+
+    fn packed_project(complete: bool) -> Project {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .lists
+            .insert("l1".to_owned(), ("bullets.x".to_owned(), Vec::new()));
+        sprite
+            .lists
+            .insert("l2".to_owned(), ("bullets.y".to_owned(), Vec::new()));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+
+        let mut add_x = Block::new("data_addtolist");
+        add_x
+            .fields
+            .insert("LIST".to_owned(), json!(["bullets.x", "l1"]));
+        add_x.inputs.insert("ITEM".to_owned(), input::number(1.0));
+        add_x.parent = Some("h".to_owned());
+
+        let mut add_y = Block::new("data_addtolist");
+        add_y
+            .fields
+            .insert("LIST".to_owned(), json!(["bullets.y", "l2"]));
+        add_y.inputs.insert("ITEM".to_owned(), input::number(2.0));
+        add_y.parent = Some("ax".to_owned());
+
+        let mut add_x2 = Block::new("data_addtolist");
+        add_x2
+            .fields
+            .insert("LIST".to_owned(), json!(["bullets.x", "l1"]));
+        add_x2.inputs.insert("ITEM".to_owned(), input::number(3.0));
+        add_x2.parent = Some("ay".to_owned());
+
+        let mut add_y2 = Block::new("data_addtolist");
+        add_y2
+            .fields
+            .insert("LIST".to_owned(), json!(["bullets.y", "l2"]));
+        add_y2.inputs.insert("ITEM".to_owned(), input::number(4.0));
+        add_y2.parent = Some("ax2".to_owned());
+
+        let mut item = Block::new("data_itemoflist");
+        item.fields
+            .insert("LIST".to_owned(), json!(["bullets.x", "l1"]));
+        item.inputs.insert("INDEX".to_owned(), input::number(1.0));
+
+        let mut length = Block::new("data_lengthoflist");
+        length
+            .fields
+            .insert("LIST".to_owned(), json!(["bullets.x", "l1"]));
+
+        let mut say_item = Block::new("looks_say");
+        say_item
+            .inputs
+            .insert("MESSAGE".to_owned(), json!([3, "read"]));
+        let mut say_len = Block::new("looks_say");
+        say_len
+            .inputs
+            .insert("MESSAGE".to_owned(), json!([3, "size"]));
+
+        hat.next = Some("ax".to_owned());
+        if complete {
+            add_x.next = Some("ay".to_owned());
+            add_y.next = Some("ax2".to_owned());
+            add_x2.next = Some("ay2".to_owned());
+            add_y2.next = Some("si".to_owned());
+            say_item.parent = Some("ay2".to_owned());
+        } else {
+            add_x.next = Some("si".to_owned());
+            say_item.parent = Some("ax".to_owned());
+        }
+        say_item.next = Some("sl".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("ax".to_owned(), add_x);
+        sprite.blocks.insert("si".to_owned(), say_item);
+        sprite.blocks.insert("sl".to_owned(), say_len);
+        sprite.blocks.insert("read".to_owned(), item);
+        sprite.blocks.insert("size".to_owned(), length);
+        if complete {
+            sprite.blocks.insert("ay".to_owned(), add_y);
+            sprite.blocks.insert("ax2".to_owned(), add_x2);
+            sprite.blocks.insert("ay2".to_owned(), add_y2);
+        }
+
+        Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        }
+    }
+
+    #[test]
+    fn reconstructs_a_packed_struct_list() {
+        let decompiled = decompile_project(&packed_project(true));
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(source.contains("struct BulletsRow {"), "{source}");
+        assert!(source.contains("    x: f64"), "{source}");
+        assert!(source.contains("    y: f64"), "{source}");
+        assert!(
+            source.contains("var bullets: list<BulletsRow> = []"),
+            "{source}"
+        );
+        assert!(
+            source.contains("add_to(bullets, .{ x: 1, y: 2 })"),
+            "{source}"
+        );
+        assert!(
+            source.contains("add_to(bullets, .{ x: 3, y: 4 })"),
+            "back-to-back appends must chunk into separate records: {source}"
+        );
+        assert!(source.contains("bullets[(1) - 1].x"), "{source}");
+        assert!(source.contains("length(bullets)"), "{source}");
+        assert!(
+            !source.contains("bullets_x"),
+            "columns must not flatten: {source}"
+        );
+
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn a_partial_append_stays_a_scalar_list() {
+        let decompiled = decompile_project(&packed_project(false));
+        let source = &decompiled.source;
+        assert!(!source.contains("struct"), "{source}");
+        assert!(source.contains("var bullets_x: list<f64> = []"), "{source}");
+        assert!(source.contains("var bullets_y: list<f64> = []"), "{source}");
+        assert!(source.contains("add_to(bullets_x, 1)"), "{source}");
     }
 }

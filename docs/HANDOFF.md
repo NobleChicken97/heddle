@@ -29,7 +29,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 151 tests: 42 syntax, 28 hir, 45 codegen, 9 cli, 13 sb3, 7 vmt, 7 driver.
+- 154 tests: 42 syntax, 28 hir, 46 codegen, 9 cli, 15 sb3, 7 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -57,6 +57,21 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **Decompiler round 2: struct-of-arrays comes back as a struct.** A packed
+  `list<Struct>` used to decompile to flattened columns (`var bullets_x: list<f64>`,
+  `add_to(bullets_x, 1)`, `bullets_x[i]`). The decompiler now detects a group of empty
+  `base.field` columns whose appends form complete records (each record appends every
+  field once, in a consistent order) and whose clears cover the whole group, then emits a
+  `struct`, a `list<Struct>` declaration, `add_to(base, .{ ... })`, `base[i].field` reads
+  and writes, and `length(base)`. Consecutive `data_addtolist` blocks are chunked back into
+  separate records, so two back-to-back `add_to` calls stay two statements; a partial or
+  reordered append leaves the columns flat, exactly as before. Struct names are derived
+  deterministically from the base list (`bullets` -> `BulletsRow`) and deduplicated.
+  `examples/particles.hd` now round-trips with its structure intact and still diffs
+  identically in the VM; unit tests cover both the reconstructed and the
+  conservative-fallback paths, and a codegen test asserts `build -> decompile -> build`
+  keeps `bullets.x` / `bullets.y` packed.
 
 - **`heddle test`: declared order and per-test step budgets.** Every test used to be its own
   green-flag script, so they all started in the same step. Now the stage emits one flag hat
@@ -158,9 +173,7 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
    needed because scratch-vm gives every stack frame its parent's `warpMode`
    (`src/engine/thread.js:247`), so a non-warp callee called from a warp caller already runs
    warped. Revisit when MIR makes `return` an explicit edge.
-3. Decompiler round 2: preserve struct-of-arrays structure instead of flattening to scalar
-   lists; block-level `heddle diff` already exists.
-4. The name in `heddle_test_current` is exact for a synchronous test (the documented
+3. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
    asynchronous tests become supported.
@@ -173,6 +186,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   `expected str, found f64`. The per-example round-trips are green and CI covers only those.
   Not caused by the ordered-test work (normal builds are untouched by it); worth a look
   before decompiling a merged project.
+- Decompiler: a packed group needs at least two field columns to be recognised, and field
+  types are inferred only as `f64` or `str`; a one-field struct list or a bool field comes
+  back flat or numeric. A group whose appends are partial or reordered also stays flat.
 - Hoisting deferred (see above); no dead-variable elimination.
 - `heddle test`: tests live inside a sprite/stage and run one after another in declared
   order. A budget is a share of the run, not a hard per-test cap: the VM exposes one step
