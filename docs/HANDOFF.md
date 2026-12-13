@@ -226,17 +226,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Loop-invariant hoisting: deferred to MIR.** A design review of the direct-CST emitter
+1. **`heddle-ir` bootstrap.** The crate is still a doc-comment stub. Define an explicit
+   block-graph IR independent of `serde_json` — `Block`, `ValueRef`, `Script`, `TargetIr`,
+   `ProjectIr` — with `from_project(&heddle_sb3::Project)` and `to_project()`, plus tests
+   that round-trip every example and the aggregate. No codegen change yet: this is the
+   substrate the hoisting pass needs (a def-use graph over blocks, not CST text).
+2. **Loop-invariant hoisting: deferred to MIR.** A design review of the direct-CST emitter
    found a two-phase identity problem (names must be analysed before scopes exist, ids
    substituted after) and a blunt purity rule that would reject most real loops. A narrow
    v1 is possible, but a silent miscompile is the wrong trade before `heddle-ir` has a
    def-use graph. Record an ADR when it lands.
-2. **The inliner consuming `Effects`: retired, with reasons in ADR-0005.** `return` is not a
-   caller-visible effect (it stops the callee's own script), so `Effects` has no field for it
-   and adding one would have to be excluded from the fixpoint merge; and `yields` is not
-   needed because scratch-vm gives every stack frame its parent's `warpMode`
-   (`src/engine/thread.js:247`), so a non-warp callee called from a warp caller already runs
-   warped. Revisit when MIR makes `return` an explicit edge.
 3. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
@@ -253,7 +252,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Decompiler: a packed group needs at least two field columns to be recognised, and field
   types are inferred only as `f64` or `str`; a one-field struct list or a bool field comes
   back flat or numeric. A group whose appends are partial or reordered also stays flat.
-- Hoisting deferred (see above); no dead-variable elimination.
+- Hoisting deferred (see above); no dead-variable elimination. Dead-variable elimination was
+  attempted and reverted: "unreferenced by a block" is not "dead", because a test runner or
+  an external tool reads state from the trace, and a declared-but-unused variable can be
+  intentional. Prune only when a manifest marks an entry private.
 - `heddle test`: tests live inside a sprite/stage and run one after another in declared
   order. A budget is a share of the run, not a hard per-test cap: the VM exposes one step
   counter for the whole project, so a test that overruns its share can use the steps the
