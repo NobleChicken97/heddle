@@ -49,10 +49,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49056905840](https://github.com/NobleChicken97/heddle/actions/runs/49056905840)
-  on `f739759`, 8/8: the new "source-level tests pass in the real VM, in order, on their
-  declared budgets" step (ordered chain, summed budgets, `--steps` scaling), the helper
-  attribution step, the optimiser differential and all eight decompile round-trips.
+- Latest green run: [49064607194](https://github.com/NobleChicken97/heddle/actions/runs/49064607194)
+  on `40c834b`, 8/8: the decompiler now rebuilds struct-of-arrays collections, so the
+  eight-example `build -> decompile -> build` differential runs through the reconstructed
+  `struct` / `list<Struct>` / field-access path instead of flattened columns.
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
