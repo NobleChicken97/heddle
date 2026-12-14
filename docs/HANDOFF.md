@@ -75,9 +75,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49308385814](https://github.com/NobleChicken97/heddle/actions/runs/49308385814)
-  on `8710eaf`, 8/8, including MSRV 1.85 and the new e2e step
-  `the source map names blocks the project has`.
+- Latest green run: [49314035015](https://github.com/NobleChicken97/heddle/actions/runs/49314035015)
+  on `5f73e52` (the emission slice plus its fixture-format and CI-count follow-ups): 8/8,
+  including MSRV 1.85, macOS, Windows and the real-VM e2e job.
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
@@ -96,6 +96,17 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   `variable_id(target, "__heddle_hoist_{n}")`. Both are now indistinguishable from emitted
   ids, which is what the emission slice needs. ADR-0011.
 
+- **Emission builds the IR.** `heddle-codegen` now constructs `heddle_ir` blocks, `ValueRef`s
+  and `Field`s directly — the input helpers produce typed values, not JSON arrays — and
+  `Output` carries a `ProjectIr` plus the assets. The CLI hands that graph to
+  `heddle_opt::run` and assembles `Sb3` only at the write boundary, so a build no longer
+  converts `Sb3 -> IR` on the way in and the "not representable" fallback is gone. The
+  example build's `.sb3` and map are byte-identical to `8710eaf`, which is the proof the
+  move changed no output. Typed fields exposed two wrong encodings: list initialisers and
+  `xs[i] += v` named the list in `inputs.LIST` (Scratch reads `fields.LIST`), which crashes
+  the VM; both are fixed, with a codegen shape test and a real-VM test in
+  `tests/fixtures/pass/kit.hd`. ADR-0013.
+
 - **The IR is the build path.** `heddle build` used to hand codegen's `Sb3` straight to the
   writer, and the hoisting pass converted to `ProjectIr` and back only when it changed
   something — so the IR was a detour, and a second pass would have bolted on its own round
@@ -104,13 +115,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   one seam. Pass selection lives in `heddle_opt::Passes` and the fixed order in
   `heddle_opt::run`, so adding a pass is a field and a call, not another conversion. An
   empty pipeline is an identity, and a unit test asserts that on a real compiled project
-  (`a_plain_build_round_trips_through_the_ir_unchanged`), with three pipeline tests in
-  `heddle-opt` for identity, gating and "nothing to do". A project the IR cannot represent
-  is emitted exactly as codegen made it with a warning, not a failed build; nothing in the
-  corpus reaches that branch. CI diffs a plain build of `examples/hello.hd` against a
-  pass-enabled one (`heddle diff` plus a VM differential): no structural differences, same
-  trace. ADR-0010. The emitter still allocates block ids and the source map — moving
-  emission into the IR is the next slice.
+  (`the_empty_pipeline_changes_nothing`), with three pipeline tests in `heddle-opt` for
+  identity, gating and "nothing to do". A project the IR cannot represent is emitted exactly
+  as codegen made it with a warning, not a failed build; nothing in the corpus reaches that
+  branch. CI diffs a plain build of `examples/hello.hd` against a pass-enabled one
+  (`heddle diff` plus a VM differential): no structural differences, same trace. ADR-0010;
+  the emitter's conversion was removed by ADR-0013.
 
 - **The operator cost table is measured, and hoisting is gated by it.** `heddle-opt::cost`
   prices an opcode in units of one `operator_add`, and `heddle bench --calibrate` is how the
