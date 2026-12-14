@@ -63,10 +63,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49119355357](https://github.com/NobleChicken97/heddle/actions/runs/49119355357)
-  on `b1b5b3d`, 8/8: `heddle test --json`/`--filter` is parsed by a new CI step (a passing
-  report, a filtered report at 240 steps, a failing report, and an unmatched filter that must
-  exit non-zero), alongside the decompiler round-trip for the examples and the aggregate.
+- Latest green run: [49277149121](https://github.com/NobleChicken97/heddle/actions/runs/49277149121)
+  on `9a25997`, 8/8, including MSRV 1.85 and the new e2e step
+  `the IR round-trips every example and the aggregate`.
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
