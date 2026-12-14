@@ -16,6 +16,7 @@ Status: accepted 2026-12-12. Phase: M3 in progress.
 | M5 optimizer, step 2 | done | inlines unit, non-warp, non-recursive procedures with no `return`, then prunes uncalled definitions and their prototypes; see ADR-0005 |
 | M5 IR substrate | done | `heddle-ir` models one `project.json` as an id-addressed block graph with typed inputs, fields, literals and script roots, and no pass signature names a `serde_json` type; every example (optimised and `--no-opt`) plus the aggregate converts to the IR and back to an equal project; reads are fallible with a diagnostic per unmodelled encoding, writes are total; see ADR-0006 |
 | M4 run bridge | done | `heddle run` executes a project headlessly through `heddle-vmt` (Node bridge) and prints variables, lists and position; `--json` emits the trace; CLI equivalent of the probe |
+| M5 hoisting | done, opt-in | `heddle-opt::hoist` on the IR; `--hoist` enables it. Why not default: one block per read makes the project larger, and the cost model is not calibrated yet. ADR-0007 |
 | M4 source tests | done | `test "name" { assert(...) }` blocks compile to scripts the runner starts in declared order; `heddle test` builds only the tests and reads `heddle_tests_run` / `heddle_tests_failed` back from the VM trace; a passing fixture is green and a failing one exits non-zero in CI |
 | M4 test helpers | done | `assert*` is valid inside a function a test calls: the failure names the running test through the `heddle_test_current` stage variable, and `heddle test` refuses to go green when a recorded failure names no test (fixtures and a CI step cover both) |
 | M4 ordered tests | done | one stage green-flag script starts a broadcast chain, so tests run one after another in declared order instead of all starting in the same step; a test may declare `steps N`, which the runner sums into the run length; `tests/fixtures/pass/order.hd` passes only when the order holds, and CI asserts the run is longer than one default allowance and that `--steps` scales with the test count |
@@ -150,3 +151,4 @@ Read `scratch-vm` source and confirm before encoding as fact:
 - [ADR-0003](adr/0003-block-graph-ir.md) — MIR is a block graph, not SSA
 - [ADR-0004](adr/0004-windows-toolchain.md) - Windows toolchain: GNU target, portable mingw-w64
 - [ADR-0005](adr/0005-inlining.md) - inline and prune procedures
+- [ADR-0007](adr/0007-hoisting-opt-in.md) - loop-invariant hoisting is opt-in

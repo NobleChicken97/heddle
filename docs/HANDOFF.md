@@ -37,8 +37,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 184 tests: 42 syntax, 30 hir, 49 codegen, 2 codegen IR round-trip, 17 ir, 13 cli, 17 sb3,
-  7 vmt, 7 driver.
+- 188 tests: 42 syntax, 30 hir, 49 codegen, 2 codegen IR round-trip, 17 ir, 3 opt, 13 cli,
+  17 sb3, 7 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -70,6 +70,20 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **Loop-invariant hoisting on the IR (opt-in).** `heddle-opt::hoist` moves a pure
+  arithmetic expression whose operands cannot change out of `repeat`/`forever`/
+  `repeat_until`: it becomes the `VALUE` of a new store before the loop, and every use
+  becomes a `data_variable` read (one fresh read per use, never a shared reporter). Loops
+  containing calls, waits, broadcasts, clones or stops are skipped, and a variable assigned
+  anywhere in the body disqualifies every expression that reads it. Enabled with
+  `heddle build --hoist`; `examples/hoist.hd` asserts `total = 24` in the VM and diffs
+  identically against `--no-opt` for 30 steps. ADR-0007 explains why it is not default: one
+  block per read means the project grows, and the cost model is not calibrated.
+- **Sprite variable initialisers are stored.** `var radius: f64 = 2.0` used to compile to a
+  variable whose `project.json` value was always `0`, because initialisers were treated as
+  if a script would set them. Literal initialisers are now written into the variable map;
+  the hoisting example caught it (`total` stayed 0 at runtime).
 
 - **`heddle-ir` is a real MIR.** The crate was a doc-comment stub; it now owns `ProjectIr`,
   `TargetIr`, `Block`, `Script`, `ValueRef`, `Literal`, `Field` and `Value`, and the two
@@ -254,22 +268,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Loop-invariant hoisting on the IR.** The reason it was deferred is gone: there is now
-   a def-use substrate, and `to_project` is exact. Wire a pass as
-   `build -> Sb3 -> ProjectIr -> pass -> to_project`, land it as `heddle-opt::hoist`, and
-   keep `--no-opt` as the differential baseline. Start with a narrow rule that is provably
-   safe from the graph plus `Effects`: a `pure` reporter whose inputs are all invariant
-   (a literal, or a variable no block inside the loop assigns) is hoisted to a
-   `data_setvariableto` in front of the loop, once per hoisted value, and its uses become
-   `data_variable` reads. Do not hoist across a `yield`/`volatile`/`spawn`. Prove it three
-   ways in one slice: block count down on the example corpus (`heddle bench`), VM traces
-   equal with `tools/vm-probe/diff.js`, and a test that fails when the pass is disabled.
-   Record an ADR with the rule as written.
+1. **Cost model and a measured benchmark.** Hoisting is correct but opt-in because the size
+   and speed trade is unmeasured. Build a benchmark that reports, per example: block count,
+   operator executions (from a VM instruction trace or an instrumented build), and wall
+   clock over N steps. Calibrate an operator cost table from those runs, then decide
+   whether hoisting is default-on and which expressions are worth moving.
 2. **Wire the IR toward the emitter.** Codegen still emits `heddle_sb3` values directly. The
-   pass above only needs the `Sb3 -> IR -> Sb3` seam; moving emission into `ProjectIr`
-   proper (so ids and the source map are allocated by the IR) is a separate slice and not a
-   prerequisite. Note it now so a future reader does not assume the emitter already goes
-   through the IR.
+   hoisting pass only needed the `Sb3 -> IR -> Sb3` seam; moving emission into `ProjectIr`
+   proper (so ids and the source map are allocated by the IR) is a separate slice.
 3. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
