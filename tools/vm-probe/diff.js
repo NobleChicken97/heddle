@@ -8,6 +8,7 @@
 // Anything that differs is either a wrong fold or an order-of-evaluation bug.
 
 const fs = require('fs');
+const JSZip = require('jszip');
 const VirtualMachine = require('scratch-vm');
 const ScratchStorage = require('scratch-storage').ScratchStorage;
 
@@ -23,16 +24,6 @@ for (let i = 0; i < args.length; i += 1) {
 }
 const steps = numberOption('--steps', 60);
 const normalise = args.includes('--normalise');
-
-// `wait` reads the wall clock. Advance a fake clock by one frame per step so both builds
-// see identical time; `vm.start()` is deliberately not used, because its interval competes
-// with the manual stepping loop.
-let clock = 0;
-Date.now = () => clock;
-if (global.performance && typeof global.performance.now === 'function') {
-  global.performance.now = () => clock;
-}
-const frameMs = 1000 / 30;
 
 const ignore = new Set(
   (option('--ignore') || '')
@@ -57,10 +48,27 @@ function numberOption(flag, fallback) {
 }
 
 async function open(file) {
-  clock = 0;
+  const zip = await JSZip.loadAsync(fs.readFileSync(file));
+  const project = JSON.parse(await zip.file('project.json').async('string'));
+  // `wait` reads the wall clock, which makes two sequentially-run VMs disagree on a loaded
+  // machine. Turn every wait into a zero-duration yield (one frame) so the number of
+  // iterations is a function of the step count, not the runner. The rewrite is identical
+  // for both projects, so the comparison stays fair.
+  for (const target of project.targets ?? []) {
+    for (const block of Object.values(target.blocks ?? {})) {
+      if (block.opcode === 'control_wait') {
+        block.inputs.DURATION = [1, [4, '0']];
+      }
+    }
+  }
+  zip.file('project.json', JSON.stringify(project));
+
   const vm = new VirtualMachine();
   vm.attachStorage(new ScratchStorage());
-  await vm.loadProject(fs.readFileSync(file));
+  await vm.loadProject(await zip.generateAsync({ type: 'nodebuffer' }));
+  // `start()` installs the runtime state the manual `_step` loop expects; without it the
+  // green-flag threads never advance and the comparison is vacuously equal.
+  vm.start();
   return vm;
 }
 
@@ -70,7 +78,6 @@ async function runPair(leftFile, rightFile) {
   left.greenFlag();
   right.greenFlag();
   for (let i = 0; i < steps; i += 1) {
-    clock += frameMs;
     left.runtime._step();
     right.runtime._step();
   }

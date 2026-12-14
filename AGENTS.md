@@ -211,6 +211,9 @@ Watch for, beyond pass/fail:
 - **`scratch-vm` headless.** Warnings about a missing rendering module are expected. The
   Node process must call `process.exit()` or the VM's interval keeps it alive. Do not pipe
   a long-running node process through `Select-Object -Last`; output buffers until exit.
+- **Differential harness.** `diff.js` must call `vm.start()`: without it the green-flag
+  threads never advance and every comparison is vacuously equal. It rewrites `control_wait`
+  durations to zero so the same step count reaches the same iteration on any machine.
 - **Probe lookups.** Lists live in `target.variables` with `variable.type === 'list'`;
   there is no `target.lists` collection.
 - **Zip determinism.** `DateTime::default_for_write` is required; the default timestamp is

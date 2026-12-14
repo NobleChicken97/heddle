@@ -71,6 +71,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **The differential harness was comparing nothing.** Removing `vm.start()` to make the
+  clock deterministic also stopped the green-flag threads from advancing, so every diff
+  compared initial state and passed unless two builds had different initial values. The
+  first sprite-initialiser change exposed it (`label: 0 != ""`). The harness now starts the
+  VM and rewrites `control_wait` durations to zero, so step counts are deterministic and
+  the programs actually run. This is why the previous green differentials could not be
+  trusted; they are re-run and green now.
+
 - **Loop-invariant hoisting on the IR (opt-in).** `heddle-opt::hoist` moves a pure
   arithmetic expression whose operands cannot change out of `repeat`/`forever`/
   `repeat_until`: it becomes the `VALUE` of a new store before the loop, and every use
