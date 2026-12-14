@@ -30,6 +30,9 @@ pub const DEFAULT_STEPS: u32 = 60;
 /// The harness script this crate runs, inside [`harness_dir`].
 const HARNESS: &str = "run.js";
 
+/// The execution-count harness, alongside [`HARNESS`].
+const BENCH: &str = "bench.js";
+
 /// Observable state of one target after a run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TargetTrace {
@@ -64,6 +67,58 @@ impl Trace {
     /// # Errors
     ///
     /// Returns [`VmtError::Encode`] if the trace cannot be written as JSON.
+    pub fn to_json(&self) -> Result<String, VmtError> {
+        serde_json::to_string_pretty(self).map_err(|source| VmtError::Encode { source })
+    }
+}
+
+/// What one benchmark run observed: how much work the VM did, and how long it took.
+///
+/// Counts are exact for a program whose loops terminate, because every iteration runs
+/// exactly once regardless of how the scheduler splits them across steps. For a program
+/// that never finishes, the counts depend on how many iterations fit in the steps asked
+/// for, so treat them as a profile of that many steps rather than a fixed total.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BenchTrace {
+    /// Runtime steps actually driven.
+    #[serde(default)]
+    pub steps: u32,
+    /// Wall-clock milliseconds spent driving those steps.
+    #[serde(default)]
+    pub elapsed_ms: f64,
+    /// Every block operation executed, summed across opcodes.
+    #[serde(default)]
+    pub executed_blocks: u64,
+    /// Executions per opcode, for example `operator_multiply`.
+    #[serde(default)]
+    pub operators: BTreeMap<String, u64>,
+    /// Scheduler events per name, for example `Sequencer.stepThread`.
+    #[serde(default)]
+    pub increments: BTreeMap<String, u64>,
+}
+
+impl BenchTrace {
+    /// How many times a single opcode executed.
+    #[must_use]
+    pub fn opcode_executions(&self, opcode: &str) -> u64 {
+        self.operators.get(opcode).copied().unwrap_or(0)
+    }
+
+    /// Total executions of every opcode that starts with `prefix`.
+    #[must_use]
+    pub fn executions_matching(&self, prefix: &str) -> u64 {
+        self.operators
+            .iter()
+            .filter(|(opcode, _)| opcode.starts_with(prefix))
+            .map(|(_, count)| count)
+            .sum()
+    }
+
+    /// Encodes the benchmark as JSON, the same shape [`bench`] parses back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmtError::Encode`] if the benchmark cannot be written as JSON.
     pub fn to_json(&self) -> Result<String, VmtError> {
         serde_json::to_string_pretty(self).map_err(|source| VmtError::Encode { source })
     }
@@ -179,6 +234,37 @@ pub fn run(project: &[u8], steps: u32) -> Result<Trace, VmtError> {
 ///
 /// Split out so the resolution logic can be tested on any machine, with or without Node.
 fn run_in(harness: &Path, project: &[u8], steps: u32) -> Result<Trace, VmtError> {
+    let stdout = run_script(harness, HARNESS, project, steps)?;
+    serde_json::from_str(stdout.trim()).map_err(|source| VmtError::Json { stdout, source })
+}
+
+/// Runs `project` for `steps` runtime steps and reports how much work the VM did.
+///
+/// `steps == 0` drives until every thread finishes (the harness caps the wait), which is
+/// the only mode whose counts are deterministic: a terminating program runs each of its
+/// iterations exactly once no matter how the scheduler splits them across steps.
+///
+/// # Errors
+///
+/// Returns [`VmtError`] on the same conditions as [`run`].
+pub fn bench(project: &[u8], steps: u32) -> Result<BenchTrace, VmtError> {
+    let harness = harness_dir()?;
+    bench_in(&harness, project, steps)
+}
+
+/// Runs a benchmark against a specific harness directory.
+fn bench_in(harness: &Path, project: &[u8], steps: u32) -> Result<BenchTrace, VmtError> {
+    let stdout = run_script(harness, BENCH, project, steps)?;
+    serde_json::from_str(stdout.trim()).map_err(|source| VmtError::Json { stdout, source })
+}
+
+/// Writes `project` to a scratch file, runs one harness script over it, and returns stdout.
+fn run_script(
+    harness: &Path,
+    script: &str,
+    project: &[u8],
+    steps: u32,
+) -> Result<String, VmtError> {
     let path = scratch_path();
     fs::write(&path, project).map_err(|source| VmtError::Temporary {
         path: path.clone(),
@@ -186,7 +272,7 @@ fn run_in(harness: &Path, project: &[u8], steps: u32) -> Result<Trace, VmtError>
     })?;
 
     let output = Command::new("node")
-        .arg(harness.join(HARNESS))
+        .arg(harness.join(script))
         .arg(&path)
         .arg(steps.to_string())
         .output();
@@ -205,7 +291,7 @@ fn run_in(harness: &Path, project: &[u8], steps: u32) -> Result<Trace, VmtError>
         });
     }
 
-    serde_json::from_str(stdout.trim()).map_err(|source| VmtError::Json { stdout, source })
+    Ok(stdout)
 }
 
 /// Directory holding the Node harness.
@@ -344,6 +430,46 @@ mod tests {
         // The repository ships tools/vm-probe/run.js, so resolution must succeed here.
         let directory = resolve_harness(None).expect("workspace harness resolves");
         assert!(directory.join(HARNESS).is_file());
+        assert!(directory.join(BENCH).is_file());
+    }
+
+    #[test]
+    fn parses_benchmark_output() {
+        let sample = r#"{
+            "steps": 30,
+            "elapsed_ms": 0.8,
+            "executed_blocks": 26,
+            "operators": { "operator_multiply": 1, "operator_add": 4, "data_variable": 10 },
+            "increments": { "Sequencer.stepThread": 5 }
+        }"#;
+        let bench: BenchTrace = serde_json::from_str(sample).expect("sample benchmark parses");
+
+        assert_eq!(bench.steps, 30);
+        assert_eq!(bench.executed_blocks, 26);
+        assert_eq!(bench.opcode_executions("operator_multiply"), 1);
+        assert_eq!(bench.executions_matching("operator_"), 5);
+        assert_eq!(bench.increments.get("Sequencer.stepThread"), Some(&5));
+    }
+
+    #[test]
+    fn a_benchmark_with_no_space_left_is_rejected() {
+        // A harness that printed nothing must be an error, not an empty benchmark.
+        assert!(serde_json::from_str::<BenchTrace>("").is_err());
+    }
+
+    #[test]
+    fn bench_reports_the_same_harness_error_as_run() {
+        let error = bench_in(Path::new("heddle-no-such-harness"), &[], 1)
+            .expect_err("a missing harness must be an error");
+        // The spawn fails before the directory is consulted, so this is a Node error rather
+        // than a parse; either way it must not be a silent empty benchmark.
+        assert!(
+            matches!(
+                error,
+                VmtError::NodeMissing { .. } | VmtError::NodeFailed { .. }
+            ),
+            "{error}"
+        );
     }
 
     #[test]

@@ -20,7 +20,9 @@ and every build is byte-for-byte reproducible.
 > with zero-based indexing, string joins and letter access, value-returning functions,
 > and a source map beside every build. The emitter also folds constants, applies algebraic
 > identities, removes constant branches, inlines small procedures and drops definitions
-> nothing calls; `heddle bench` reports the block reduction. `heddle check --effects` prints
+> nothing calls; `heddle bench` reports the block reduction, and `heddle bench --vm` runs
+> both builds in the real VM and reports executed operations by opcode plus wall-clock
+> time, so a size-versus-speed trade is measured, not assumed. `heddle check --effects` prints
 > each function's inferred effects (`pure / yield / mutate / volatile / spawn`). `heddle
 > decompile` turns an `.sb3` back into Heddle source, including procedures, return values and struct-of-arrays collections
 > (a packed `list<Struct>` comes back as a struct, not flattened columns), and every example, plus the

@@ -222,6 +222,26 @@ jobs:
           node tools/vm-probe/probe.js dist/hoist.sb3 --sprite Hoister --expect-var total=24
           node tools/vm-probe/diff.js dist/hoist.sb3 dist/hoist-raw.sb3 --steps 30
 
+      - name: hoisting trades block count for fewer executed operators
+        run: |
+          cargo run -q -p heddle-cli -- bench examples/hoist.hd --vm --steps 30 --json > dist/bench.json
+          node -e '
+            const [b] = require("./dist/bench.json");
+            if (b.hoisted !== 1) throw new Error(JSON.stringify(b));
+            if (!(b.blocks > b.raw_blocks)) {
+              throw new Error("hoisting must grow the block count: " + JSON.stringify(b));
+            }
+            if (!b.optimised || !b.raw) throw new Error("missing measurements: " + JSON.stringify(b));
+            if (!(b.optimised.executed_blocks < b.raw.executed_blocks)) {
+              throw new Error("hoisting must execute fewer blocks: " + JSON.stringify(b));
+            }
+            const om = b.optimised.operators.operator_multiply || 0;
+            const rm = b.raw.operators.operator_multiply || 0;
+            if (!(om < rm)) {
+              throw new Error("the multiply must run once, not per iteration: " + JSON.stringify(b));
+            }
+          '
+
       - name: decompile then recompile preserves behaviour
         run: |
           for name in hello bounce inventory particles strings function optimize compare; do

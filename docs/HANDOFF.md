@@ -33,12 +33,15 @@ heddle test tests/fixtures/pass           # compile + run `test` blocks in the r
                                           # (declared order, declared step budgets)
 heddle test tests/fixtures/pass --filter hundred --json
                                           # one machine-readable report, matching tests only
+heddle bench examples/hoist.hd --vm --steps 30
+                                          # optimised vs raw: static blocks, executed
+                                          # operations by opcode, wall clock
 heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 188 tests: 42 syntax, 30 hir, 49 codegen, 2 codegen IR round-trip, 17 ir, 3 opt, 13 cli,
-  17 sb3, 7 vmt, 7 driver.
+- 194 tests: 42 syntax, 30 hir, 52 codegen (including the 2 IR round-trip), 17 ir, 3 opt,
+  16 cli, 17 sb3, 10 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -51,8 +54,8 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Pipeline: `.github/workflows/ci.yml` (rustfmt, clippy, test matrix linux/macos/windows
   plus MSRV 1.85, e2e build + determinism + IR round-trip + real VM + `heddle test` (pass
   fixture green, fail fixture non-zero, `--json` parsed and `--filter` proven to cut the
-  run), decompile round-trip for every example and for the aggregate, rustdoc, weekly
-  schedule).
+  run), the hoisting size/speed trade measured by `heddle bench --vm`, decompile round-trip
+  for every example and for the aggregate, rustdoc, weekly schedule).
 - Release: `.github/workflows/release.yml` on `v*` tags.
 - First run [49005316721](https://github.com/NobleChicken97/heddle/actions/runs/49005316721)
   was 7/8 green: every job passed except `test (ubuntu-latest, 1.85)`.
@@ -70,6 +73,17 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **`heddle bench --vm` measures executed operations in the real VM.** `tools/vm-probe/bench.js`
+  drives a project in `scratch-vm` and prints `executed_blocks`, a per-opcode execution
+  count, and wall-clock milliseconds; `heddle-vmt::bench` wraps it as `BenchTrace`, and
+  `heddle bench --vm [--steps N] [--json]` reports both the optimised and the raw build.
+  The harness counts with a small counter-only profiler stub because scratch-vm's own
+  profiler needs `window.performance`, and faking `window` breaks scratch-svg-renderer.
+  Counts are exact for a terminating program (`steps 0` runs to completion); for an endless
+  loop they profile the requested steps. On `examples/hoist.hd` hoisting grows static
+  blocks 9 -> 11 but executes 27 -> 26 operations and runs `operator_multiply` once instead
+  of 4 times; CI asserts the trade. See ADR-0008.
 
 - **The differential harness was comparing nothing.** Removing `vm.start()` to make the
   clock deterministic also stopped the green-flag threads from advancing, so every diff
@@ -276,11 +290,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Cost model and a measured benchmark.** Hoisting is correct but opt-in because the size
-   and speed trade is unmeasured. Build a benchmark that reports, per example: block count,
-   operator executions (from a VM instruction trace or an instrumented build), and wall
-   clock over N steps. Calibrate an operator cost table from those runs, then decide
-   whether hoisting is default-on and which expressions are worth moving.
+1. **Calibrate the operator cost table, then decide hoisting.** The measurement now exists:
+   `heddle bench --vm` reports static blocks, executed operations by opcode, and wall clock
+   for both builds. What is missing is a cost per opcode, so "faster" can be scored
+   statically. Two candidate methods: a synthetic microbenchmark corpus (one operator per
+   terminating program, timed against an empty-loop baseline) or a regression of elapsed
+   time on per-opcode counts across the examples. With weights in hand, decide whether
+   `--hoist` becomes default-on and which expressions are worth moving (a one-iteration
+   loop should not pay for the store). The M5 gate is a 30% weighted cost cut with zero
+   semantic diffs.
 2. **Wire the IR toward the emitter.** Codegen still emits `heddle_sb3` values directly. The
    hoisting pass only needed the `Sb3 -> IR -> Sb3` seam; moving emission into `ProjectIr`
    proper (so ids and the source map are allocated by the IR) is a separate slice.

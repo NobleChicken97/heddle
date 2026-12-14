@@ -71,6 +71,9 @@ fn print_help() {
     println!("    --filter  run only tests whose name contains this substring");
     println!("    --json    print the results as JSON");
     println!("  bench       compare optimised and unoptimised block counts");
+    println!("    --vm      also run both builds in the VM and report executed operations");
+    println!("    --steps   runtime steps for --vm (default 60; 0 runs to completion)");
+    println!("    --json    print one machine-readable object per input");
     println!("  decompile   turn an .sb3 back into Heddle source");
     println!("    --out     write to a file instead of stdout");
     println!("  diff        compare two .sb3 projects structurally");
@@ -715,21 +718,44 @@ fn cmd_test(args: &[String]) -> ExitCode {
 }
 
 fn cmd_bench(args: &[String]) -> ExitCode {
-    let roots: Vec<String> = if args.is_empty() {
-        vec!["std".to_owned(), "examples".to_owned()]
-    } else {
-        args.to_vec()
-    };
+    let mut roots: Vec<String> = Vec::new();
+    let mut run_vm = false;
+    let mut json = false;
+    let mut steps = heddle_vmt::DEFAULT_STEPS;
+    let mut index = 0;
 
-    println!(
-        "{:<24} {:>8} {:>8} {:>8} {:>7} {:>8}",
-        "input", "blocks", "raw", "saved", "folded", "simple"
-    );
+    while index < args.len() {
+        match args[index].as_str() {
+            "--vm" => run_vm = true,
+            "--json" => json = true,
+            "--steps" | "-n" => match args.get(index + 1).map(|value| value.parse::<u32>()) {
+                Some(Ok(parsed)) => {
+                    steps = parsed;
+                    index += 1;
+                }
+                Some(Err(_)) => {
+                    eprintln!("heddle: --steps expects a whole number of runtime steps");
+                    return ExitCode::FAILURE;
+                }
+                None => {
+                    eprintln!("heddle: --steps expects a value");
+                    return ExitCode::FAILURE;
+                }
+            },
+            other if other.starts_with('-') => {
+                eprintln!("heddle: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+            other => roots.push(other.to_owned()),
+        }
+        index += 1;
+    }
 
-    let mut total_blocks = 0_usize;
-    let mut total_raw = 0_usize;
-    let mut total_folded = 0_u64;
-    let mut total_simplified = 0_u64;
+    if roots.is_empty() {
+        roots = vec!["std".to_owned(), "examples".to_owned()];
+    }
+
+    let mut rows: Vec<BenchRow> = Vec::new();
 
     for root in &roots {
         let files = match collect_sources(root) {
@@ -802,7 +828,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        hoist_ir(&mut optimised.sb3.project);
+        let hoisted = hoist_ir(&mut optimised.sb3.project);
         let optimised_blocks: usize = optimised
             .sb3
             .project
@@ -811,40 +837,225 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             .map(|target| target.blocks.len())
             .sum();
 
-        let saved = if raw.blocks == 0 {
-            0.0
+        let (optimised_vm, raw_vm) = if run_vm {
+            let opt_bytes = match optimised.sb3.to_bytes() {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    eprintln!("heddle: {root}: could not encode the project: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let raw_bytes = match raw.sb3.to_bytes() {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    eprintln!("heddle: {root}: could not encode the raw project: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let optimised_bench = match heddle_vmt::bench(&opt_bytes, steps) {
+                Ok(bench) => bench,
+                Err(error) => {
+                    eprintln!("heddle: {root}: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let raw_bench = match heddle_vmt::bench(&raw_bytes, steps) {
+                Ok(bench) => bench,
+                Err(error) => {
+                    eprintln!("heddle: {root}: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            (Some(optimised_bench), Some(raw_bench))
         } else {
-            100.0 * (1.0 - optimised_blocks as f64 / raw.blocks as f64)
+            (None, None)
         };
-        println!(
-            "{:<24} {:>8} {:>8} {:>7.1}% {:>7} {:>8}",
-            root,
-            optimised_blocks,
-            raw.blocks,
-            saved,
-            optimised.stats.folded,
-            optimised.stats.simplified
-        );
 
-        total_blocks += optimised_blocks;
-        total_raw += raw.blocks;
-        total_folded += optimised.stats.folded;
-        total_simplified += optimised.stats.simplified;
+        rows.push(BenchRow {
+            input: root.clone(),
+            blocks: optimised_blocks,
+            raw_blocks: raw.blocks,
+            folded: optimised.stats.folded,
+            simplified: optimised.stats.simplified,
+            hoisted,
+            optimised: optimised_vm,
+            raw: raw_vm,
+        });
     }
 
-    if roots.len() > 1 {
-        let saved = if total_raw == 0 {
-            0.0
-        } else {
-            100.0 * (1.0 - total_blocks as f64 / total_raw as f64)
-        };
-        println!(
-            "{:<24} {:>8} {:>8} {:>7.1}% {:>7} {:>8}",
-            "total", total_blocks, total_raw, saved, total_folded, total_simplified
-        );
+    if json {
+        print_bench_json(&rows);
+        return ExitCode::SUCCESS;
+    }
+
+    if run_vm {
+        print_bench_vm_table(&rows);
+    } else {
+        print_bench_table(&rows);
     }
 
     ExitCode::SUCCESS
+}
+
+/// One row of `heddle bench`: the static block counts and, with `--vm`, the measured work.
+struct BenchRow {
+    input: String,
+    blocks: usize,
+    raw_blocks: usize,
+    folded: u64,
+    simplified: u64,
+    hoisted: u64,
+    optimised: Option<heddle_vmt::BenchTrace>,
+    raw: Option<heddle_vmt::BenchTrace>,
+}
+
+impl BenchRow {
+    /// Percentage of blocks saved against the unoptimised build, rounded as printed.
+    fn saved(&self) -> f64 {
+        if self.raw_blocks == 0 {
+            0.0
+        } else {
+            100.0 * (1.0 - self.blocks as f64 / self.raw_blocks as f64)
+        }
+    }
+}
+
+fn totals(rows: &[BenchRow], pick: impl Fn(&BenchRow) -> usize) -> usize {
+    rows.iter().map(pick).sum()
+}
+
+fn print_bench_table(rows: &[BenchRow]) {
+    println!(
+        "{:<24} {:>8} {:>8} {:>8} {:>7} {:>8}",
+        "input", "blocks", "raw", "saved", "folded", "simple"
+    );
+    for row in rows {
+        println!(
+            "{:<24} {:>8} {:>8} {:>7.1}% {:>7} {:>8}",
+            row.input,
+            row.blocks,
+            row.raw_blocks,
+            row.saved(),
+            row.folded,
+            row.simplified
+        );
+    }
+
+    if rows.len() > 1 {
+        let blocks = totals(rows, |row| row.blocks);
+        let raw = totals(rows, |row| row.raw_blocks);
+        let saved = if raw == 0 {
+            0.0
+        } else {
+            100.0 * (1.0 - blocks as f64 / raw as f64)
+        };
+        println!(
+            "{:<24} {:>8} {:>8} {:>7.1}% {:>7} {:>8}",
+            "total",
+            blocks,
+            raw,
+            saved,
+            totals(rows, |row| row.folded as usize),
+            totals(rows, |row| row.simplified as usize)
+        );
+    }
+}
+
+fn print_bench_vm_table(rows: &[BenchRow]) {
+    println!(
+        "{:<24} {:>8} {:>8} {:>7} {:>11} {:>11} {:>8} {:>8}",
+        "input", "blocks", "raw", "saved", "exec", "raw-exec", "ms", "raw-ms"
+    );
+    for row in rows {
+        let exec = row
+            .optimised
+            .as_ref()
+            .map_or(0, |bench| bench.executed_blocks);
+        let raw_exec = row.raw.as_ref().map_or(0, |bench| bench.executed_blocks);
+        let ms = row.optimised.as_ref().map_or(0.0, |bench| bench.elapsed_ms);
+        let raw_ms = row.raw.as_ref().map_or(0.0, |bench| bench.elapsed_ms);
+        println!(
+            "{:<24} {:>8} {:>8} {:>6.1}% {:>11} {:>11} {:>8.1} {:>8.1}",
+            row.input,
+            row.blocks,
+            row.raw_blocks,
+            row.saved(),
+            exec,
+            raw_exec,
+            ms,
+            raw_ms
+        );
+    }
+
+    if rows.len() > 1 {
+        let blocks = totals(rows, |row| row.blocks);
+        let raw = totals(rows, |row| row.raw_blocks);
+        let saved = if raw == 0 {
+            0.0
+        } else {
+            100.0 * (1.0 - blocks as f64 / raw as f64)
+        };
+        let exec = totals(rows, |row| {
+            row.optimised
+                .as_ref()
+                .map_or(0, |bench| bench.executed_blocks as usize)
+        });
+        let raw_exec = totals(rows, |row| {
+            row.raw
+                .as_ref()
+                .map_or(0, |bench| bench.executed_blocks as usize)
+        });
+        let ms: f64 = rows
+            .iter()
+            .map(|row| row.optimised.as_ref().map_or(0.0, |bench| bench.elapsed_ms))
+            .sum();
+        let raw_ms: f64 = rows
+            .iter()
+            .map(|row| row.raw.as_ref().map_or(0.0, |bench| bench.elapsed_ms))
+            .sum();
+        println!(
+            "{:<24} {:>8} {:>8} {:>6.1}% {:>11} {:>11} {:>8.1} {:>8.1}",
+            "total", blocks, raw, saved, exec, raw_exec, ms, raw_ms
+        );
+    }
+}
+
+fn print_bench_json(rows: &[BenchRow]) {
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        entries.push(format!(
+            "{{\"input\":{},\"blocks\":{},\"raw_blocks\":{},\"saved_pct\":{:.1},\"folded\":{},\"simplified\":{},\"hoisted\":{},\"optimised\":{},\"raw\":{}}}",
+            json_string(&row.input),
+            row.blocks,
+            row.raw_blocks,
+            row.saved(),
+            row.folded,
+            row.simplified,
+            row.hoisted,
+            bench_json(row.optimised.as_ref()),
+            bench_json(row.raw.as_ref())
+        ));
+    }
+    println!("[{}]", entries.join(","));
+}
+
+/// One measured build as JSON, or `null` when `--vm` was not asked for.
+fn bench_json(bench: Option<&heddle_vmt::BenchTrace>) -> String {
+    let Some(bench) = bench else {
+        return "null".to_owned();
+    };
+    let operators: Vec<String> = bench
+        .operators
+        .iter()
+        .map(|(opcode, count)| format!("{}:{}", json_string(opcode), count))
+        .collect();
+    format!(
+        "{{\"steps\":{},\"elapsed_ms\":{},\"executed_blocks\":{},\"operators\":{{{}}}}}",
+        bench.steps,
+        bench.elapsed_ms,
+        bench.executed_blocks,
+        operators.join(",")
+    )
 }
 
 fn cmd_decompile(args: &[String]) -> ExitCode {
@@ -1102,7 +1313,9 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{TestSpec, interpret_tests, json_string, run_steps, select_tests};
+    use super::{
+        BenchRow, TestSpec, bench_json, interpret_tests, json_string, run_steps, select_tests,
+    };
     use heddle_vmt::{TargetTrace, Trace};
     use std::collections::BTreeMap;
 
@@ -1276,5 +1489,47 @@ mod tests {
         assert_eq!(json_string("say \"hi\""), "\"say \\\"hi\\\"\"");
         assert_eq!(json_string("a\nb\tc\\d"), "\"a\\nb\\tc\\\\d\"");
         assert_eq!(json_string("\u{1}"), "\"\\u0001\"");
+    }
+
+    fn bench_row(blocks: usize, raw_blocks: usize) -> BenchRow {
+        BenchRow {
+            input: "examples/hoist.hd".to_owned(),
+            blocks,
+            raw_blocks,
+            folded: 0,
+            simplified: 0,
+            hoisted: 0,
+            optimised: None,
+            raw: None,
+        }
+    }
+
+    #[test]
+    fn the_saved_percentage_is_relative_to_the_raw_build() {
+        assert!((bench_row(90, 100).saved() - 10.0).abs() < 1e-9);
+        assert!((bench_row(100, 100).saved() - 0.0).abs() < 1e-9);
+        // A hoisted build can be larger than the raw one; the sign must survive.
+        assert!((bench_row(110, 100).saved() + 10.0).abs() < 1e-9);
+        assert!((bench_row(10, 0).saved() - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bench_json_is_null_without_a_measurement() {
+        assert_eq!(bench_json(None), "null");
+    }
+
+    #[test]
+    fn bench_json_carries_the_measured_shape() {
+        let bench = heddle_vmt::BenchTrace {
+            steps: 30,
+            elapsed_ms: 3.2,
+            executed_blocks: 26,
+            operators: BTreeMap::from([("operator_multiply".to_owned(), 1_u64)]),
+            increments: BTreeMap::new(),
+        };
+        assert_eq!(
+            bench_json(Some(&bench)),
+            "{\"steps\":30,\"elapsed_ms\":3.2,\"executed_blocks\":26,\"operators\":{\"operator_multiply\":1}}"
+        );
     }
 }
