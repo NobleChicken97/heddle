@@ -76,9 +76,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49343535163](https://github.com/NobleChicken97/heddle/actions/runs/49343535163)
-  on `575166c` (decompile: nested packed struct lists): 8/8, including MSRV 1.85, macOS,
-  Windows and the real-VM e2e job.
+- Latest green run: [49345965729](https://github.com/NobleChicken97/heddle/actions/runs/49345965729)
+  on `f35feb9` (decompile: boolean variables from initialisers and use): 8/8, including
+  MSRV 1.85, macOS, Windows and the real-VM e2e job.
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
