@@ -482,13 +482,14 @@ impl Emitter<'_> {
             "data_replaceitemoflist" => {
                 let raw = self.field(block, "LIST").unwrap_or_default();
                 let index = self.zero_based(block, "INDEX");
-                let item = self.input(block, "ITEM");
                 if let Some((group, column)) = self.packed_lookup(&raw) {
                     let base = self.groups[group].base.clone();
                     let base = self.name(&base);
                     let field = self.groups[group].columns[column].field.clone();
+                    let item = self.packed_column_item(group, column, block, "ITEM");
                     self.line(&format!("{base}[{index}].{field} = {item}"));
                 } else {
+                    let item = self.input(block, "ITEM");
                     let list = self.name(&raw);
                     self.line(&format!("{list}[{index}] = {item}"));
                 }
@@ -858,6 +859,23 @@ impl Emitter<'_> {
 
     // ---- helpers --------------------------------------------------------------
 
+    /// Renders a stored item, spelling a boolean column's `"true"`/`"false"` as a bool
+    /// literal so the decompiled struct field typechecks.
+    fn packed_column_item(
+        &mut self,
+        group: usize,
+        column: usize,
+        block: &Block,
+        input: &str,
+    ) -> String {
+        if self.groups[group].columns[column].ty == "bool" {
+            if let Some(value) = block.inputs.get(input).and_then(literal_bool) {
+                return value.to_string();
+            }
+        }
+        self.input(block, input)
+    }
+
     fn field(&self, block: &Block, name: &str) -> Option<String> {
         field_text(block, name)
     }
@@ -904,11 +922,11 @@ impl Emitter<'_> {
             next = block.next.clone();
         }
         let mut parts = Vec::with_capacity(width);
-        for (block, column) in chain.iter().zip(&columns) {
+        for (index, (block, column)) in chain.iter().zip(&columns).enumerate() {
             if field_text(block, "LIST").as_deref() != Some(column.scratch.as_str()) {
                 return None;
             }
-            let item = self.input(block, "ITEM");
+            let item = self.packed_column_item(group, index, block, "ITEM");
             parts.push(format!("{}: {item}", column.field));
         }
         let base = self.groups[group].base.clone();
@@ -1070,9 +1088,6 @@ fn detect_packed(target: &Target) -> Vec<PackedGroup> {
 
     let mut groups = Vec::new();
     for (base, columns) in by_base {
-        if columns.len() < 2 {
-            continue;
-        }
         let mut fields: Vec<&str> = columns.iter().map(|(_, field)| field.as_str()).collect();
         fields.sort_unstable();
         fields.dedup();
@@ -1101,11 +1116,7 @@ fn detect_packed(target: &Target) -> Vec<PackedGroup> {
             .map(|scratch| PackedColumn {
                 scratch: scratch.clone(),
                 field: ident(by_scratch[scratch.as_str()]),
-                ty: if column_is_text(target, scratch) {
-                    "str"
-                } else {
-                    "f64"
-                },
+                ty: column_type(target, scratch),
             })
             .collect();
         groups.push(PackedGroup {
@@ -1383,15 +1394,120 @@ fn same_block(target: &Target, left: &Block, right: &Block, depth: usize) -> boo
         })
 }
 
-/// Whether any value stored in a column is text.
-fn column_is_text(target: &Target, name: &str) -> bool {
-    target.blocks.values().any(|block| {
-        field_text(block, "LIST").as_deref() == Some(name)
-            && block
-                .inputs
-                .get("ITEM")
-                .is_some_and(|value| value_is_text(target, value, 3))
-    })
+/// The stored type of a packed column, inferred from the values written to it.
+fn column_type(target: &Target, name: &str) -> &'static str {
+    let mut saw_value = false;
+    let mut all_bool = true;
+    let mut any_text = false;
+    for block in target.blocks.values() {
+        if field_text(block, "LIST").as_deref() != Some(name) {
+            continue;
+        }
+        let Some(item) = block.inputs.get("ITEM") else {
+            continue;
+        };
+        saw_value = true;
+        if value_is_boolean(target, item, 4) {
+            continue;
+        }
+        all_bool = false;
+        if value_is_text(target, item, 3) {
+            any_text = true;
+        }
+    }
+    if saw_value && all_bool {
+        "bool"
+    } else if any_text {
+        "str"
+    } else {
+        "f64"
+    }
+}
+
+/// The boolean a primitive spells, if it is the text `"true"` or `"false"`.
+fn literal_bool(value: &Value) -> Option<bool> {
+    let parts = value.as_array()?;
+    if parts.first().and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let primitive = parts.get(1)?.as_array()?;
+    if primitive.first().and_then(Value::as_u64) != Some(10) {
+        return None;
+    }
+    match primitive.get(1)?.as_str()? {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a stored value can only be a boolean: a `"true"`/`"false"` literal or a
+/// reporter that yields booleans.
+fn value_is_boolean(target: &Target, value: &Value, depth: usize) -> bool {
+    if literal_bool(value).is_some() {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    value
+        .as_array()
+        .filter(|parts| matches!(parts.first().and_then(Value::as_u64), Some(2 | 3)))
+        .and_then(|parts| parts.get(1))
+        .and_then(Value::as_str)
+        .is_some_and(|id| block_is_boolean(target, id, depth))
+}
+
+fn block_is_boolean(target: &Target, id: &str, depth: usize) -> bool {
+    let Some(block) = target.blocks.get(id) else {
+        return false;
+    };
+    match block.opcode.as_str() {
+        "operator_equals"
+        | "operator_lt"
+        | "operator_gt"
+        | "operator_not"
+        | "operator_and"
+        | "operator_or"
+        | "data_listcontainsitem"
+        | "sensing_touchingobject"
+        | "sensing_touchingcolor"
+        | "sensing_coloristouchingcolor"
+        | "sensing_keypressed"
+        | "sensing_mousedown"
+        | "argument_reporter_boolean" => true,
+        "data_variable" => {
+            let name = field_text(block, "VARIABLE").unwrap_or_default();
+            variable_is_boolean(target, &name, depth - 1)
+        }
+        _ => false,
+    }
+}
+
+/// A variable is boolean when it has boolean assignments and no non-boolean ones.
+fn variable_is_boolean(target: &Target, name: &str, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let mut saw = false;
+    for block in target.blocks.values() {
+        match block.opcode.as_str() {
+            "data_setvariableto" if field_text(block, "VARIABLE").as_deref() == Some(name) => {
+                let Some(value) = block.inputs.get("VALUE") else {
+                    continue;
+                };
+                if !value_is_boolean(target, value, depth - 1) {
+                    return false;
+                }
+                saw = true;
+            }
+            "data_changevariableby" if field_text(block, "VARIABLE").as_deref() == Some(name) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    saw
 }
 
 /// Identifiers already taken in the generated source's type namespace.

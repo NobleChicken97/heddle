@@ -28,7 +28,7 @@ Status: accepted 2026-12-12. Phase: M3 in progress.
 | M4 test helpers | done | `assert*` is valid inside a function a test calls: the failure names the running test through the `heddle_test_current` stage variable, and `heddle test` refuses to go green when a recorded failure names no test (fixtures and a CI step cover both) |
 | M4 ordered tests | done | one stage green-flag script starts a broadcast chain, so tests run one after another in declared order instead of all starting in the same step; a test may declare `steps N`, which the runner sums into the run length; `tests/fixtures/pass/order.hd` passes only when the order holds, and CI asserts the run is longer than one default allowance and that `--steps` scales with the test count |
 | M4 test report | done | `heddle test --filter TEXT` selects tests before compilation (`Options::test_filter`), so only matching tests are emitted and the broadcast chain stays contiguous; `--json` prints `{total, passed, failed, missed, steps, tests:[{name, ok, message}], unattributed}`, a missed test is `ok: false`, and a filter that matches no declared test is an error rather than a silent green; CI parses both a passing and a failing report |
-| M7 decompiler | partial | `heddle decompile` reconstructs handlers, control flow, procedures, return slots, lists, motion/looks/sound and reporters, and turns a packed `list<Struct>` back into a struct plus a list of structs instead of flattened columns; a literal Scratch list or letter index is written back as a literal zero-based index (`xs[0]`, not `xs[(1) - 1]`), so rebuilding no longer reintroduces the boundary `operator_add`; every example round-trips through `decompile -> build -> VM diff`, six of the eight with no structural differences at all, and the aggregate project — several targets that share a name — decompiles into source that compiles again |
+| M7 decompiler | partial | `heddle decompile` reconstructs handlers, control flow, procedures, return slots, lists, motion/looks/sound and reporters, and turns a packed `list<Struct>` (including a one-field list and `bool` fields) back into a struct plus a list of structs instead of flattened columns; a literal Scratch list or letter index is written back as a literal zero-based index (`xs[0]`, not `xs[(1) - 1]`), so rebuilding no longer reintroduces the boundary `operator_add`; every example round-trips through `decompile -> build -> VM diff`, six of the eight with no structural differences at all, and the aggregate project — several targets that share a name — decompiles into source that compiles again |
 | M7 diff | done | `heddle diff` compares targets, variables, lists, costumes and opcode multisets; CI proves identical builds match and optimised/raw differ |
 
 ### M3 struct-of-arrays
@@ -45,13 +45,16 @@ instead of one column membership check per field (which could match fields from 
 rows).
 
 Limits, stated rather than hidden: the collection starts empty (its initialiser must be
-`[]`). The decompiler reverses the packing when the evidence is unambiguous: a group of at
-least two empty `base.field` lists whose appends form complete records (each record
+`[]`). The decompiler reverses the packing when the evidence is unambiguous: a group of
+one or more empty `base.field` lists whose appends form complete records (each record
 appends every field once, in the same order), whose clears cover the whole group and whose
 deletes remove the same index from every column becomes a `struct` and a `list<Struct>`
-again; a complete delete run fuses back into `delete_at(base, i)`. Nested leaf columns
-(`base.field.subfield`) are left flat rather than guessed into a struct. A partial or
-reordered append also leaves the columns flat.
+again; a complete delete run fuses back into `delete_at(base, i)`. Column types are
+inferred from the values stored: a column whose values are all booleans (`"true"`/`"false"`
+literals, boolean reporters or boolean variables) becomes `bool` with unquoted literals,
+other text becomes `str`, and the rest `f64`. Nested leaf columns (`base.field.subfield`)
+are left flat rather than guessed into a struct. A partial or reordered append also leaves
+the columns flat.
 
 ### M3 target identity
 

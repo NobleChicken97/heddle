@@ -84,6 +84,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **The decompiler reconstructs one-field packed groups and `bool` columns.** A single
+  `base.field` list now becomes a struct and `list<Struct>` when its appends, clears and
+  deletes are complete, and a column's type is inferred from the values written to it:
+  `"true"`/`"false"` literals, boolean reporters and boolean variables make it `bool`
+  (with bool literals decompiled unquoted), other text makes it `str`, and the rest
+  `f64`. `tests/fixtures/pass/packed.hd` also runs the bool-field and one-field shapes in
+  the real VM (18 passing fixture tests); the CI report count is updated to 18.
 - **Packed struct lists handle whole rows: `delete_at`, row-equality `contains`, nested
   fields.** `list<Struct>` now packs every scalar leaf as `base.field.subfield` (a nested
   struct field no longer becomes a number column), so reads, writes and appends work
@@ -403,15 +410,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Packed struct lists in the decompiler: single-column groups and `bool` fields.** The
-   decompiler needs at least two columns and classifies columns only as `f64` or `str`, so
-   a one-field struct list or a `bool` field comes back flat or numeric. Infer boolean
-   columns from use, and reconstruct a single-column group when its appends, clears and
-   deletes are complete; extend VM tests per shape.
-2. **Struct-typed `global` declarations.** `global` struct variables are not scalarised,
+1. **Struct-typed `global` declarations.** `global` struct variables are not scalarised,
    and assigning a struct to a variable inferred from a struct literal (no `: Type` in
    HIR) is rejected by the type checker before codegen sees it. Scalarise global structs
    the same way as sprite-level ones and cover both shapes in the real VM.
+2. **Boolean variables in the decompiler.** `variable_is_boolean` already infers a
+   boolean variable for packed columns, but target variable declarations still emit only
+   `str` or `f64`, so a decompiled source that uses a bool variable in a bool context can
+   fail to type-check. Use the same evidence for declarations and add a round-trip test.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -430,9 +436,8 @@ it if asynchronous tests become supported.
   `bounce` has a variable sanitised from `step.x` to `step_x`, and `function` materialises
   call temporaries as variables, so the optimiser cannot re-inline a procedure now called
   through a temporary. The VM traces match (principle 6: the VM is the oracle).
-- Decompiler: a packed group needs at least two field columns to be recognised, and field
-  types are inferred only as `f64` or `str`; a one-field struct list or a bool field comes
-  back flat or numeric. A group whose appends are partial or reordered also stays flat.
+- Decompiler: nested leaf columns stay flat, a `contains` row scan decompiles as its
+  lowered loop, and a group whose appends are partial or reordered stays flat.
 - Hoisting: no dead-variable elimination. It was attempted and reverted: "unreferenced by a
   block" is not "dead", because a test runner or an external tool reads state from the
   trace, and a declared-but-unused variable can be intentional. Prune only when a manifest

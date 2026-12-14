@@ -11,9 +11,20 @@ struct PackedBody {
     mass: f64
 }
 
+struct PackedFlag {
+    ok: bool
+    tag: str
+}
+
+struct PackedScore {
+    score: f64
+}
+
 sprite Cat {
     var rows: list < PackedPos > = []
     var bodies: list < PackedBody > = []
+    var flags: list < PackedFlag > = []
+    var scores: list < PackedScore > = []
 
     test "packed delete_at drops one row from every column" {
         clear_list(rows)
@@ -69,5 +80,35 @@ sprite Cat {
         delete_at(bodies, 0)
         assert_eq(length(bodies), 1.0)
         assert_eq(bodies[0].pos.x, 3.0)
+    }
+
+    test "bool fields read, write and compare as booleans" {
+        clear_list(flags)
+        add_to(flags, .{ ok: true, tag: "a" })
+        add_to(flags, .{ ok: false, tag: "b" })
+        assert(flags[0].ok)
+        assert(!flags[1].ok)
+        flags[1].ok = true
+        assert(flags[1].ok)
+        assert(contains(flags, .{ ok: true, tag: "b" }))
+        assert(!contains(flags, .{ ok: false, tag: "b" }))
+        delete_at(flags, 0)
+        assert_eq(length(flags), 1.0)
+        assert_eq(flags[0].tag, "b")
+    }
+
+    test "single column struct list keeps its field" {
+        clear_list(scores)
+        add_to(scores, .{ score: 4.0 })
+        add_to(scores, .{ score: 7.0 })
+        assert_eq(length(scores), 2.0)
+        assert_eq(scores[0].score, 4.0)
+        scores[1].score = 9.0
+        assert_eq(scores[1].score, 9.0)
+        assert(contains(scores, .{ score: 9.0 }))
+        assert(!contains(scores, .{ score: 4.5 }))
+        delete_at(scores, 0)
+        assert_eq(length(scores), 1.0)
+        assert_eq(scores[0].score, 9.0)
     }
 }

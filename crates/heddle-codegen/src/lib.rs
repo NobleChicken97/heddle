@@ -5926,6 +5926,83 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_packed_bool_and_single_column_stay_packed() {
+        let src = "struct Flag { ok: bool  tag: str }\nstruct Score { score: f64 }\nsprite Cat {\n    var flags: list<Flag> = []\n    var scores: list<Score> = []\n    when flag {\n        add_to(flags, .{ ok: true, tag: \"a\" })\n        add_to(flags, .{ ok: false, tag: \"b\" })\n        add_to(scores, .{ score: 4.0 })\n        flags[1].ok = true\n        say(flags[0].ok)\n        say(scores[0].score)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+
+        assert!(
+            source.contains("ok: bool"),
+            "bool field type lost: {source}"
+        );
+        assert!(
+            source.contains("struct ScoresRow {"),
+            "a one-field struct list must come back as a struct: {source}"
+        );
+        assert!(
+            source.contains("var scores: list<ScoresRow> = []"),
+            "{source}"
+        );
+        assert!(
+            source.contains("add_to(flags, .{ ok: true, tag: \"a\" })"),
+            "bool literals must decompile unquoted: {source}"
+        );
+        assert!(
+            source.contains("flags[1].ok = true"),
+            "bool field assignment must decompile unquoted: {source}"
+        );
+        assert!(source.contains("add_to(scores, .{ score: 4 })"), "{source}");
+        assert!(
+            !source.contains("flags_ok") && !source.contains("scores_score"),
+            "columns must not flatten: {source}"
+        );
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-packed-types.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+        let target = &rebuilt.sb3().project.targets[1];
+        let mut names: Vec<String> = target
+            .lists
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "flags.ok".to_owned(),
+                "flags.tag".to_owned(),
+                "scores.score".to_owned()
+            ]
+        );
+    }
+
+    #[test]
     fn a_literal_list_index_round_trips_without_the_boundary_add() {
         let src = "sprite Cat {\n    var xs: list<f64> = []\n    var n: f64 = 0\n    when flag {\n        add_to(xs, 7.0)\n        add_to(xs, 8.0)\n        xs[0] = 9.0\n        n = xs[1]\n        say(n)\n    }\n}\n";
         let out = build(src);
