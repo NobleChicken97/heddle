@@ -73,9 +73,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49297921371](https://github.com/NobleChicken97/heddle/actions/runs/49297921371)
-  on `11bb276`, 8/8, including MSRV 1.85 and the new e2e step
-  `the opcode cost table is measured in the VM, not assumed`.
+- Latest green run: [49304256688](https://github.com/NobleChicken97/heddle/actions/runs/49304256688)
+  on `a3c7f26`, 8/8, including MSRV 1.85 and the new e2e step
+  `the IR is the build path`.
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
@@ -350,7 +350,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
    blocks and records the source map in its own `BTreeMap<Id, SourceRef>`, both before the
    IR exists. Give `ProjectIr` the source-map side table, have codegen build a graph instead
    of an `Sb3`, and have the emitter read that graph, so a pass can attach a span to a block
-   it creates and `build` stops paying a conversion.
+   it creates and `build` stops paying a conversion. This is session-sized — it touches the
+   whole emitter (4.7k lines) — so start it first, and land it in steps that each keep the
+   gate green: first the side table on `ProjectIr` filled by codegen, then the emitter
+   reading the graph, then codegen building one.
 2. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
