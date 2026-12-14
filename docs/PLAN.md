@@ -15,7 +15,8 @@ Status: accepted 2026-12-12. Phase: M3 in progress.
 | M5 optimizer, step 1 | done | constant folding, algebraic identities, constant-branch elimination; `heddle bench` reports 9.2% fewer blocks on the example corpus; optimised and unoptimised builds are differentially tested in the VM |
 | M5 optimizer, step 2 | done | inlines unit, non-warp, non-recursive procedures with no `return`, then prunes uncalled definitions and their prototypes; see ADR-0005 |
 | M5 IR substrate | done | `heddle-ir` models one `project.json` as an id-addressed block graph with typed inputs, fields, literals and script roots, and no pass signature names a `serde_json` type; every example (optimised and `--no-opt`) plus the aggregate converts to the IR and back to an equal project; reads are fallible with a diagnostic per unmodelled encoding, writes are total; see ADR-0006 |
-| M5 IR on the build path | done | every build converts `Sb3 -> ProjectIr -> passes -> Sb3`, so the IR is the representation `build`, `run`, `test` and `bench` optimise rather than a detour taken by one pass; `heddle_opt::Passes` selects the passes and `heddle_opt::run` fixes their order, and an empty pipeline is an identity on a compiled project (a unit test asserts it); a project the IR cannot represent is emitted with a warning instead of failing the build; CI diffs a plain build against a pass-enabled build of a program no pass acts on; see ADR-0010 |
+| M5 IR on the build path | done | every build runs `ProjectIr -> passes -> Sb3`, so the IR is the representation `build`, `run`, `test` and `bench` optimise rather than a detour taken by one pass; `heddle_opt::Passes` selects the passes and `heddle_opt::run` fixes their order, and an empty pipeline is an identity on a compiled project (a unit test asserts it); CI diffs a plain build against a pass-enabled build of a program no pass acts on; see ADR-0010, ADR-0013 |
+| M5 emission into the IR | done | `heddle-codegen` constructs `heddle_ir::Block`, `ValueRef` and `Field` directly instead of `heddle_sb3` values: `Output` carries a `ProjectIr`, the CLI hands it straight to the passes, and `Sb3` is assembled only at the write boundary, so the round trip on the way in is gone. The example build's `sb3` and map SHA-256 are unchanged from `8710eaf`; the change also fixed list initialisers and `xs[i] += v` to name the list in `fields.LIST` (an input there made the VM crash), proven by a VM test in `tests/fixtures/pass/kit.hd`; see ADR-0013 |
 | M5 id space | done | `heddle_ir::ids` owns every id formula (`hash`, `block_id`, `variable_id`, `list_id`, `broadcast_id`), `heddle-codegen` calls it instead of hashing inline with no byte of output changed, and `IdAllocator` hands a pass block ids from the emitter's own `heddle:{n}` space, skipping ids the project already uses; hoisting's temporary is a normal `variable_id(target, name)`; see ADR-0011 |
 | M5 source map on the IR | done | `SourceSpan` and `SourceMap` live in `heddle-ir`, `ProjectIr` carries the map as a side table (`from_project` leaves it empty, `to_project` ignores it), codegen fills the IR's map instead of its own type, the CLI attaches it to the IR before the passes and prunes it to the surviving graph afterwards, and `tools/vm-probe/check-map.js` proves in CI that every id the written map names is a block the real VM loaded; see ADR-0012 |
 | M4 run bridge | done | `heddle run` executes a project headlessly through `heddle-vmt` (Node bridge) and prints variables, lists and position; `--json` emits the trace; CLI equivalent of the probe |
@@ -69,10 +70,11 @@ emitter detail: `xs[0]` is the first element everywhere in Heddle source.
 
 ### M3 scope note
 
-The M3 emitter walks the typed syntax tree straight into the block graph and skips a
-standalone MIR. The block graph *is* the IR while nothing rewrites it. `heddle-ir` becomes
+The M3 emitter walked the typed syntax tree straight into the block graph and skipped a
+standalone MIR. The block graph *is* the IR while nothing rewrites it. `heddle-ir` became
 the optimizer's representation in M5, when passes need to rewrite scripts rather than emit
-them once. Recording this here so the deviation from RFC-0001 is a decision, not drift.
+them once, and ADR-0013 moved emission itself onto those types. Recording this here so the
+deviation from RFC-0001 is a decision, not drift.
 
 ## Vision
 

@@ -281,15 +281,13 @@ fn build_project(
         .map(|file| file.path.display().to_string())
         .collect();
 
-    let mut sb3 = output.sb3;
-    let (hoisted, source_map) =
-        optimize_ir(&mut sb3.project, output.map, heddle_opt::Passes { hoist });
-    let blocks = sb3
-        .project
-        .targets
-        .iter()
-        .map(|target| target.blocks.len())
-        .sum();
+    let mut project = output.project;
+    let (hoisted, source_map) = optimize_ir(&mut project, heddle_opt::Passes { hoist });
+    let blocks = project.block_count();
+    let sb3 = Sb3 {
+        project: project.to_project(),
+        assets: output.assets,
+    };
 
     Ok(Built {
         sb3,
@@ -304,37 +302,18 @@ fn build_project(
 /// Runs the IR pipeline over a compiled project and returns how many expressions were
 /// hoisted, plus the source map that describes the graph the pipeline emitted.
 ///
-/// Every build converts, whether or not a pass is enabled, so the IR is the representation a
-/// build optimises rather than an extra round trip bolted onto the emitter. The source map
-/// travels on the IR rather than beside it, so a pass can attach a span to a block it
-/// creates; after the passes the table is pruned to the blocks that survived, which keeps
-/// "one entry per emitted block" true of the file that is written. The write side is total,
-/// so a project the IR cannot represent is emitted exactly as codegen made it — map
-/// included — with a warning, instead of failing a build that used to succeed. No project in
-/// the corpus reaches that branch; a codegen feature that does would be an IR modelling gap,
-/// and the warning is how it surfaces.
+/// The emitter builds the IR directly, so there is nothing to convert on the way in and no
+/// fallback for a project the IR cannot represent: the graph a pass rewrites is the graph
+/// codegen made. The source map travels on the IR rather than beside it, so a pass can
+/// attach a span to a block it creates; after the passes the table is pruned to the blocks
+/// that survived, which keeps "one entry per emitted block" true of the file that is written.
 fn optimize_ir(
-    project: &mut heddle_sb3::Project,
-    source_map: heddle_ir::SourceMap,
+    project: &mut heddle_ir::ProjectIr,
     passes: heddle_opt::Passes,
 ) -> (u64, heddle_ir::SourceMap) {
-    match heddle_ir::ProjectIr::from_project(project) {
-        Ok(mut ir) => {
-            ir.source_map = source_map;
-            let stats = heddle_opt::run(&mut ir, passes);
-            ir.retain_sources();
-            *project = ir.to_project();
-            (stats.hoisted, ir.source_map)
-        }
-        Err(errors) => {
-            eprintln!(
-                "heddle: warning: the emitted project is not representable in the IR \
-                 ({} issue(s)); passes skipped",
-                errors.len()
-            );
-            (0, source_map)
-        }
-    }
+    let stats = heddle_opt::run(project, passes);
+    project.retain_sources();
+    (stats.hoisted, project.source_map.clone())
 }
 
 /// Command `run`: execute a project and report what the VM observed.
@@ -884,28 +863,28 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        let (hoisted, _) = optimize_ir(
-            &mut optimised.sb3.project,
-            optimised.map,
-            heddle_opt::Passes { hoist: true },
-        );
-        let optimised_blocks: usize = optimised
-            .sb3
-            .project
-            .targets
-            .iter()
-            .map(|target| target.blocks.len())
-            .sum();
+        let (hoisted, _) = optimize_ir(&mut optimised.project, heddle_opt::Passes { hoist: true });
+        let optimised_blocks = optimised.project.block_count();
 
         let (optimised_vm, raw_vm) = if run_vm {
-            let opt_bytes = match optimised.sb3.to_bytes() {
+            let opt_bytes = match (Sb3 {
+                project: optimised.project.to_project(),
+                assets: optimised.assets.clone(),
+            })
+            .to_bytes()
+            {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     eprintln!("heddle: {root}: could not encode the project: {error}");
                     return ExitCode::FAILURE;
                 }
             };
-            let raw_bytes = match raw.sb3.to_bytes() {
+            let raw_bytes = match (Sb3 {
+                project: raw.project.to_project(),
+                assets: raw.assets.clone(),
+            })
+            .to_bytes()
+            {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     eprintln!("heddle: {root}: could not encode the raw project: {error}");
@@ -1425,8 +1404,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     /// Compiles one inline module the way `build` does, stopping before the IR pipeline,
-    /// and hands back the source map codegen made for it.
-    fn compiled(text: &str) -> (heddle_sb3::Project, heddle_ir::SourceMap) {
+    /// and hands back the graph and the source map codegen made for it.
+    fn compiled(text: &str) -> heddle_ir::ProjectIr {
         let sources = [HirSource {
             path: "inline.hd",
             text,
@@ -1448,20 +1427,19 @@ mod tests {
             },
         );
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
-        (output.sb3.project, output.map)
+        output.project
     }
 
     #[test]
-    fn a_plain_build_round_trips_through_the_ir_unchanged() {
-        // `build` converts every project to the IR even when no pass is enabled. That
-        // conversion has to be an identity, or enabling no optimisation would still change
-        // the program.
-        let (mut project, map) = compiled(
+    fn the_empty_pipeline_changes_nothing() {
+        // The empty pipeline has to be an identity, or enabling no optimisation would still
+        // change the program.
+        let mut project = compiled(
             "sprite Cat {\n    var total: f64 = 0\n\n    when flag {\n        total = 1.0\n    }\n}",
         );
         let before = project.clone();
-        let before_map = map.len();
-        let (hoisted, map) = optimize_ir(&mut project, map, heddle_opt::Passes::default());
+        let before_map = project.source_map.len();
+        let (hoisted, map) = optimize_ir(&mut project, heddle_opt::Passes::default());
         assert_eq!(hoisted, 0);
         assert_eq!(project, before, "the empty pipeline changed the build");
         assert_eq!(map.len(), before_map, "the empty pipeline dropped sources");
@@ -1471,12 +1449,12 @@ mod tests {
     fn the_source_map_describes_the_graph_the_passes_emitted() {
         // Hoisting creates a store and a read the emitter never made: they must stay out of
         // the map, and every entry that is left must name a block the project still has.
-        let (mut project, map) = compiled(
+        let mut project = compiled(
             "sprite Cat {\n    var radius: f64 = 5\n\n    when flag {\n        \
              repeat 10 {\n            change_x(radius * 3)\n        }\n    }\n}",
         );
-        let emitter_blocks = map.len();
-        let (hoisted, map) = optimize_ir(&mut project, map, heddle_opt::Passes { hoist: true });
+        let emitter_blocks = project.source_map.len();
+        let (hoisted, map) = optimize_ir(&mut project, heddle_opt::Passes { hoist: true });
         assert!(hoisted > 0, "the fixture must exercise the pass");
 
         for id in map.blocks.keys() {

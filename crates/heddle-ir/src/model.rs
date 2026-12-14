@@ -106,6 +106,66 @@ pub struct TargetIr {
 }
 
 impl TargetIr {
+    /// A stage with no costume and no scripts.
+    ///
+    /// The values match [`heddle_sb3::Target::stage`] so an emitter that builds the IR
+    /// directly writes the same `project.json` it did when it built `heddle_sb3` types.
+    #[must_use]
+    pub fn stage() -> Self {
+        Self {
+            name: "Stage".to_owned(),
+            is_stage: true,
+            layer_order: 0,
+            variables: BTreeMap::new(),
+            lists: BTreeMap::new(),
+            broadcasts: BTreeMap::new(),
+            blocks: BTreeMap::new(),
+            scripts: Vec::new(),
+            comments: BTreeMap::new(),
+            costumes: Vec::new(),
+            sounds: Vec::new(),
+            current_costume: 0,
+            volume: 100.0,
+            props: TargetProps {
+                tempo: Some(60.0),
+                video_transparency: Some(50.0),
+                video_state: Some("on".to_owned()),
+                text_to_speech_language: None,
+                ..TargetProps::default()
+            },
+        }
+    }
+
+    /// A sprite at the origin, matching [`heddle_sb3::Target::sprite`].
+    #[must_use]
+    pub fn sprite(name: impl Into<String>, layer_order: i64) -> Self {
+        Self {
+            name: name.into(),
+            is_stage: false,
+            layer_order,
+            variables: BTreeMap::new(),
+            lists: BTreeMap::new(),
+            broadcasts: BTreeMap::new(),
+            blocks: BTreeMap::new(),
+            scripts: Vec::new(),
+            comments: BTreeMap::new(),
+            costumes: Vec::new(),
+            sounds: Vec::new(),
+            current_costume: 0,
+            volume: 100.0,
+            props: TargetProps {
+                visible: Some(true),
+                x: Some(0.0),
+                y: Some(0.0),
+                size: Some(100.0),
+                direction: Some(90.0),
+                draggable: Some(false),
+                rotation_style: Some("all around".to_owned()),
+                ..TargetProps::default()
+            },
+        }
+    }
+
     /// The number of blocks in this target.
     #[must_use]
     pub fn block_count(&self) -> usize {

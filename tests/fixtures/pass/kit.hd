@@ -23,4 +23,10 @@ sprite Cat {
     test "a helper may assert" {
         assert_eq(doubled_positive(2.0), 4.0)
     }
+
+    test "list literals and item updates reach the VM" {
+        let xs: list<f64> = [1, 2]
+        xs[0] += 5
+        assert_eq(xs[0], 6)
+    }
 }

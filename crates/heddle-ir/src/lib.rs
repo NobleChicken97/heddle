@@ -476,4 +476,15 @@ mod tests {
             "{diagnostics:?}"
         );
     }
+
+    #[test]
+    fn the_target_constructors_match_the_sb3_defaults() {
+        // An emitter that builds the IR directly must write the same project.json the sb3
+        // constructors did, or the move would change every build's bytes.
+        assert_eq!(crate::TargetIr::stage().to_target(), Sb3Target::stage());
+        assert_eq!(
+            crate::TargetIr::sprite("Cat", 3).to_target(),
+            Sb3Target::sprite("Cat", 3)
+        );
+    }
 }

@@ -41,10 +41,11 @@ and every build is byte-for-byte reproducible.
 > substrate is in place: `heddle-ir` models a whole `project.json` — blocks, typed inputs,
 > fields and script roots, with no `serde_json` in its signatures — and every example, plus
 > the aggregate, converts to it and back to an equal project, so a pass can rewrite the
-> graph without renumbering a block or invalidating a source map, and every build now converts
-> through it — the IR is the representation `build`, `run`, `test` and `bench` optimise, so a
-> pass rewrites the graph instead of bolting another round trip onto the emitter, and an
-> empty pipeline is an exact identity. It also owns the id formulas — blocks, variables,
+> graph without renumbering a block or invalidating a source map. The emitter now builds
+> those IR blocks directly: `build`, `run`, `test` and `bench` hand a `ProjectIr` to the
+> passes, and only the zip writer converts it back, so there is no round trip on the way in
+> and a plain build is byte-identical to what the `Sb3` emitter produced. It also owns the
+> id formulas — blocks, variables,
 > lists and broadcasts — so a pass that creates a block or a variable gets the same id the
 > emitter would have made, and one golden test pins the hash. The source map is a side
 > table on the IR rather than a table the emitter keeps, so it travels with the project

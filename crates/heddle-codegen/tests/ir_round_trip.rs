@@ -61,7 +61,7 @@ fn compile(files: &[PathBuf], optimize: bool) -> Sb3 {
         },
     );
     assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
-    output.sb3
+    output.into_sb3()
 }
 
 #[track_caller]

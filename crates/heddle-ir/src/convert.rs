@@ -507,6 +507,12 @@ impl Costume {
     }
 }
 
+impl From<&Sb3Costume> for Costume {
+    fn from(costume: &Sb3Costume) -> Self {
+        Self::from_sb3(costume)
+    }
+}
+
 impl Value {
     fn to_json(&self) -> JsonValue {
         match self {

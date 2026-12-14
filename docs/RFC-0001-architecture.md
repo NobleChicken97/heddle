@@ -99,7 +99,9 @@ default.
 `Field` make the encoding of an input slot and a field explicit instead of a JSON array;
 and `Script` is a root plus a canvas position, so the stack is the `next` chain. Reading is
 fallible and writing is total, and every example — optimised and `--no-opt` — plus the
-aggregate converts there and back to an equal project (ADR-0006). The source map is a side
+aggregate converts there and back to an equal project (ADR-0006). The emitter constructs
+those blocks directly, so the graph a pass rewrites is the one codegen built and `Sb3` is
+only assembled at the write boundary (ADR-0013). The source map is a side
 table on `ProjectIr`: empty on the way in, ignored on the way out, carried through a pass,
 and pruned to the graph that is actually written (ADR-0012). The `Stmt`/`Value` view
 is what a pass builds by resolving ids over that graph; keeping the ids on the graph is

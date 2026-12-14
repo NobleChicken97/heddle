@@ -1,9 +1,9 @@
 //! Lowering from checked Heddle source to Scratch 3 blocks.
 //!
-//! This is a direct walk of the typed syntax tree into the block graph. The emitter writes
-//! `heddle_sb3` values directly; `heddle-ir` models the same graph for the passes that
-//! rewrite it, and converts to and from a project without loss (ADR-0006), but `build`
-//! does not route through it yet.
+//! This is a direct walk of the typed syntax tree into the block graph. The emitter builds
+//! [`heddle_ir::ProjectIr`] blocks, so a pass rewrites the graph codegen made rather than
+//! one reconstructed from `heddle_sb3` (ADR-0006, ADR-0010). Only the write boundary — the
+//! zip, and the map that describes the file — turns the IR back into `heddle_sb3` values.
 //!
 //! Coverage is deliberately explicit. Anything not yet lowered produces a diagnostic with
 //! a span instead of silently emitting nothing, because a project that loads but does the
@@ -12,9 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use heddle_hir::{Project as HirProject, Ty};
-use heddle_sb3::{Block, Id, Sb3, Target, assets::default_costume, input};
+use heddle_ir::{
+    Block, Field, Id, ListDef, Literal, NumberKind, ProjectIr, Script, TargetIr, Value as IrValue,
+    ValueRef, Variable,
+};
+use heddle_sb3::{Sb3, assets::default_costume};
 use heddle_syntax::{Span, SyntaxKind, SyntaxNode};
-use serde_json::{Value, json};
 
 /// One problem found while lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,10 +40,11 @@ pub use heddle_ir::{SourceMap, SourceSpan};
 /// What compilation produced.
 #[derive(Debug)]
 pub struct Output {
-    /// The project, ready to write.
-    pub sb3: Sb3,
-    /// Block id to source position.
-    pub map: SourceMap,
+    /// The project as an IR graph, before any pass. The emitter builds these blocks, so a
+    /// build no longer converts an `Sb3` into an IR merely to run the pipeline.
+    pub project: ProjectIr,
+    /// Asset bytes, keyed by `md5ext`. They travel beside the graph, as in [`Sb3`].
+    pub assets: BTreeMap<String, Vec<u8>>,
     /// Constructs that were not lowered.
     pub diagnostics: Vec<CodegenDiagnostic>,
     /// Number of blocks emitted.
@@ -103,6 +107,27 @@ impl Output {
     pub fn ok(&self) -> bool {
         self.diagnostics.is_empty()
     }
+
+    /// The project as an `Sb3`, borrowing the graph.
+    ///
+    /// The conversion lives at the write boundary on purpose: a caller that only writes the
+    /// project pays it once, and tests that assert on the wire shape can still do so.
+    #[must_use]
+    pub fn sb3(&self) -> Sb3 {
+        Sb3 {
+            project: self.project.to_project(),
+            assets: self.assets.clone(),
+        }
+    }
+
+    /// The project as an `Sb3`, taking the assets.
+    #[must_use]
+    pub fn into_sb3(self) -> Sb3 {
+        Sb3 {
+            project: self.project.to_project(),
+            assets: self.assets,
+        }
+    }
 }
 
 /// Compiles checked HIR plus its syntax trees into a Scratch project.
@@ -164,19 +189,17 @@ pub fn compile_with(
     compiler.run();
 
     let blocks = compiler.targets.iter().map(|t| t.blocks.len()).sum();
-    let sb3 = Sb3 {
-        project: heddle_sb3::Project {
-            targets: compiler.targets,
-            ..heddle_sb3::Project::default()
+    let project = ProjectIr {
+        targets: compiler.targets,
+        source_map: SourceMap {
+            blocks: compiler.map,
         },
-        assets: compiler.assets,
+        ..ProjectIr::default()
     };
 
     Output {
-        sb3,
-        map: SourceMap {
-            blocks: compiler.map,
-        },
+        project,
+        assets: compiler.assets,
         diagnostics: compiler.diagnostics,
         blocks,
         stats: compiler.stats,
@@ -186,7 +209,7 @@ pub fn compile_with(
 /// A value ready to sit in a Scratch input, plus what it means.
 #[derive(Debug, Clone)]
 struct Lowered {
-    input: Value,
+    input: ValueRef,
     ty: ValTy,
 }
 
@@ -198,11 +221,11 @@ enum ValTy {
 }
 
 impl ValTy {
-    fn wrap(self, block: &str) -> Value {
+    fn wrap(self, block: &Id) -> ValueRef {
         match self {
-            Self::Num => input::over_number(block),
-            Self::Text => input::over_text(block),
-            Self::Bool => input::block(block),
+            Self::Num => over_num(block.clone()),
+            Self::Text => over_text(block.clone()),
+            Self::Bool => as_block(block.clone()),
         }
     }
 }
@@ -232,33 +255,120 @@ fn declared_scalar_type(node: &SyntaxNode) -> Option<ValTy> {
     })
 }
 
-/// The primitive payload of `[1, [type, value]]`, if the input is a literal.
-fn primitive_input(input: &Value) -> Option<&Vec<Value>> {
-    let array = input.as_array()?;
-    if array.first()?.as_u64()? != 1 {
-        return None;
-    }
-    array.get(1)?.as_array()
+/// A numeric literal input: `[1, [4, "0"]]`.
+fn num_input(value: f64) -> ValueRef {
+    ValueRef::Literal(Literal::Number {
+        value,
+        kind: NumberKind::Plain,
+    })
 }
 
-fn primitive_number(input: &Value) -> Option<f64> {
-    let primitive = primitive_input(input)?;
-    match primitive.first()?.as_u64()? {
-        // number, positive number, positive integer, integer, angle
-        4..=8 => primitive.get(1)?.as_str()?.parse().ok(),
+/// A text literal input: `[1, [10, "hi"]]`.
+fn text_input(value: impl Into<String>) -> ValueRef {
+    ValueRef::Literal(Literal::Text(value.into()))
+}
+
+/// A boolean literal input, which Scratch encodes as text `true` or `false`.
+fn bool_input(value: bool) -> ValueRef {
+    text_input(if value { "true" } else { "false" })
+}
+
+/// A reporter over a numeric shadow: `[3, id, [4, "0"]]`.
+fn over_num(block: Id) -> ValueRef {
+    ValueRef::Shadowed {
+        block,
+        shadow: Literal::Number {
+            value: 0.0,
+            kind: NumberKind::Plain,
+        },
+    }
+}
+
+/// A reporter over a text shadow: `[3, id, [10, ""]]`.
+fn over_text(block: Id) -> ValueRef {
+    ValueRef::Shadowed {
+        block,
+        shadow: Literal::Text(String::new()),
+    }
+}
+
+/// A reporter or substack with no shadow: `[2, id]`.
+fn as_block(block: Id) -> ValueRef {
+    ValueRef::Block(block)
+}
+
+/// A menu shadow written as a bare id: `[1, id]`.
+fn as_menu(block: Id) -> ValueRef {
+    ValueRef::Menu(block)
+}
+
+/// A broadcast reference as a shadowed literal: `[1, [11, name, id]]`.
+fn broadcast_input(name: impl Into<String>, id: impl Into<String>) -> ValueRef {
+    ValueRef::Literal(Literal::Broadcast {
+        name: name.into(),
+        id: id.into(),
+    })
+}
+
+/// A field bound to a variable, list or broadcast id: `["x", "v…"]`.
+fn bound_field(value: impl Into<String>, id: impl Into<String>) -> Field {
+    Field::Bound {
+        value: value.into(),
+        id: id.into(),
+    }
+}
+
+/// A field with no id slot: `["abs"]`.
+fn plain_field(value: impl Into<String>) -> Field {
+    Field::Value(value.into())
+}
+
+/// A free-form text value, for a mutation or a variable initialiser.
+fn ir_text(value: impl Into<String>) -> IrValue {
+    IrValue::Text(value.into())
+}
+
+/// A free-form object, for a mutation. Keys sort in the IR, as `serde_json` sorts them.
+fn ir_object(pairs: impl IntoIterator<Item = (&'static str, IrValue)>) -> IrValue {
+    IrValue::Object(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
+}
+
+/// The value of an object key, for reading a mutation the emitter built.
+fn value_get<'a>(value: &'a IrValue, key: &str) -> Option<&'a IrValue> {
+    match value {
+        IrValue::Object(map) => map.get(key),
         _ => None,
     }
 }
 
-fn primitive_text(input: &Value) -> Option<&str> {
-    let primitive = primitive_input(input)?;
-    if primitive.first()?.as_u64()? != 10 {
-        return None;
+/// The text of a value, for reading a mutation the emitter built.
+fn value_str(value: &IrValue) -> Option<&str> {
+    match value {
+        IrValue::Text(text) => Some(text),
+        _ => None,
     }
-    primitive.get(1)?.as_str()
 }
 
-fn primitive_bool(input: &Value) -> Option<bool> {
+fn primitive_number(input: &ValueRef) -> Option<f64> {
+    match input {
+        ValueRef::Literal(Literal::Number { value, .. }) => Some(*value),
+        _ => None,
+    }
+}
+
+fn primitive_text(input: &ValueRef) -> Option<&str> {
+    match input {
+        ValueRef::Literal(Literal::Text(text)) => Some(text),
+        _ => None,
+    }
+}
+
+fn primitive_bool(input: &ValueRef) -> Option<bool> {
     match primitive_text(input)? {
         "true" => Some(true),
         "false" => Some(false),
@@ -268,21 +378,21 @@ fn primitive_bool(input: &Value) -> Option<bool> {
 
 fn number_literal(value: f64) -> Lowered {
     Lowered {
-        input: input::number(value),
+        input: num_input(value),
         ty: ValTy::Num,
     }
 }
 
 fn text_literal(value: String) -> Lowered {
     Lowered {
-        input: input::text(&value),
+        input: text_input(value),
         ty: ValTy::Text,
     }
 }
 
 fn bool_literal(value: bool) -> Lowered {
     Lowered {
-        input: input::boolean(value),
+        input: bool_input(value),
         ty: ValTy::Bool,
     }
 }
@@ -450,15 +560,15 @@ struct Chain {
 
 type HatParts = (
     &'static str,
-    BTreeMap<String, Value>,
-    BTreeMap<String, Value>,
+    BTreeMap<String, ValueRef>,
+    BTreeMap<String, Field>,
 );
 
 struct Compiler<'a> {
     project: &'a HirProject,
     files: &'a [heddle_syntax::Parse],
     diagnostics: Vec<CodegenDiagnostic>,
-    targets: Vec<Target>,
+    targets: Vec<TargetIr>,
     globals: BTreeMap<String, VarInfo>,
     global_lists: BTreeMap<String, ListInfo>,
     target_lists: BTreeMap<String, ListInfo>,
@@ -517,11 +627,11 @@ impl Compiler<'_> {
         if has_stage {
             // A stage with no costume is not a valid sb3; start with a placeholder and
             // let `costume` declarations rename it.
-            let mut stage = Target::stage();
+            let mut stage = TargetIr::stage();
             self.attach_costume(&mut stage, "backdrop1");
             self.targets.push(stage);
         } else {
-            let mut stage = Target::stage();
+            let mut stage = TargetIr::stage();
             self.attach_costume(&mut stage, "backdrop1");
             self.targets.push(stage);
         }
@@ -535,7 +645,7 @@ impl Compiler<'_> {
             .enumerate()
         {
             layer = i64::try_from(index).unwrap_or(0) + 1;
-            let mut target = Target::sprite(sprite.name.clone(), layer);
+            let mut target = TargetIr::sprite(sprite.name.clone(), layer);
             self.attach_costume(&mut target, "costume1");
             self.targets.push(target);
             self.sprite_targets.push(self.targets.len() - 1);
@@ -543,10 +653,10 @@ impl Compiler<'_> {
         let _ = layer;
     }
 
-    fn attach_costume(&mut self, target: &mut Target, name: &str) {
+    fn attach_costume(&mut self, target: &mut TargetIr, name: &str) {
         let (costume, bytes) = default_costume(name);
         let md5ext = costume.md5ext.clone();
-        target.costumes.push(costume);
+        target.costumes.push(heddle_ir::Costume::from(&costume));
         self.assets.insert(md5ext, bytes);
     }
 
@@ -566,9 +676,13 @@ impl Compiler<'_> {
                 },
             );
             if let Some(stage) = self.targets.first_mut() {
-                stage
-                    .variables
-                    .insert(id, (global.name.clone(), Value::from(0)));
+                stage.variables.insert(
+                    id,
+                    Variable {
+                        name: global.name.clone(),
+                        value: IrValue::Int(0),
+                    },
+                );
             }
         }
 
@@ -590,9 +704,13 @@ impl Compiler<'_> {
                     continue;
                 }
                 let id = heddle_ir::ids::variable_id(&target.name, &var.name);
-                target
-                    .variables
-                    .insert(id, (var.name.clone(), Value::from(0)));
+                target.variables.insert(
+                    id,
+                    Variable {
+                        name: var.name.clone(),
+                        value: IrValue::Int(0),
+                    },
+                );
             }
         }
     }
@@ -645,14 +763,14 @@ impl Compiler<'_> {
             else {
                 continue;
             };
-            // Numbers become JSON numbers; Scratch stores variable values untyped, but a
-            // numeric value is what the VM reads back as a number rather than a string.
+            // Numbers stay numbers; Scratch stores variable values untyped, but a numeric
+            // value is what the VM reads back as a number rather than a string.
             let numeric = direct_token(&expression, SyntaxKind::Int)
                 .or_else(|| direct_token(&expression, SyntaxKind::Float));
             let value = if let Some(token) = numeric {
                 token.text().parse::<f64>().map_or_else(
                     |_| literal_element(&expression),
-                    |number| Some(serde_json::json!(number)),
+                    |number| Some(IrValue::Float(number)),
                 )
             } else {
                 literal_element(&expression)
@@ -660,12 +778,12 @@ impl Compiler<'_> {
             let Some(value) = value else {
                 continue;
             };
-            if let Some(entry) = target
+            if let Some(variable) = target
                 .variables
                 .values_mut()
-                .find(|(variable, _)| variable == &name)
+                .find(|variable| variable.name == name)
             {
-                entry.1 = value;
+                variable.value = value;
             }
         }
     }
@@ -747,10 +865,10 @@ impl Compiler<'_> {
                 continue;
             };
             self.set_span(&item);
-            let mut hat = Block::hat(opcode, 0, y);
+            let mut hat = Block::new(opcode);
             hat.inputs = inputs;
             hat.fields = fields;
-            let hat_id = self.push_block(hat);
+            let hat_id = self.push_script(hat, 0, y);
             y += 200;
 
             let mut chain = Chain {
@@ -791,9 +909,13 @@ impl Compiler<'_> {
                 let unique = self.unique_var_name(&format!("{name}$ret"));
                 let id = self.local_var_id(&unique);
                 if let Some(target) = self.targets.get_mut(self.active) {
-                    target
-                        .variables
-                        .insert(id.clone(), (unique.clone(), Value::from(0)));
+                    target.variables.insert(
+                        id.clone(),
+                        Variable {
+                            name: unique.clone(),
+                            value: IrValue::Int(0),
+                        },
+                    );
                 }
                 Some(VarInfo {
                     name: unique,
@@ -838,27 +960,37 @@ impl Compiler<'_> {
             .map(|arg| if arg.ty == ValTy::Bool { "false" } else { "" })
             .collect();
 
-        let mutation = json!({
-            "tagName": "mutation",
-            "children": [],
-            "proccode": sig.proccode,
-            "argumentids": serde_json::to_string(&ids).unwrap_or_default(),
-            "argumentnames": serde_json::to_string(&names).unwrap_or_default(),
-            "argumentdefaults": serde_json::to_string(&defaults).unwrap_or_default(),
-            "warp": if sig.warp { "true" } else { "false" },
-        });
+        let mutation = ir_object([
+            ("tagName", ir_text("mutation")),
+            ("children", IrValue::Array(Vec::new())),
+            ("proccode", ir_text(sig.proccode.clone())),
+            (
+                "argumentids",
+                ir_text(serde_json::to_string(&ids).unwrap_or_default()),
+            ),
+            (
+                "argumentnames",
+                ir_text(serde_json::to_string(&names).unwrap_or_default()),
+            ),
+            (
+                "argumentdefaults",
+                ir_text(serde_json::to_string(&defaults).unwrap_or_default()),
+            ),
+            ("warp", ir_text(if sig.warp { "true" } else { "false" })),
+        ]);
 
         let mut prototype = Block::new("procedures_prototype");
         prototype.shadow = true;
         prototype.mutation = Some(mutation);
         let prototype_id = self.push_block(prototype);
 
-        let mut definition = Block::hat("procedures_definition", 0, *y);
+        let definition_y = *y;
         *y += 200;
+        let mut definition = Block::new("procedures_definition");
         definition
             .inputs
-            .insert("custom_block".to_owned(), json!([1, prototype_id]));
-        let definition_id = self.push_block(definition);
+            .insert("custom_block".to_owned(), as_menu(prototype_id.clone()));
+        let definition_id = self.push_script(definition, 0, definition_y);
 
         if let Some(target) = self.targets.get_mut(self.active) {
             if let Some(block) = target.blocks.get_mut(&prototype_id) {
@@ -925,7 +1057,7 @@ impl Compiler<'_> {
                     .and_then(|args| args.children().next())
                     .map(|arg| unquote(arg.text().to_string().as_str()).to_uppercase())
                     .unwrap_or_else(|| "SPACE".to_owned());
-                fields.insert("KEY_OPTION".to_owned(), json!([key]));
+                fields.insert("KEY_OPTION".to_owned(), plain_field(key));
                 "event_whenkeypressed"
             }
             "broadcast" => {
@@ -936,7 +1068,7 @@ impl Compiler<'_> {
                     .map(|arg| arg.text().to_string())
                     .unwrap_or_else(|| "message1".to_owned());
                 let id = self.broadcast_id(&name);
-                fields.insert("BROADCAST_OPTION".to_owned(), json!([name, id]));
+                fields.insert("BROADCAST_OPTION".to_owned(), bound_field(&name, &id));
                 "event_whenbroadcastreceived"
             }
             other => {
@@ -971,7 +1103,7 @@ impl Compiler<'_> {
                         let mut store = Block::new("data_setvariableto");
                         store
                             .fields
-                            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+                            .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
                         store.inputs.insert("VALUE".to_owned(), value.input);
                         self.push(chain, store);
                     }
@@ -1007,9 +1139,13 @@ impl Compiler<'_> {
                 let unique = self.unique_list_name(&name);
                 let id = self.local_list_id(&unique);
                 if let Some(target) = self.targets.get_mut(self.active) {
-                    target
-                        .lists
-                        .insert(id.clone(), (unique.clone(), Vec::new()));
+                    target.lists.insert(
+                        id.clone(),
+                        ListDef {
+                            name: unique.clone(),
+                            contents: Vec::new(),
+                        },
+                    );
                 }
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(name, Binding::List(ListInfo::scalar(unique, id, elem)));
@@ -1032,9 +1168,13 @@ impl Compiler<'_> {
             let id = self.local_var_id(&unique);
 
             if let Some(target) = self.targets.get_mut(self.active) {
-                target
-                    .variables
-                    .insert(id.clone(), (unique.clone(), Value::from(0)));
+                target.variables.insert(
+                    id.clone(),
+                    Variable {
+                        name: unique.clone(),
+                        value: IrValue::Int(0),
+                    },
+                );
             }
             if let Some(scope) = self.scopes.last_mut() {
                 scope.insert(
@@ -1069,9 +1209,13 @@ impl Compiler<'_> {
             let unique = self.unique_var_name(&format!("{base}.{field}"));
             let id = self.local_var_id(&unique);
             if let Some(target) = self.targets.get_mut(self.active) {
-                target
-                    .variables
-                    .insert(id.clone(), (unique.clone(), Value::from(0)));
+                target.variables.insert(
+                    id.clone(),
+                    Variable {
+                        name: unique.clone(),
+                        value: IrValue::Int(0),
+                    },
+                );
             }
             fields.insert(
                 field,
@@ -1088,10 +1232,12 @@ impl Compiler<'_> {
 
     fn unique_var_name(&mut self, preferred: &str) -> String {
         self.local_counter += 1;
-        let taken = self
-            .targets
-            .get(self.active)
-            .is_some_and(|target| target.variables.values().any(|(name, _)| name == preferred));
+        let taken = self.targets.get(self.active).is_some_and(|target| {
+            target
+                .variables
+                .values()
+                .any(|variable| variable.name == preferred)
+        });
         if taken {
             format!("{preferred}${}", self.local_counter)
         } else {
@@ -1179,7 +1325,7 @@ impl Compiler<'_> {
             let mut block = Block::new("data_setvariableto");
             block
                 .fields
-                .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+                .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
             block.inputs.insert("VALUE".to_owned(), value.input);
             self.push(chain, block);
         }
@@ -1206,10 +1352,10 @@ impl Compiler<'_> {
         let mut lowered = self.lower_value(file, value);
         if negate {
             let mut neg = Block::new("operator_subtract");
-            neg.inputs.insert("NUM1".to_owned(), input::number(0.0));
+            neg.inputs.insert("NUM1".to_owned(), num_input(0.0));
             neg.inputs.insert("NUM2".to_owned(), lowered.input);
             let id = self.push_block(neg);
-            lowered.input = input::over_number(&id);
+            lowered.input = over_num(id.clone());
         }
 
         let mut block = Block::new(if change {
@@ -1219,7 +1365,7 @@ impl Compiler<'_> {
         });
         block
             .fields
-            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+            .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
         block.inputs.insert("VALUE".to_owned(), lowered.input);
         self.push(chain, block);
     }
@@ -1253,7 +1399,7 @@ impl Compiler<'_> {
                 let mut store = Block::new("data_setvariableto");
                 store
                     .fields
-                    .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+                    .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
                 store.inputs.insert("VALUE".to_owned(), value.input);
                 self.push(chain, store);
             }
@@ -1262,12 +1408,12 @@ impl Compiler<'_> {
         // `stop this script` inside a custom block returns to the caller.
         let mut stop = Block::new("control_stop");
         stop.fields
-            .insert("STOP_OPTION".to_owned(), json!(["this script"]));
-        stop.mutation = Some(json!({
-            "tagName": "mutation",
-            "children": [],
-            "hasnext": "false",
-        }));
+            .insert("STOP_OPTION".to_owned(), plain_field("this script"));
+        stop.mutation = Some(ir_object([
+            ("tagName", ir_text("mutation")),
+            ("children", IrValue::Array(Vec::new())),
+            ("hasnext", ir_text("false")),
+        ]));
         self.push(chain, stop);
     }
 
@@ -1371,8 +1517,8 @@ impl Compiler<'_> {
             let value = self.lower_value(file, &value);
             let item = if change {
                 let mut get = Block::new("data_itemoflist");
-                get.inputs
-                    .insert("LIST".to_owned(), json!([info.name, info.id]));
+                get.fields
+                    .insert("LIST".to_owned(), bound_field(&info.name, &info.id));
                 get.inputs.insert("INDEX".to_owned(), index.clone());
                 let get_id = self.push_block(get);
                 let mut operation = Block::new(if negate {
@@ -1393,7 +1539,7 @@ impl Compiler<'_> {
             let mut block = Block::new("data_replaceitemoflist");
             block
                 .fields
-                .insert("LIST".to_owned(), json!([info.name, info.id]));
+                .insert("LIST".to_owned(), bound_field(&info.name, &info.id));
             block.inputs.insert("INDEX".to_owned(), index);
             block.inputs.insert("ITEM".to_owned(), item);
             self.push(chain, block);
@@ -1436,12 +1582,12 @@ impl Compiler<'_> {
 
         if let Some(then) = blocks.first() {
             if let Some(first) = self.nested(file, then, &id) {
-                self.set_input(&id, "SUBSTACK", input::substack(&first));
+                self.set_input(&id, "SUBSTACK", as_block(first.clone()));
             }
         }
         if let Some(otherwise) = blocks.get(1) {
             if let Some(first) = self.nested(file, otherwise, &id) {
-                self.set_input(&id, "SUBSTACK2", input::substack(&first));
+                self.set_input(&id, "SUBSTACK2", as_block(first.clone()));
             }
         }
     }
@@ -1464,7 +1610,7 @@ impl Compiler<'_> {
                         let id = self.push_block(negate);
                         block
                             .inputs
-                            .insert("CONDITION".to_owned(), input::block(&id));
+                            .insert("CONDITION".to_owned(), as_block(id.clone()));
                     }
                 }
             }
@@ -1474,7 +1620,7 @@ impl Compiler<'_> {
         let id = self.push(chain, block);
         if let Some(body) = body {
             if let Some(first) = self.nested(file, &body, &id) {
-                self.set_input(&id, "SUBSTACK", input::substack(&first));
+                self.set_input(&id, "SUBSTACK", as_block(first.clone()));
             }
         }
     }
@@ -1510,7 +1656,7 @@ impl Compiler<'_> {
         let start_value = self.lower_value(file, &start);
         let mut set = Block::new("data_setvariableto");
         set.fields
-            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+            .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
         set.inputs.insert("VALUE".to_owned(), start_value.input);
         self.push(chain, set);
 
@@ -1519,9 +1665,9 @@ impl Compiler<'_> {
             let mut block = Block::new("data_variable");
             block
                 .fields
-                .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+                .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
             let id = self.push_block(block);
-            input::over_number(&id)
+            over_num(id.clone())
         };
         let mut difference = Block::new("operator_subtract");
         difference.inputs.insert("NUM1".to_owned(), end_value.input);
@@ -1531,7 +1677,7 @@ impl Compiler<'_> {
         let mut repeat = Block::new("control_repeat");
         repeat
             .inputs
-            .insert("TIMES".to_owned(), input::over_number(&difference_id));
+            .insert("TIMES".to_owned(), over_num(difference_id.clone()));
         let repeat_id = self.push(chain, repeat);
 
         let mut body_chain = Chain {
@@ -1547,8 +1693,8 @@ impl Compiler<'_> {
 
         let mut step = Block::new("data_changevariableby");
         step.fields
-            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
-        step.inputs.insert("VALUE".to_owned(), input::number(1.0));
+            .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
+        step.inputs.insert("VALUE".to_owned(), num_input(1.0));
         self.push(&mut body_chain, step);
 
         if let Some(first) = body_chain.first.clone() {
@@ -1557,7 +1703,7 @@ impl Compiler<'_> {
                     block.parent = Some(repeat_id.clone());
                 }
             }
-            self.set_input(&repeat_id, "SUBSTACK", input::substack(&first));
+            self.set_input(&repeat_id, "SUBSTACK", as_block(first.clone()));
         }
     }
 
@@ -1568,9 +1714,13 @@ impl Compiler<'_> {
         let unique = self.unique_var_name(name);
         let id = self.local_var_id(&unique);
         if let Some(target) = self.targets.get_mut(self.active) {
-            target
-                .variables
-                .insert(id.clone(), (unique.clone(), Value::from(0)));
+            target.variables.insert(
+                id.clone(),
+                Variable {
+                    name: unique.clone(),
+                    value: IrValue::Int(0),
+                },
+            );
         }
         let info = VarInfo {
             name: unique,
@@ -1587,13 +1737,16 @@ impl Compiler<'_> {
         let args = call_args(call);
         let ids: Vec<&str> = sig.args.iter().map(|arg| arg.id.as_str()).collect();
         let mut block = Block::new("procedures_call");
-        block.mutation = Some(json!({
-            "tagName": "mutation",
-            "children": [],
-            "proccode": sig.proccode,
-            "argumentids": serde_json::to_string(&ids).unwrap_or_default(),
-            "warp": if sig.warp { "true" } else { "false" },
-        }));
+        block.mutation = Some(ir_object([
+            ("tagName", ir_text("mutation")),
+            ("children", IrValue::Array(Vec::new())),
+            ("proccode", ir_text(sig.proccode.clone())),
+            (
+                "argumentids",
+                ir_text(serde_json::to_string(&ids).unwrap_or_default()),
+            ),
+            ("warp", ir_text(if sig.warp { "true" } else { "false" })),
+        ]));
 
         for (arg_sig, arg_node) in sig.args.iter().zip(args.iter()) {
             let lowered = self.lower_value(file, arg_node);
@@ -1606,7 +1759,7 @@ impl Compiler<'_> {
         let mut block = Block::new("data_variable");
         block
             .fields
-            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+            .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
         self.push_block(block)
     }
 
@@ -1615,9 +1768,13 @@ impl Compiler<'_> {
         let name = self.unique_var_name(&format!("call${}", self.call_counter));
         let id = self.local_var_id(&name);
         if let Some(target) = self.targets.get_mut(self.active) {
-            target
-                .variables
-                .insert(id.clone(), (name.clone(), Value::from(0)));
+            target.variables.insert(
+                id.clone(),
+                Variable {
+                    name: name.clone(),
+                    value: IrValue::Int(0),
+                },
+            );
         }
         VarInfo { name, id, ty }
     }
@@ -1670,9 +1827,13 @@ impl Compiler<'_> {
             let unique = self.unique_var_name(&format!("__heddle_arg_{}", arg_sig.name));
             let id = self.local_var_id(&unique);
             if let Some(target) = self.targets.get_mut(self.active) {
-                target
-                    .variables
-                    .insert(id.clone(), (unique.clone(), Value::from(0)));
+                target.variables.insert(
+                    id.clone(),
+                    Variable {
+                        name: unique.clone(),
+                        value: IrValue::Int(0),
+                    },
+                );
             }
             let info = VarInfo {
                 name: unique,
@@ -1681,7 +1842,7 @@ impl Compiler<'_> {
             };
             let mut set = Block::new("data_setvariableto");
             set.fields
-                .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+                .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
             set.inputs.insert("VALUE".to_owned(), value.input);
             self.push(chain, set);
             scope.insert(arg_sig.name.clone(), Binding::Var(info));
@@ -1710,7 +1871,7 @@ impl Compiler<'_> {
                 .values()
                 .filter(|block| block.opcode == "procedures_call")
                 .filter_map(|block| block.mutation.as_ref())
-                .filter_map(|mutation| mutation.get("proccode").and_then(Value::as_str))
+                .filter_map(|mutation| value_get(mutation, "proccode").and_then(value_str))
                 .filter_map(|code| code.split_whitespace().next().map(str::to_owned))
                 .collect();
 
@@ -1719,14 +1880,10 @@ impl Compiler<'_> {
                 .iter()
                 .filter(|(_, block)| block.opcode == "procedures_definition")
                 .filter_map(|(id, block)| {
-                    let proto = block
-                        .inputs
-                        .get("custom_block")?
-                        .as_array()?
-                        .get(1)?
-                        .as_str()?;
+                    let proto = block.inputs.get("custom_block")?.block()?;
                     let proto = self.targets[index].blocks.get(proto)?;
-                    let code = proto.mutation.as_ref()?.get("proccode")?.as_str()?;
+                    let code = value_get(proto.mutation.as_ref()?, "proccode")?;
+                    let code = value_str(code)?;
                     Some((id.clone(), code.split_whitespace().next()?.to_owned()))
                 })
                 .collect();
@@ -1773,7 +1930,7 @@ impl Compiler<'_> {
                 let message = args
                     .first()
                     .map(|arg| self.lower_value(file, arg))
-                    .map_or_else(|| input::text(""), |lowered| lowered.input);
+                    .map_or_else(|| text_input(""), |lowered| lowered.input);
                 inputs.insert("MESSAGE".to_owned(), message);
                 if callee == "say" {
                     "looks_say"
@@ -1833,7 +1990,10 @@ impl Compiler<'_> {
                     .map(|arg| unquote(arg.text().to_string().as_str()))
                     .unwrap_or_else(|| "message1".to_owned());
                 let id = self.broadcast_id(&name);
-                inputs.insert("BROADCAST_INPUT".to_owned(), input::broadcast(&name, &id));
+                inputs.insert(
+                    "BROADCAST_INPUT".to_owned(),
+                    broadcast_input(name.clone(), id.clone()),
+                );
                 if callee == "broadcast" {
                     "event_broadcast"
                 } else {
@@ -1846,12 +2006,12 @@ impl Compiler<'_> {
                     .map(|arg| unquote(arg.text().to_string().as_str()))
                     .unwrap_or_else(|| "costume1".to_owned());
                 let menu = self.menu("looks_costume", "COSTUME", &name);
-                inputs.insert("COSTUME".to_owned(), input::menu(&menu));
+                inputs.insert("COSTUME".to_owned(), as_menu(menu.clone()));
                 "looks_switchcostumeto"
             }
             "create_clone" => {
                 let menu = self.menu("control_create_clone_of_menu", "CLONE_OPTION", "_myself_");
-                inputs.insert("CLONE_OPTION".to_owned(), input::menu(&menu));
+                inputs.insert("CLONE_OPTION".to_owned(), as_menu(menu.clone()));
                 "control_create_clone_of"
             }
             "add_to" => {
@@ -1863,7 +2023,7 @@ impl Compiler<'_> {
                     self.emit_packed_add(file, call, args.get(1), &list, chain);
                     return;
                 }
-                fields.insert("LIST".to_owned(), json!([list.name, list.id]));
+                fields.insert("LIST".to_owned(), bound_field(&list.name, &list.id));
                 inputs.insert("ITEM".to_owned(), self.arg(file, args.get(1), 0.0));
                 "data_addtolist"
             }
@@ -1880,10 +2040,10 @@ impl Compiler<'_> {
                     );
                     return;
                 }
-                fields.insert("LIST".to_owned(), json!([list.name, list.id]));
+                fields.insert("LIST".to_owned(), bound_field(&list.name, &list.id));
                 let index = match args.get(1) {
                     Some(node) => self.list_index_input(file, node),
-                    None => input::number(1.0),
+                    None => num_input(1.0),
                 };
                 inputs.insert("INDEX".to_owned(), index);
                 "data_deleteoflist"
@@ -1898,12 +2058,12 @@ impl Compiler<'_> {
                         let mut clear = Block::new("data_deletealloflist");
                         clear
                             .fields
-                            .insert("LIST".to_owned(), json!([field.name, field.id]));
+                            .insert("LIST".to_owned(), bound_field(&field.name, &field.id));
                         self.push(chain, clear);
                     }
                     return;
                 }
-                fields.insert("LIST".to_owned(), json!([list.name, list.id]));
+                fields.insert("LIST".to_owned(), bound_field(&list.name, &list.id));
                 "data_deletealloflist"
             }
             other => {
@@ -1923,8 +2083,12 @@ impl Compiler<'_> {
             };
             block
                 .fields
-                .insert("STOP_OPTION".to_owned(), json!([option]));
-            block.mutation = Some(json!({"tagName":"mutation","children":[],"hasnext":"false"}));
+                .insert("STOP_OPTION".to_owned(), plain_field(option));
+            block.mutation = Some(ir_object([
+                ("tagName", ir_text("mutation")),
+                ("children", IrValue::Array(Vec::new())),
+                ("hasnext", ir_text("false")),
+            ]));
         }
         self.push(chain, block);
     }
@@ -1965,19 +2129,19 @@ impl Compiler<'_> {
 
         match token.kind() {
             SyntaxKind::Int | SyntaxKind::Float => Lowered {
-                input: input::number(token.text().parse().unwrap_or(0.0)),
+                input: num_input(token.text().parse().unwrap_or(0.0)),
                 ty: ValTy::Num,
             },
             SyntaxKind::Str => Lowered {
-                input: input::text(&unquote(token.text())),
+                input: text_input(unquote(token.text())),
                 ty: ValTy::Text,
             },
             SyntaxKind::True => Lowered {
-                input: input::boolean(true),
+                input: bool_input(true),
                 ty: ValTy::Bool,
             },
             SyntaxKind::False => Lowered {
-                input: input::boolean(false),
+                input: bool_input(false),
                 ty: ValTy::Bool,
             },
             _ => self.error_value(),
@@ -2007,7 +2171,7 @@ impl Compiler<'_> {
                     let mut block = Block::new("data_variable");
                     block
                         .fields
-                        .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+                        .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
                     let id = self.push_block(block);
                     Lowered {
                         input: info.ty.wrap(&id),
@@ -2021,7 +2185,7 @@ impl Compiler<'_> {
                         "argument_reporter_string_number"
                     };
                     let mut block = Block::new(opcode);
-                    block.fields.insert("VALUE".to_owned(), json!([name]));
+                    block.fields.insert("VALUE".to_owned(), plain_field(name));
                     let id = self.push_block(block);
                     Lowered {
                         input: ty.wrap(&id),
@@ -2051,7 +2215,7 @@ impl Compiler<'_> {
             let mut block = Block::new("data_variable");
             block
                 .fields
-                .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+                .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
             let id = self.push_block(block);
             return Lowered {
                 input: info.ty.wrap(&id),
@@ -2104,7 +2268,7 @@ impl Compiler<'_> {
         let mut block = Block::new("data_variable");
         block
             .fields
-            .insert("VARIABLE".to_owned(), json!([info.name, info.id]));
+            .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
         let id = self.push_block(block);
         Lowered {
             input: info.ty.wrap(&id),
@@ -2175,10 +2339,10 @@ impl Compiler<'_> {
                 None
             };
 
-            let item = lowered.map_or_else(|| input::number(0.0), |lowered| lowered.input);
+            let item = lowered.map_or_else(|| num_input(0.0), |lowered| lowered.input);
             let mut add = Block::new("data_addtolist");
             add.fields
-                .insert("LIST".to_owned(), json!([field.name, field.id]));
+                .insert("LIST".to_owned(), bound_field(&field.name, &field.id));
             add.inputs.insert("ITEM".to_owned(), item);
             self.push(chain, add);
         }
@@ -2216,7 +2380,7 @@ impl Compiler<'_> {
         let mut block = Block::new("data_itemoflist");
         block
             .fields
-            .insert("LIST".to_owned(), json!([field.name, field.id]));
+            .insert("LIST".to_owned(), bound_field(&field.name, &field.id));
         block.inputs.insert("INDEX".to_owned(), index);
         let id = self.push_block(block);
         Lowered {
@@ -2263,7 +2427,7 @@ impl Compiler<'_> {
         } else {
             let mut get = Block::new("data_itemoflist");
             get.fields
-                .insert("LIST".to_owned(), json!([field.name, field.id]));
+                .insert("LIST".to_owned(), bound_field(&field.name, &field.id));
             get.inputs.insert("INDEX".to_owned(), index.clone());
             let get_id = self.push_block(get);
             let mut operation = Block::new(if op == AssignOp::Sub {
@@ -2282,7 +2446,7 @@ impl Compiler<'_> {
         let mut block = Block::new("data_replaceitemoflist");
         block
             .fields
-            .insert("LIST".to_owned(), json!([field.name, field.id]));
+            .insert("LIST".to_owned(), bound_field(&field.name, &field.id));
         block.inputs.insert("INDEX".to_owned(), index);
         block.inputs.insert("ITEM".to_owned(), item);
         self.push(chain, block);
@@ -2316,7 +2480,7 @@ impl Compiler<'_> {
         if opcode == "operator_not" {
             block.inputs.insert("OPERAND".to_owned(), inner.input);
         } else {
-            block.inputs.insert("NUM1".to_owned(), input::number(0.0));
+            block.inputs.insert("NUM1".to_owned(), num_input(0.0));
             block.inputs.insert("NUM2".to_owned(), inner.input);
         }
         let id = self.push_block(block);
@@ -2501,7 +2665,7 @@ impl Compiler<'_> {
             ValTy::Text => {
                 let mut join = Block::new("operator_join");
                 join.inputs.insert("STRING1".to_owned(), value.input);
-                join.inputs.insert("STRING2".to_owned(), input::text(""));
+                join.inputs.insert("STRING2".to_owned(), text_input(""));
                 let id = self.push_block(join);
                 Lowered {
                     input: ValTy::Text.wrap(&id),
@@ -2511,7 +2675,7 @@ impl Compiler<'_> {
             ValTy::Num => {
                 let mut add = Block::new("operator_add");
                 add.inputs.insert("NUM1".to_owned(), value.input);
-                add.inputs.insert("NUM2".to_owned(), input::number(0.0));
+                add.inputs.insert("NUM2".to_owned(), num_input(0.0));
                 let id = self.push_block(add);
                 Lowered {
                     input: ValTy::Num.wrap(&id),
@@ -2521,9 +2685,9 @@ impl Compiler<'_> {
             ValTy::Bool => {
                 // There is no boolean value in Scratch: truth is "not equal to empty/zero".
                 let zero = if value.ty == ValTy::Text {
-                    input::text("")
+                    text_input("")
                 } else {
-                    input::number(0.0)
+                    num_input(0.0)
                 };
                 let mut equals = Block::new("operator_equals");
                 equals.inputs.insert("OPERAND1".to_owned(), value.input);
@@ -2564,7 +2728,7 @@ impl Compiler<'_> {
             let ret_read = self.variable_block(&ret);
             let mut copy = Block::new("data_setvariableto");
             copy.fields
-                .insert("VARIABLE".to_owned(), json!([temp.name, temp.id]));
+                .insert("VARIABLE".to_owned(), bound_field(&temp.name, &temp.id));
             copy.inputs
                 .insert("VALUE".to_owned(), ret.ty.wrap(&ret_read));
             let copy_id = self.push_block(copy);
@@ -2585,7 +2749,9 @@ impl Compiler<'_> {
                         (name.to_owned(), id.clone())
                     };
                     let mut block = Block::new("data_lengthoflist");
-                    block.fields.insert("LIST".to_owned(), json!([name, id]));
+                    block
+                        .fields
+                        .insert("LIST".to_owned(), bound_field(&name, &id));
                     let id = self.push_block(block);
                     return Lowered {
                         input: ValTy::Num.wrap(&id),
@@ -2618,7 +2784,7 @@ impl Compiler<'_> {
                 let mut block = Block::new("data_listcontainsitem");
                 block
                     .fields
-                    .insert("LIST".to_owned(), json!([list.name, list.id]));
+                    .insert("LIST".to_owned(), bound_field(&list.name, &list.id));
                 block.inputs.insert("ITEM".to_owned(), item);
                 let id = self.push_block(block);
                 Lowered {
@@ -2627,14 +2793,12 @@ impl Compiler<'_> {
                 }
             }
             "join" => {
-                let left = args.first().map_or_else(
-                    || input::text(""),
-                    |node| self.lower_value(file, node).input,
-                );
-                let right = args.get(1).map_or_else(
-                    || input::text(""),
-                    |node| self.lower_value(file, node).input,
-                );
+                let left = args
+                    .first()
+                    .map_or_else(|| text_input(""), |node| self.lower_value(file, node).input);
+                let right = args
+                    .get(1)
+                    .map_or_else(|| text_input(""), |node| self.lower_value(file, node).input);
                 if self.optimize {
                     if let (Some(a), Some(b)) = (primitive_text(&left), primitive_text(&right)) {
                         let mut joined = String::with_capacity(a.len() + b.len());
@@ -2654,13 +2818,12 @@ impl Compiler<'_> {
                 }
             }
             "letter_at" => {
-                let text = args.first().map_or_else(
-                    || input::text(""),
-                    |node| self.lower_value(file, node).input,
-                );
+                let text = args
+                    .first()
+                    .map_or_else(|| text_input(""), |node| self.lower_value(file, node).input);
                 let letter = match args.get(1) {
                     Some(node) => self.list_index_input(file, node),
-                    None => input::number(1.0),
+                    None => num_input(1.0),
                 };
                 let mut block = Block::new("operator_letter_of");
                 block.inputs.insert("LETTER".to_owned(), letter);
@@ -2672,13 +2835,12 @@ impl Compiler<'_> {
                 }
             }
             "to_number" => {
-                let value = args.first().map_or_else(
-                    || input::number(0.0),
-                    |node| self.lower_value(file, node).input,
-                );
+                let value = args
+                    .first()
+                    .map_or_else(|| num_input(0.0), |node| self.lower_value(file, node).input);
                 let mut block = Block::new("operator_add");
                 block.inputs.insert("NUM1".to_owned(), value);
-                block.inputs.insert("NUM2".to_owned(), input::number(0.0));
+                block.inputs.insert("NUM2".to_owned(), num_input(0.0));
                 let id = self.push_block(block);
                 Lowered {
                     input: ValTy::Num.wrap(&id),
@@ -2686,13 +2848,12 @@ impl Compiler<'_> {
                 }
             }
             "to_string" => {
-                let value = args.first().map_or_else(
-                    || input::text(""),
-                    |node| self.lower_value(file, node).input,
-                );
+                let value = args
+                    .first()
+                    .map_or_else(|| text_input(""), |node| self.lower_value(file, node).input);
                 let mut block = Block::new("operator_join");
                 block.inputs.insert("STRING1".to_owned(), value);
-                block.inputs.insert("STRING2".to_owned(), input::text(""));
+                block.inputs.insert("STRING2".to_owned(), text_input(""));
                 let id = self.push_block(block);
                 Lowered {
                     input: ValTy::Text.wrap(&id),
@@ -2712,7 +2873,7 @@ impl Compiler<'_> {
                 let mut block = Block::new("looks_costumenumbername");
                 block
                     .fields
-                    .insert("NUMBER_NAME".to_owned(), json!(["number"]));
+                    .insert("NUMBER_NAME".to_owned(), plain_field("number"));
                 let id = self.push_block(block);
                 Lowered {
                     input: ValTy::Num.wrap(&id),
@@ -2723,7 +2884,7 @@ impl Compiler<'_> {
                 let mut block = Block::new("looks_costumenumbername");
                 block
                     .fields
-                    .insert("NUMBER_NAME".to_owned(), json!(["name"]));
+                    .insert("NUMBER_NAME".to_owned(), plain_field("name"));
                 let id = self.push_block(block);
                 Lowered {
                     input: ValTy::Text.wrap(&id),
@@ -2751,7 +2912,7 @@ impl Compiler<'_> {
                 let mut block = Block::new("sensing_keypressed");
                 block
                     .inputs
-                    .insert("KEY_OPTION".to_owned(), input::menu(&menu));
+                    .insert("KEY_OPTION".to_owned(), as_menu(menu.clone()));
                 let id = self.push_block(block);
                 Lowered {
                     input: ValTy::Bool.wrap(&id),
@@ -2772,7 +2933,7 @@ impl Compiler<'_> {
                 let mut block = Block::new("sensing_touchingobject");
                 block
                     .inputs
-                    .insert("TOUCHINGOBJECTMENU".to_owned(), input::menu(&menu));
+                    .insert("TOUCHINGOBJECTMENU".to_owned(), as_menu(menu.clone()));
                 let id = self.push_block(block);
                 Lowered {
                     input: ValTy::Bool.wrap(&id),
@@ -2786,7 +2947,9 @@ impl Compiler<'_> {
                     None => self.error_value(),
                 };
                 let mut block = Block::new("operator_mathop");
-                block.fields.insert("OPERATOR".to_owned(), json!([callee]));
+                block
+                    .fields
+                    .insert("OPERATOR".to_owned(), plain_field(callee));
                 block.inputs.insert("NUM".to_owned(), value.input);
                 let id = self.push_block(block);
                 Lowered {
@@ -2809,9 +2972,9 @@ impl Compiler<'_> {
         }
     }
 
-    fn arg(&mut self, file: usize, arg: Option<&SyntaxNode>, default: f64) -> Value {
+    fn arg(&mut self, file: usize, arg: Option<&SyntaxNode>, default: f64) -> ValueRef {
         arg.map_or_else(
-            || input::number(default),
+            || num_input(default),
             |arg| self.lower_value(file, arg).input,
         )
     }
@@ -2840,7 +3003,7 @@ impl Compiler<'_> {
         let taken = self
             .targets
             .get(self.active)
-            .is_some_and(|target| target.lists.values().any(|(name, _)| name == preferred));
+            .is_some_and(|target| target.lists.values().any(|list| list.name == preferred));
         if taken {
             format!("{preferred}${}", self.local_counter)
         } else {
@@ -2891,7 +3054,13 @@ impl Compiler<'_> {
             let elements = bake_elements(&declaration);
             let id = heddle_ir::ids::list_id(&self.active_name(), &name);
             if let Some(target) = self.targets.get_mut(self.active) {
-                target.lists.insert(id.clone(), (name.clone(), elements));
+                target.lists.insert(
+                    id.clone(),
+                    ListDef {
+                        name: name.clone(),
+                        contents: elements,
+                    },
+                );
             }
             self.target_lists
                 .insert(name.clone(), ListInfo::scalar(name, id, elem));
@@ -2901,7 +3070,7 @@ impl Compiler<'_> {
     fn collect_global_lists(&mut self) {
         let files = self.files;
         let mut packed_found: Vec<(String, Vec<(String, ValTy)>)> = Vec::new();
-        let mut scalar_found: Vec<(String, ValTy, Vec<Value>)> = Vec::new();
+        let mut scalar_found: Vec<(String, ValTy, Vec<IrValue>)> = Vec::new();
 
         for parsed in files {
             for node in parsed.syntax().descendants() {
@@ -2930,7 +3099,13 @@ impl Compiler<'_> {
         for (name, elem, elements) in scalar_found {
             let id = heddle_ir::ids::list_id("Stage", &name);
             if let Some(stage) = self.targets.first_mut() {
-                stage.lists.insert(id.clone(), (name.clone(), elements));
+                stage.lists.insert(
+                    id.clone(),
+                    ListDef {
+                        name: name.clone(),
+                        contents: elements,
+                    },
+                );
             }
             self.global_lists
                 .insert(name.clone(), ListInfo::scalar(name, id, elem));
@@ -2952,16 +3127,26 @@ impl Compiler<'_> {
         let failed_id = heddle_ir::ids::list_id("Stage", "heddle_tests_failed");
         let current_id = self.variable_id("Stage", "heddle_test_current");
         if let Some(stage) = self.targets.first_mut() {
-            stage
-                .lists
-                .insert(run_id.clone(), ("heddle_tests_run".to_owned(), Vec::new()));
+            stage.lists.insert(
+                run_id.clone(),
+                ListDef {
+                    name: "heddle_tests_run".to_owned(),
+                    contents: Vec::new(),
+                },
+            );
             stage.lists.insert(
                 failed_id.clone(),
-                ("heddle_tests_failed".to_owned(), Vec::new()),
+                ListDef {
+                    name: "heddle_tests_failed".to_owned(),
+                    contents: Vec::new(),
+                },
             );
             stage.variables.insert(
                 current_id.clone(),
-                ("heddle_test_current".to_owned(), Value::from("")),
+                Variable {
+                    name: "heddle_test_current".to_owned(),
+                    value: IrValue::Text(String::new()),
+                },
             );
         }
         self.test_run = Some(ListInfo::scalar(
@@ -3011,10 +3196,13 @@ impl Compiler<'_> {
 
         let message = Self::test_broadcast(position);
         let broadcast = self.broadcast_id(&message);
-        let mut hat = Block::hat("event_whenbroadcastreceived", 0, *y);
-        hat.fields
-            .insert("BROADCAST_OPTION".to_owned(), json!([message, broadcast]));
-        let hat_id = self.push_block(hat);
+        let hat_y = *y;
+        let mut hat = Block::new("event_whenbroadcastreceived");
+        hat.fields.insert(
+            "BROADCAST_OPTION".to_owned(),
+            bound_field(message, broadcast),
+        );
+        let hat_id = self.push_script(hat, 0, hat_y);
         *y += 200;
 
         let mut chain = Chain {
@@ -3026,9 +3214,12 @@ impl Compiler<'_> {
         // test calls can attribute its failure without the name being baked into the callee.
         if let Some(current) = self.test_current.clone() {
             let mut set = Block::new("data_setvariableto");
-            set.fields
-                .insert("VARIABLE".to_owned(), json!([current.name, current.id]));
-            set.inputs.insert("VALUE".to_owned(), input::text(&name));
+            set.fields.insert(
+                "VARIABLE".to_owned(),
+                bound_field(&current.name, &current.id),
+            );
+            set.inputs
+                .insert("VALUE".to_owned(), text_input(name.clone()));
             self.push(&mut chain, set);
         }
 
@@ -3036,8 +3227,9 @@ impl Compiler<'_> {
         if let Some(run) = self.test_run.clone() {
             let mut add = Block::new("data_addtolist");
             add.fields
-                .insert("LIST".to_owned(), json!([run.name, run.id]));
-            add.inputs.insert("ITEM".to_owned(), input::text(&name));
+                .insert("LIST".to_owned(), bound_field(&run.name, &run.id));
+            add.inputs
+                .insert("ITEM".to_owned(), text_input(name.clone()));
             self.push(&mut chain, add);
         }
 
@@ -3059,7 +3251,7 @@ impl Compiler<'_> {
             let mut start = Block::new("event_broadcast");
             start.inputs.insert(
                 "BROADCAST_INPUT".to_owned(),
-                input::broadcast(&message, &broadcast),
+                broadcast_input(message.clone(), broadcast.clone()),
             );
             self.push(&mut chain, start);
         }
@@ -3082,15 +3274,15 @@ impl Compiler<'_> {
 
         let y = self.targets.first().map_or(0, |stage| {
             stage
-                .blocks
-                .values()
-                .filter_map(|block| block.y)
+                .scripts
+                .iter()
+                .filter_map(|script| script.y)
                 .max()
                 .unwrap_or(0)
         }) + 200;
 
-        let hat = Block::hat("event_whenflagclicked", 0, y);
-        let hat_id = self.push_block(hat);
+        let hat = Block::new("event_whenflagclicked");
+        let hat_id = self.push_script(hat, 0, y);
         let mut chain = Chain {
             first: Some(hat_id.clone()),
             last: Some(hat_id),
@@ -3101,7 +3293,7 @@ impl Compiler<'_> {
         let mut start = Block::new("event_broadcast");
         start.inputs.insert(
             "BROADCAST_INPUT".to_owned(),
-            input::broadcast(&message, &broadcast),
+            broadcast_input(message.clone(), broadcast.clone()),
         );
         self.push(&mut chain, start);
     }
@@ -3151,7 +3343,7 @@ impl Compiler<'_> {
                 let mut not = Block::new("operator_not");
                 not.inputs.insert("OPERAND".to_owned(), condition.input);
                 let id = self.push_block(not);
-                input::block(&id)
+                as_block(id.clone())
             }
             "assert_eq" | "assert_ne" => {
                 let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
@@ -3167,11 +3359,11 @@ impl Compiler<'_> {
                 if callee == "assert_eq" {
                     let mut not = Block::new("operator_not");
                     not.inputs
-                        .insert("OPERAND".to_owned(), input::block(&equals_id));
+                        .insert("OPERAND".to_owned(), as_block(equals_id.clone()));
                     let id = self.push_block(not);
-                    input::block(&id)
+                    as_block(id.clone())
                 } else {
-                    input::block(&equals_id)
+                    as_block(equals_id.clone())
                 }
             }
             _ => return,
@@ -3187,31 +3379,30 @@ impl Compiler<'_> {
     ///
     /// The runner splits an entry on the first `": "`, so the shape of the message is part
     /// of the contract between codegen and `heddle test`.
-    fn test_message(&mut self, callee: &str) -> Option<Value> {
+    fn test_message(&mut self, callee: &str) -> Option<ValueRef> {
         let current = self.test_current.clone()?;
         let read = self.variable_block(&current);
 
         let mut inner = Block::new("operator_join");
         inner
             .inputs
-            .insert("STRING1".to_owned(), input::block(&read));
-        inner.inputs.insert("STRING2".to_owned(), input::text(": "));
+            .insert("STRING1".to_owned(), as_block(read.clone()));
+        inner.inputs.insert("STRING2".to_owned(), text_input(": "));
         let inner_id = self.push_block(inner);
 
         let mut outer = Block::new("operator_join");
         outer
             .inputs
-            .insert("STRING1".to_owned(), input::block(&inner_id));
-        outer.inputs.insert(
-            "STRING2".to_owned(),
-            input::text(&format!("{callee} failed")),
-        );
+            .insert("STRING1".to_owned(), as_block(inner_id.clone()));
+        outer
+            .inputs
+            .insert("STRING2".to_owned(), text_input(format!("{callee} failed")));
         let outer_id = self.push_block(outer);
-        Some(input::block(&outer_id))
+        Some(as_block(outer_id.clone()))
     }
 
     /// Emits `if <condition> { add_to(heddle_tests_failed, message) }`.
-    fn emit_test_failure(&mut self, chain: &mut Chain, condition: Value, message: Value) {
+    fn emit_test_failure(&mut self, chain: &mut Chain, condition: ValueRef, message: ValueRef) {
         let Some(log) = self.test_log.clone() else {
             return;
         };
@@ -3226,7 +3417,7 @@ impl Compiler<'_> {
         };
         let mut add = Block::new("data_addtolist");
         add.fields
-            .insert("LIST".to_owned(), json!([log.name, log.id]));
+            .insert("LIST".to_owned(), bound_field(&log.name, &log.id));
         add.inputs.insert("ITEM".to_owned(), message);
         self.push(&mut inner, add);
 
@@ -3236,7 +3427,7 @@ impl Compiler<'_> {
                     entry.parent = Some(if_id.clone());
                 }
             }
-            self.set_input(&if_id, "SUBSTACK", input::substack(&first));
+            self.set_input(&if_id, "SUBSTACK", as_block(first.clone()));
         }
     }
 
@@ -3283,7 +3474,13 @@ impl Compiler<'_> {
                 self.targets.get_mut(self.active)
             };
             if let Some(target) = target {
-                target.lists.insert(id.clone(), (name.clone(), Vec::new()));
+                target.lists.insert(
+                    id.clone(),
+                    ListDef {
+                        name: name.clone(),
+                        contents: Vec::new(),
+                    },
+                );
             }
             packed.push(PackedField {
                 field: field.clone(),
@@ -3314,7 +3511,7 @@ impl Compiler<'_> {
                 let mut clear = Block::new("data_deletealloflist");
                 clear
                     .fields
-                    .insert("LIST".to_owned(), json!([field.name, field.id]));
+                    .insert("LIST".to_owned(), bound_field(&field.name, &field.id));
                 self.push(chain, clear);
             }
             let non_empty = statement
@@ -3334,7 +3531,7 @@ impl Compiler<'_> {
         let mut clear = Block::new("data_deletealloflist");
         clear
             .fields
-            .insert("LIST".to_owned(), json!([info.name, info.id]));
+            .insert("LIST".to_owned(), bound_field(&info.name, &info.id));
         self.push(chain, clear);
 
         let Some(array) = statement
@@ -3347,22 +3544,22 @@ impl Compiler<'_> {
         for element in array.children() {
             let value = self.lower_value(file, &element);
             let mut add = Block::new("data_addtolist");
-            add.inputs
-                .insert("LIST".to_owned(), json!([info.name, info.id]));
+            add.fields
+                .insert("LIST".to_owned(), bound_field(&info.name, &info.id));
             add.inputs.insert("ITEM".to_owned(), value.input);
             self.push(chain, add);
         }
     }
 
     /// Heddle indexes lists from zero; Scratch indexes from one.
-    fn list_index_input(&mut self, file: usize, index: &SyntaxNode) -> Value {
+    fn list_index_input(&mut self, file: usize, index: &SyntaxNode) -> ValueRef {
         if let Some(value) = integer_literal(index) {
-            return input::number(value + 1.0);
+            return num_input(value + 1.0);
         }
         let lowered = self.lower_value(file, index);
         let mut block = Block::new("operator_add");
         block.inputs.insert("NUM1".to_owned(), lowered.input);
-        block.inputs.insert("NUM2".to_owned(), input::number(1.0));
+        block.inputs.insert("NUM2".to_owned(), num_input(1.0));
         let id = self.push_block(block);
         ValTy::Num.wrap(&id)
     }
@@ -3385,7 +3582,7 @@ impl Compiler<'_> {
         let mut block = Block::new("data_itemoflist");
         block
             .fields
-            .insert("LIST".to_owned(), json!([info.name, info.id]));
+            .insert("LIST".to_owned(), bound_field(&info.name, &info.id));
         block.inputs.insert("INDEX".to_owned(), index);
         let id = self.push_block(block);
         Lowered {
@@ -3396,13 +3593,13 @@ impl Compiler<'_> {
 
     fn lookup_var(&self, name: &str) -> Option<VarInfo> {
         let target = self.targets.get(self.active)?;
-        if let Some((id, (name, _))) = target
+        if let Some((id, variable)) = target
             .variables
             .iter()
-            .find(|(_, (var_name, _))| var_name == name)
+            .find(|(_, variable)| variable.name == name)
         {
             return Some(VarInfo {
-                name: name.clone(),
+                name: variable.name.clone(),
                 id: id.clone(),
                 ty: ValTy::Num,
             });
@@ -3436,6 +3633,22 @@ impl Compiler<'_> {
             id.clone(),
             SourceSpan::new(self.active_file, self.span.start(), self.span.end()),
         );
+        id
+    }
+
+    /// Pushes a hat and records it as a script root at `(x, y)`.
+    ///
+    /// The IR has no per-block `topLevel` flag: a script is a root id and a canvas position,
+    /// so the emitter registers one here instead of setting flags the IR would drop.
+    fn push_script(&mut self, block: Block, x: i64, y: i64) -> Id {
+        let id = self.push_block(block);
+        if let Some(target) = self.targets.get_mut(self.active) {
+            target.scripts.push(Script {
+                root: id.clone(),
+                x: Some(x),
+                y: Some(y),
+            });
+        }
         id
     }
 
@@ -3502,7 +3715,7 @@ impl Compiler<'_> {
         Some(first)
     }
 
-    fn set_input(&mut self, id: &Id, name: &str, value: Value) {
+    fn set_input(&mut self, id: &Id, name: &str, value: ValueRef) {
         if let Some(target) = self.targets.get_mut(self.active) {
             if let Some(block) = target.blocks.get_mut(id) {
                 block.inputs.insert(name.to_owned(), value);
@@ -3513,7 +3726,7 @@ impl Compiler<'_> {
     fn menu(&mut self, opcode: &str, field: &str, value: &str) -> Id {
         let mut block = Block::new(opcode);
         block.shadow = true;
-        block.fields.insert(field.to_owned(), json!([value]));
+        block.fields.insert(field.to_owned(), plain_field(value));
         self.push_block(block)
     }
 
@@ -3528,7 +3741,7 @@ impl Compiler<'_> {
 
     fn error_value(&self) -> Lowered {
         Lowered {
-            input: input::number(0.0),
+            input: num_input(0.0),
             ty: ValTy::Num,
         }
     }
@@ -3600,7 +3813,7 @@ fn normalise_key(key: &str) -> String {
 }
 
 /// Every block reachable from a top-level script, including shadow prototypes.
-fn script_blocks(target: &Target, start: &str) -> Vec<Id> {
+fn script_blocks(target: &TargetIr, start: &str) -> Vec<Id> {
     let mut seen: BTreeSet<Id> = BTreeSet::new();
     let mut stack = vec![start.to_owned()];
     while let Some(id) = stack.pop() {
@@ -3614,10 +3827,8 @@ fn script_blocks(target: &Target, start: &str) -> Vec<Id> {
             stack.push(next.clone());
         }
         for value in block.inputs.values() {
-            if let Some(parts) = value.as_array() {
-                if let Some(child) = parts.get(1).and_then(Value::as_str) {
-                    stack.push(child.to_owned());
-                }
+            if let Some(child) = value.block() {
+                stack.push(child.clone());
             }
         }
     }
@@ -3755,7 +3966,7 @@ fn declared_or_inferred_list_elem(node: &SyntaxNode) -> Option<ValTy> {
 }
 
 /// Literal elements of an array initialiser, baked into the project's list contents.
-fn bake_elements(node: &SyntaxNode) -> Vec<Value> {
+fn bake_elements(node: &SyntaxNode) -> Vec<IrValue> {
     let Some(array) = node
         .children()
         .find(|child| child.kind() == SyntaxKind::ArrayExpr)
@@ -3782,7 +3993,7 @@ fn integer_literal(node: &SyntaxNode) -> Option<f64> {
     }
 }
 
-fn literal_element(expr: &SyntaxNode) -> Option<Value> {
+fn literal_element(expr: &SyntaxNode) -> Option<IrValue> {
     let token = expr
         .children_with_tokens()
         .filter_map(|element| element.into_token())
@@ -3791,11 +4002,11 @@ fn literal_element(expr: &SyntaxNode) -> Option<Value> {
     match token.kind() {
         SyntaxKind::Int | SyntaxKind::Float => {
             let value: f64 = token.text().parse().ok()?;
-            Some(Value::String(format!("{value}")))
+            Some(IrValue::Text(format!("{value}")))
         }
-        SyntaxKind::Str => Some(Value::String(unquote(token.text()))),
-        SyntaxKind::True => Some(Value::String("true".to_owned())),
-        SyntaxKind::False => Some(Value::String("false".to_owned())),
+        SyntaxKind::Str => Some(IrValue::Text(unquote(token.text()))),
+        SyntaxKind::True => Some(IrValue::Text("true".to_owned())),
+        SyntaxKind::False => Some(IrValue::Text("false".to_owned())),
         _ => None,
     }
 }
@@ -3848,12 +4059,12 @@ mod tests {
         build_with(src, true)
     }
 
-    fn sprite_blocks(out: &super::Output) -> &std::collections::BTreeMap<String, super::Block> {
-        &out.sb3.project.targets[1].blocks
+    fn sprite_blocks(out: &super::Output) -> std::collections::BTreeMap<String, heddle_sb3::Block> {
+        out.sb3().project.targets[1].blocks.clone()
     }
 
     fn stage_variables(out: &super::Output) -> Vec<String> {
-        out.sb3.project.targets[0]
+        out.sb3().project.targets[0]
             .variables
             .values()
             .map(|(name, _)| name.clone())
@@ -3881,7 +4092,7 @@ mod tests {
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
 
-        let target = &out.sb3.project.targets[1];
+        let target = &out.sb3().project.targets[1];
         let mut names: Vec<String> = target
             .lists
             .values()
@@ -3942,7 +4153,7 @@ mod tests {
             "sprite Cat {\n    var xs: list<f64> = []\n    when flag { add_to(xs, 1.0) }\n}\n",
         );
         assert!(out.ok(), "{:?}", out.diagnostics);
-        let target = &out.sb3.project.targets[1];
+        let target = &out.sb3().project.targets[1];
         assert_eq!(target.lists.len(), 1);
     }
 
@@ -3952,7 +4163,7 @@ mod tests {
             "sprite Cat {\n    var xs: list<f64> = [1.0, 2.0]\n    when flag { say(length(xs)) }\n}\n",
         );
         assert!(out.ok(), "{:?}", out.diagnostics);
-        let target = &out.sb3.project.targets[1];
+        let target = &out.sb3().project.targets[1];
         assert_eq!(target.lists.len(), 1);
         let (name, items) = target.lists.values().next().expect("a list");
         assert_eq!(name, "xs");
@@ -4213,7 +4424,7 @@ mod tests {
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
         assert!(
-            out.sb3.project.targets[1]
+            out.sb3().project.targets[1]
                 .variables
                 .values()
                 .any(|(name, _)| name == "n"),
@@ -4225,10 +4436,13 @@ mod tests {
     fn emits_a_source_map_for_every_block() {
         let out = build("sprite Cat { when flag { say(\"a\") } }");
         for id in sprite_blocks(&out).keys() {
-            assert!(out.map.blocks.contains_key(id), "no map entry for {id}");
+            assert!(
+                out.project.source_map.blocks.contains_key(id),
+                "no map entry for {id}"
+            );
         }
 
-        let json = out.map.to_json(&["main.hd".to_owned()]);
+        let json = out.project.source_map.to_json(&["main.hd".to_owned()]);
         let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         assert_eq!(value["version"], 1);
         assert!(
@@ -4246,11 +4460,16 @@ mod tests {
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
 
-        let (say, _) = sprite_blocks(&out)
+        let blocks = sprite_blocks(&out);
+        let (say, _) = blocks
             .iter()
             .find(|(_, block)| block.opcode == "looks_say")
             .expect("the say");
-        let span = out.map.get(say).expect("the say has a source");
+        let span = out
+            .project
+            .source_map
+            .get(say)
+            .expect("the say has a source");
         assert_eq!(span.file, 0);
         let text = &src[span.start as usize..span.end as usize];
         // A CST node's range starts at its leading trivia, so the slice may carry the space
@@ -4266,13 +4485,13 @@ mod tests {
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
 
-        let names: Vec<&str> = out.sb3.project.targets[1]
+        let names: Vec<String> = out.sb3().project.targets[1]
             .variables
             .values()
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _)| name.clone())
             .collect();
-        assert!(names.contains(&"v.x"), "{names:?}");
-        assert!(names.contains(&"v.y"), "{names:?}");
+        assert!(names.iter().any(|name| name == "v.x"), "{names:?}");
+        assert!(names.iter().any(|name| name == "v.y"), "{names:?}");
 
         assert!(
             sprite_blocks(&out)
@@ -4290,7 +4509,7 @@ mod tests {
         assert!(blocks.values().any(|b| b.opcode == "control_repeat"));
         assert!(blocks.values().any(|b| b.opcode == "data_changevariableby"));
         assert!(
-            out.sb3.project.targets[1]
+            out.sb3().project.targets[1]
                 .variables
                 .values()
                 .any(|(name, _)| name == "i")
@@ -4317,8 +4536,8 @@ mod tests {
     #[test]
     fn compilation_is_deterministic() {
         let src = "sprite Cat { when flag { say(\"a\") wait(1.0) } }";
-        let first = build(src).sb3.to_bytes().expect("bytes");
-        let second = build(src).sb3.to_bytes().expect("bytes");
+        let first = build(src).sb3().to_bytes().expect("bytes");
+        let second = build(src).sb3().to_bytes().expect("bytes");
         assert_eq!(first, second);
     }
 
@@ -4334,7 +4553,7 @@ mod tests {
                 .any(|block| block.opcode.starts_with("operator_")),
             "no operator blocks should survive constant folding"
         );
-        let json = serde_json::to_string(&out.sb3.project).expect("json");
+        let json = serde_json::to_string(&out.sb3().project).expect("json");
         assert!(json.contains("\"14\""), "the folded value is missing");
     }
 
@@ -4385,7 +4604,7 @@ mod tests {
             !blocks.values().any(|block| block.opcode == "operator_join"),
             "text + text must fold to one literal"
         );
-        let json = serde_json::to_string(&out.sb3.project).expect("json");
+        let json = serde_json::to_string(&out.sb3().project).expect("json");
         assert!(json.contains("\"heddle\""), "the joined literal is missing");
     }
 
@@ -4433,7 +4652,7 @@ mod tests {
         let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var bullets: list<Vec2> = []\n    var result: f64 = 0\n    when flag {\n        add_to(bullets, .{ x: 1.0, y: 2.0 })\n        add_to(bullets, .{ x: 3.0, y: 4.0 })\n        bullets[0].x = 10.0\n        bullets[0].x += 5.0\n        result = bullets[0].x + length(bullets)\n        say(result)\n    }\n}\n";
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
-        let bytes = out.sb3.to_bytes().expect("bytes");
+        let bytes = out.sb3().to_bytes().expect("bytes");
         let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
 
         assert!(
@@ -4490,7 +4709,7 @@ mod tests {
             decompiled.source
         );
 
-        let target = &rebuilt.sb3.project.targets[1];
+        let target = &rebuilt.sb3().project.targets[1];
         let mut names: Vec<String> = target
             .lists
             .values()
@@ -4505,7 +4724,7 @@ mod tests {
         let src = "sprite Cat {\n    var xs: list<f64> = []\n    var n: f64 = 0\n    when flag {\n        add_to(xs, 7.0)\n        add_to(xs, 8.0)\n        xs[0] = 9.0\n        n = xs[1]\n        say(n)\n    }\n}\n";
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
-        let bytes = out.sb3.to_bytes().expect("bytes");
+        let bytes = out.sb3().to_bytes().expect("bytes");
         let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
 
         assert!(
@@ -4552,7 +4771,7 @@ mod tests {
             decompiled.source
         );
 
-        for (index, target) in rebuilt.sb3.project.targets.iter().enumerate() {
+        for (index, target) in rebuilt.sb3().project.targets.iter().enumerate() {
             let adds = target
                 .blocks
                 .values()
@@ -4572,7 +4791,7 @@ mod tests {
             "sprite Cat { var radius: f64 = 2.5 var label: str = \"hi\" when flag { say(radius) } }",
         );
         assert!(out.ok(), "{:?}", out.diagnostics);
-        let target = &out.sb3.project.targets[1];
+        let target = &out.sb3().project.targets[1];
         let value = |name: &str| {
             target
                 .variables
@@ -4589,7 +4808,7 @@ mod tests {
     fn decompiled_source_parses_and_recompiles() {
         let src = "sprite Cat { var n: f64 = 0 when flag { repeat 3 { n += 1.0 } if n > 2.0 { say(\"big\") } } }";
         let out = build(src);
-        let bytes = out.sb3.to_bytes().expect("bytes");
+        let bytes = out.sb3().to_bytes().expect("bytes");
         let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
 
         let parsed = parse(&decompiled.source);
@@ -4627,7 +4846,7 @@ mod tests {
     fn an_explicit_stage_always_has_a_costume() {
         let out = build("stage { costume \"title\" }\nsprite Cat { when flag { say(1.0) } }");
         assert!(out.ok(), "{:?}", out.diagnostics);
-        let stage = &out.sb3.project.targets[0];
+        let stage = &out.sb3().project.targets[0];
         assert!(stage.is_stage);
         assert_eq!(stage.costumes.len(), 1);
         assert_eq!(stage.costumes[0].name, "title");
@@ -4639,10 +4858,10 @@ mod tests {
             "sprite Cat { var a: f64 = 1.0 when flag { change_x(1.0) } }\nsprite Cat { var b: f64 = 2.0 when flag { change_y(1.0) } }\n",
         );
         assert!(out.ok(), "{:?}", out.diagnostics);
-        assert_eq!(out.sb3.project.targets.len(), 3, "stage plus two sprites");
+        assert_eq!(out.sb3().project.targets.len(), 3, "stage plus two sprites");
 
-        let first = &out.sb3.project.targets[1];
-        let second = &out.sb3.project.targets[2];
+        let first = &out.sb3().project.targets[1];
+        let second = &out.sb3().project.targets[2];
         assert_eq!(
             first.blocks.values().filter(|b| b.top_level).count(),
             1,
@@ -4695,9 +4914,13 @@ mod tests {
                    sprite Cat { var row: list<Row> = [] when flag { add_to(row, .{ x: 1, y: 2 }) say(row[0].x) } }\n";
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
-        assert_eq!(out.sb3.project.targets.len(), 4, "stage plus three sprites");
+        assert_eq!(
+            out.sb3().project.targets.len(),
+            4,
+            "stage plus three sprites"
+        );
 
-        let bytes = out.sb3.to_bytes().expect("bytes");
+        let bytes = out.sb3().to_bytes().expect("bytes");
         let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
         assert_eq!(
             decompiled.source.matches("sprite Cat").count(),
@@ -4728,7 +4951,7 @@ mod tests {
         );
         assert!(rebuilt.ok(), "{:?}", rebuilt.diagnostics);
         assert_eq!(
-            rebuilt.sb3.project.targets.len(),
+            rebuilt.sb3().project.targets.len(),
             4,
             "the rebuilt project keeps all three same-named sprites"
         );
@@ -4747,27 +4970,27 @@ mod tests {
     }
 
     fn stage_lists(out: &super::Output) -> Vec<String> {
-        out.sb3.project.targets[0]
+        out.sb3().project.targets[0]
             .lists
             .values()
             .map(|(name, _)| name.clone())
             .collect()
     }
 
-    fn stage_blocks(out: &super::Output) -> &BTreeMap<String, super::Block> {
-        &out.sb3.project.targets[0].blocks
+    fn stage_blocks(out: &super::Output) -> BTreeMap<String, heddle_sb3::Block> {
+        out.sb3().project.targets[0].blocks.clone()
     }
 
     /// Top-level green-flag scripts in a target.
     fn flag_hats(out: &super::Output, target: usize) -> usize {
-        out.sb3.project.targets[target]
+        out.sb3().project.targets[target]
             .blocks
             .values()
             .filter(|block| block.top_level && block.opcode == "event_whenflagclicked")
             .count()
     }
 
-    fn flag_hat(blocks: &BTreeMap<String, super::Block>) -> Option<String> {
+    fn flag_hat(blocks: &BTreeMap<String, heddle_sb3::Block>) -> Option<String> {
         blocks
             .iter()
             .find(|(_, block)| block.top_level && block.opcode == "event_whenflagclicked")
@@ -4775,7 +4998,7 @@ mod tests {
     }
 
     /// The hat of the stack that listens for `message`.
-    fn receiver_hat(blocks: &BTreeMap<String, super::Block>, message: &str) -> Option<String> {
+    fn receiver_hat(blocks: &BTreeMap<String, heddle_sb3::Block>, message: &str) -> Option<String> {
         blocks
             .iter()
             .find(|(_, block)| {
@@ -4791,7 +5014,7 @@ mod tests {
     /// Following the links is the only order in which the VM runs a stack; the block map
     /// is keyed by hash, so reading it directly would say nothing about execution order.
     fn stack_from(
-        blocks: &BTreeMap<String, super::Block>,
+        blocks: &BTreeMap<String, heddle_sb3::Block>,
         hat: &str,
     ) -> Vec<(String, Option<String>)> {
         let mut stack = Vec::new();
@@ -4807,7 +5030,7 @@ mod tests {
     }
 
     /// The broadcast message a block names, whether it is a hat field or a broadcast input.
-    fn broadcast_of(block: &super::Block) -> Option<String> {
+    fn broadcast_of(block: &heddle_sb3::Block) -> Option<String> {
         if let Some(field) = block.fields.get("BROADCAST_OPTION") {
             return field.get(0)?.as_str().map(str::to_owned);
         }
@@ -4884,7 +5107,7 @@ mod tests {
         assert_eq!(flag_hats(&out, 0), 1);
         assert_eq!(flag_hats(&out, 1), 0);
         let stage = stage_blocks(&out);
-        let start = stack_from(stage, &flag_hat(stage).expect("the stage starts the run"));
+        let start = stack_from(&stage, &flag_hat(&stage).expect("the stage starts the run"));
         assert_eq!(
             start,
             vec![
@@ -4907,9 +5130,9 @@ mod tests {
         ];
         for (index, name, next) in expected {
             let message = format!("heddle_test_{index}");
-            let hat = receiver_hat(blocks, &message)
+            let hat = receiver_hat(&blocks, &message)
                 .unwrap_or_else(|| panic!("test `{name}` listens for {message}"));
-            let stack = stack_from(blocks, &hat);
+            let stack = stack_from(&blocks, &hat);
             let sends: Vec<Option<String>> = stack
                 .iter()
                 .filter(|(opcode, _)| opcode == "event_broadcast")
@@ -4950,9 +5173,9 @@ mod tests {
 
         // The chain has no gap where the skipped test used to be: the two survivors are
         // numbered 0 and 1, so the stage's `heddle_test_0` starts the first of them.
-        assert!(receiver_hat(blocks, "heddle_test_0").is_some());
-        assert!(receiver_hat(blocks, "heddle_test_1").is_some());
-        assert!(receiver_hat(blocks, "heddle_test_2").is_none());
+        assert!(receiver_hat(&blocks, "heddle_test_0").is_some());
+        assert!(receiver_hat(&blocks, "heddle_test_1").is_some());
+        assert!(receiver_hat(&blocks, "heddle_test_2").is_none());
     }
 
     #[test]
@@ -4963,7 +5186,7 @@ mod tests {
 
         // The stage broadcasts test 0 and the test broadcasts nothing back.
         let stage = stage_blocks(&out);
-        let start = stack_from(stage, &flag_hat(stage).expect("the stage starts the run"));
+        let start = stack_from(&stage, &flag_hat(&stage).expect("the stage starts the run"));
         assert_eq!(
             start.last().and_then(|(_, message)| message.clone()),
             Some("heddle_test_0".to_owned()),
@@ -4971,8 +5194,8 @@ mod tests {
         );
 
         let blocks = sprite_blocks(&out);
-        let hat = receiver_hat(blocks, "heddle_test_0").expect("the test listens for its number");
-        let stack = stack_from(blocks, &hat);
+        let hat = receiver_hat(&blocks, "heddle_test_0").expect("the test listens for its number");
+        let stack = stack_from(&blocks, &hat);
         assert_eq!(
             stack
                 .iter()
@@ -5000,9 +5223,10 @@ sprite Dog {
         assert_eq!(flag_hats(&out, 2), 0);
 
         // Cat holds tests 0 and 1, Dog holds test 2, and the chain crosses targets.
+        let cat_blocks = sprite_blocks(&out);
         let cat = stack_from(
-            sprite_blocks(&out),
-            &receiver_hat(sprite_blocks(&out), "heddle_test_0").expect("cat runs first"),
+            &cat_blocks,
+            &receiver_hat(&cat_blocks, "heddle_test_0").expect("cat runs first"),
         );
         assert_eq!(
             cat.last().and_then(|(_, message)| message.clone()),
@@ -5011,8 +5235,8 @@ sprite Dog {
         );
 
         let dog = stack_from(
-            &out.sb3.project.targets[2].blocks,
-            &receiver_hat(&out.sb3.project.targets[2].blocks, "heddle_test_2")
+            &out.sb3().project.targets[2].blocks,
+            &receiver_hat(&out.sb3().project.targets[2].blocks, "heddle_test_2")
                 .expect("dog runs last"),
         );
         assert_eq!(
@@ -5066,7 +5290,7 @@ sprite Dog {
             .filter(|block| block.fields["VARIABLE"][0] == "heddle_test_current")
             .count();
         assert_eq!(reads, 1, "the assertion reads the current test's name");
-        let joins: Vec<&super::Block> = blocks
+        let joins: Vec<&heddle_sb3::Block> = blocks
             .values()
             .filter(|block| block.opcode == "operator_join")
             .collect();
@@ -5115,5 +5339,33 @@ sprite Dog {
             "{:?}",
             out.diagnostics
         );
+    }
+
+    #[test]
+    fn list_statements_name_the_list_as_a_field() {
+        // Scratch reads the list from `fields.LIST` on `data_addtolist` and
+        // `data_itemoflist`; an input of that name makes the VM create an unnamed list, so
+        // the statement silently stops touching the declared one.
+        let out = build(
+            "sprite Cat {\n    when flag {\n        let xs: list<f64> = [1, 2]\n        xs[0] += 5\n    }\n}\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        let blocks = sprite_blocks(&out);
+        let mut seen = 0;
+        for opcode in ["data_addtolist", "data_itemoflist"] {
+            for block in blocks.values().filter(|block| block.opcode == opcode) {
+                seen += 1;
+                assert!(
+                    block.fields.contains_key("LIST"),
+                    "{opcode} must name its list in fields.LIST"
+                );
+                assert!(
+                    !block.inputs.contains_key("LIST"),
+                    "{opcode} must not encode its list as an input"
+                );
+            }
+        }
+        assert!(seen >= 2, "the fixture must emit both statements: {seen}");
     }
 }

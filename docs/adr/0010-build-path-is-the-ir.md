@@ -1,5 +1,8 @@
 # 0010. The build path converts through the IR
 
+> Superseded in part by [ADR-0013](0013-emission-builds-the-ir.md): the emitter now builds
+> the IR, so no conversion happens on the way in and the representability fallback is gone.
+
 ## Context
 
 `heddle-ir` models one `project.json` as an id-addressed block graph (ADR-0006), and the

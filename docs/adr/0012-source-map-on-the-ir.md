@@ -53,3 +53,5 @@ own the source map. This ADR records the first step of that: the side table move
 - Still open: codegen builds `heddle_sb3` blocks and only then converts, so a build still
   pays one conversion. Steps two and three of the handoff item (the emitter reads the
   graph; codegen builds one) are what remove it.
+- Completed by [ADR-0013](0013-emission-builds-the-ir.md): codegen now builds `ProjectIr`
+  blocks directly, so the conversion on the way in is gone.
