@@ -382,6 +382,19 @@ impl Emitter<'_> {
                     }
                 }
             }
+            // And a `delete_at` on a packed collection removes the same row from every
+            // column at one shared index.
+            if block.opcode == "data_deleteoflist" {
+                if let Some(group) = self.packed_group(&block) {
+                    if let Some((index, after)) = self.fused_delete(group, &block) {
+                        let base = self.groups[group].base.clone();
+                        let base = self.name(&base);
+                        self.line(&format!("delete_at({base}, {index})"));
+                        cursor = after;
+                        continue;
+                    }
+                }
+            }
 
             // `{fn}$ret = value` is the compiler's `return`. In tail position the value
             // is the block's tail expression instead, which is how Heddle source writes it.
@@ -929,6 +942,45 @@ impl Emitter<'_> {
         (seen.len() == width).then_some(after)
     }
 
+    /// Fuses one `delete_at` on a packed collection: one `delete of list` per column at
+    /// the same index becomes `delete_at(base, index)`.
+    fn fused_delete(&mut self, group: usize, first: &Block) -> Option<(String, Option<Id>)> {
+        let columns = self.groups[group].columns.clone();
+        let width = columns.len();
+        let mut blocks = vec![first.clone()];
+        let mut next = first.next.clone();
+        while blocks.len() < width {
+            let id = next.clone()?;
+            let block = self.target.blocks.get(&id)?.clone();
+            if block.opcode != "data_deleteoflist" || self.packed_group(&block) != Some(group) {
+                return None;
+            }
+            blocks.push(block.clone());
+            next = block.next.clone();
+        }
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for block in &blocks {
+            let name = field_text(block, "LIST")?;
+            if !columns.iter().any(|column| column.scratch == name) || !seen.insert(name) {
+                return None;
+            }
+        }
+        if seen.len() != width {
+            return None;
+        }
+        let first_index = blocks.first()?.inputs.get("INDEX")?;
+        if blocks.iter().skip(1).any(|block| {
+            block
+                .inputs
+                .get("INDEX")
+                .is_none_or(|value| !same_operand(self.target, first_index, value, 6))
+        }) {
+            return None;
+        }
+        let index = self.zero_based(&blocks[0], "INDEX");
+        Some((index, next))
+    }
+
     /// Writes a Scratch one-based index as a Heddle zero-based one. A literal index folds
     /// into a literal, so `xs[0]` decompiles to `xs[0]` instead of `xs[(1) - 1]`; anything
     /// else keeps the boundary subtraction, which is the only place it may exist.
@@ -1005,7 +1057,9 @@ fn detect_packed(target: &Target) -> Vec<PackedGroup> {
         let Some((base, field)) = name.rsplit_once('.') else {
             continue;
         };
-        if base.is_empty() || field.is_empty() {
+        // Nested struct leaves (`base.field.subfield`) stay flat: reconstructing them
+        // would need nested type evidence, so conservatively leave them alone.
+        if base.is_empty() || field.is_empty() || base.contains('.') {
             continue;
         }
         by_base
@@ -1033,6 +1087,9 @@ fn detect_packed(target: &Target) -> Vec<PackedGroup> {
             continue;
         };
         if !deletealls_complete(target, &columns) {
+            continue;
+        }
+        if !deletes_complete(target, &columns) {
             continue;
         }
         let by_scratch: BTreeMap<&str, &str> = columns
@@ -1207,6 +1264,123 @@ fn deletealls_complete(target: &Target, columns: &[(String, String)]) -> bool {
         covered += run.len();
     }
     covered == clear_ids.len()
+}
+
+/// Whether every `delete` over the group removes one row from every column at the same
+/// index, as a `delete_at` on a packed collection does. A delete that touches only part
+/// of the group or uses different indices per column leaves the group flat.
+fn deletes_complete(target: &Target, columns: &[(String, String)]) -> bool {
+    let set: BTreeSet<&str> = columns
+        .iter()
+        .map(|(scratch, _)| scratch.as_str())
+        .collect();
+    let delete_ids: Vec<&Id> = target
+        .blocks
+        .iter()
+        .filter(|(_, block)| {
+            block.opcode == "data_deleteoflist"
+                && field_text(block, "LIST").is_some_and(|name| set.contains(name.as_str()))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if delete_ids.is_empty() {
+        return true;
+    }
+    let mut covered = 0usize;
+    for id in &delete_ids {
+        let Some(block) = target.blocks.get(*id) else {
+            return false;
+        };
+        if !is_run_start(target, block, &set) {
+            continue;
+        }
+        let mut run: Vec<&Block> = Vec::new();
+        let mut cursor = Some((*id).clone());
+        while let Some(current) = cursor {
+            let Some(block) = target.blocks.get(&current) else {
+                break;
+            };
+            if block.opcode != "data_deleteoflist" {
+                break;
+            }
+            let Some(name) = field_text(block, "LIST") else {
+                break;
+            };
+            if !set.contains(name.as_str()) {
+                break;
+            }
+            run.push(block);
+            cursor = block.next.clone();
+        }
+        let width = columns.len();
+        if run.len() % width != 0 {
+            return false;
+        }
+        for chunk in run.chunks(width) {
+            let unique: BTreeSet<String> = chunk
+                .iter()
+                .filter_map(|block| field_text(block, "LIST"))
+                .collect();
+            if unique.len() != width {
+                return false;
+            }
+            let Some(first_index) = chunk.first().and_then(|block| block.inputs.get("INDEX"))
+            else {
+                return false;
+            };
+            if chunk
+                .iter()
+                .skip(1)
+                .any(|block| match block.inputs.get("INDEX") {
+                    Some(value) => !same_operand(target, first_index, value, 6),
+                    None => true,
+                })
+            {
+                return false;
+            }
+        }
+        covered += run.len();
+    }
+    covered == delete_ids.len()
+}
+
+/// Whether two input values name the same expression, resolving block references so two
+/// variable reads of the same variable compare equal even though their block ids differ.
+fn same_operand(target: &Target, left: &Value, right: &Value, depth: usize) -> bool {
+    if left == right {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    match (left, right) {
+        (Value::String(a), Value::String(b)) => {
+            match (target.blocks.get(a), target.blocks.get(b)) {
+                (Some(block_a), Some(block_b)) => same_block(target, block_a, block_b, depth - 1),
+                _ => false,
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| same_operand(target, x, y, depth))
+        }
+        _ => false,
+    }
+}
+
+fn same_block(target: &Target, left: &Block, right: &Block, depth: usize) -> bool {
+    if left.opcode != right.opcode || left.fields != right.fields {
+        return false;
+    }
+    left.inputs.len() == right.inputs.len()
+        && left.inputs.iter().all(|(key, value)| {
+            right
+                .inputs
+                .get(key)
+                .is_some_and(|other| same_operand(target, value, other, depth))
+        })
 }
 
 /// Whether any value stored in a column is text.
@@ -1682,6 +1856,34 @@ mod tests {
 
         let parsed = heddle_syntax::parse(source);
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn nested_packed_columns_stay_flat() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .lists
+            .insert("l1".to_owned(), ("items.inner.x".to_owned(), Vec::new()));
+        sprite
+            .lists
+            .insert("l2".to_owned(), ("items.inner.y".to_owned(), Vec::new()));
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        assert!(
+            !decompiled.source.contains("struct "),
+            "nested columns must not be guessed into a flat struct: {}",
+            decompiled.source
+        );
+        assert!(
+            decompiled.source.contains("items_inner_x"),
+            "nested columns stay plain lists: {}",
+            decompiled.source
+        );
+        let parsed = heddle_syntax::parse(&decompiled.source);
+        assert!(parsed.ok(), "{:?}\n{}", parsed.errors(), decompiled.source);
     }
 
     fn list_index_project(scratch_index: serde_json::Value) -> Project {

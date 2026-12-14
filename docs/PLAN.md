@@ -11,7 +11,7 @@ Status: accepted 2026-12-12. Phase: M3 in progress.
 | M2 resolution | done | module graph, imports, types, names, arity; 20 tests |
 | M2 type checking | done | bidirectional expression typing; 8 dedicated tests |
 | M2 effects | done | `pure / yield / mutate / volatile / spawn` inferred from bodies and propagated over the call graph with a fixpoint; `heddle check --effects` prints them |
-| M3 codegen | in progress | handlers, procedures, locals, struct scalarisation, struct-of-arrays lists, string ops, returning functions, source maps, `!=`/`<=`/`>=` and `as` casts; VM-verified |
+| M3 codegen | in progress | handlers, procedures, locals, struct scalarisation, struct-of-arrays lists (row delete, row-equality contains, nested leaf columns), string ops, returning functions, source maps, `!=`/`<=`/`>=` and `as` casts; VM-verified |
 | M3 struct lowering | done | structs scalarise recursively to one Scratch variable per leaf: sprite-level `var v: Vec2` declarations allocate and initialise `v.x`/`v.y` on the target, `a.b.c` reads and writes through any depth, struct parameters flatten to one Scratch argument per leaf, and struct returns get one slot per leaf; `tests/fixtures/pass/structs.hd` exercises every shape in the real VM |
 | M5 optimizer, step 1 | done | constant folding, algebraic identities, constant-branch elimination; `heddle bench` reports 9.2% fewer blocks on the example corpus; optimised and unoptimised builds are differentially tested in the VM |
 | M5 optimizer, step 2 | done | inlines unit, non-warp, non-recursive procedures with no `return`, then prunes uncalled definitions and their prototypes; see ADR-0005 |
@@ -33,23 +33,25 @@ Status: accepted 2026-12-12. Phase: M3 in progress.
 
 ### M3 struct-of-arrays
 
-`list<Struct>` is lowered to one Scratch list per field (`bullets.x`, `bullets.y`)
-instead of a list of lists. A field read, `bullets[i].x`, becomes one `item of list` on
-the `x` column; without packing it would be an item-of-list followed by a second lookup.
-`add_to` appends one item to every column in field order, which is what keeps rows
-aligned. `length` reads the first column.
+`list<Struct>` is lowered to one Scratch list per scalar leaf field (`bullets.x`,
+`bullets.y`; a nested struct field becomes `bullets.inner.x`) instead of a list of lists.
+A field read, `bullets[i].x`, becomes one `item of list` on the leaf column; without
+packing it would be an item-of-list followed by a second lookup. `add_to` appends one item
+to every leaf column in field order, which is what keeps rows aligned. `delete_at` removes
+the same row from every column (a computed index is evaluated once into a temporary).
+`length` reads the first column. `contains(xs, v)` checks row equality: a row matches only
+when every field equals the value, so it lowers to a counted scan over the first column
+instead of one column membership check per field (which could match fields from different
+rows).
 
 Limits, stated rather than hidden: the collection starts empty (its initialiser must be
-`[]`); `delete_at` and `contains` on a packed list are diagnosed, because their row
-semantics need a design decision (delete from every column; does `contains` mean "any
-row matches" or "any cell matches"?). Nested struct fields currently fall back to the
-number column.
-
-The decompiler reverses the packing when the evidence is unambiguous: a group of at least
-two empty `base.field` lists whose appends form complete records (each record appends every
-field once, in the same order) and whose clears cover the whole group becomes a `struct`
-and a `list<Struct>` again. A partial or reordered append leaves the columns flat rather
-than guessing.
+`[]`). The decompiler reverses the packing when the evidence is unambiguous: a group of at
+least two empty `base.field` lists whose appends form complete records (each record
+appends every field once, in the same order), whose clears cover the whole group and whose
+deletes remove the same index from every column becomes a `struct` and a `list<Struct>`
+again; a complete delete run fuses back into `delete_at(base, i)`. Nested leaf columns
+(`base.field.subfield`) are left flat rather than guessed into a struct. A partial or
+reordered append also leaves the columns flat.
 
 ### M3 target identity
 

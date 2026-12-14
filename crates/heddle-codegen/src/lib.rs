@@ -562,18 +562,22 @@ impl ListInfo {
         }
     }
 
-    fn field(&self, name: &str) -> Option<&PackedField> {
+    fn field_at(&self, path: &[String]) -> Option<&PackedField> {
         self.packed
             .as_ref()?
             .iter()
-            .find(|field| field.field == name)
+            .find(|field| field.path == path)
     }
 }
+
+/// The scalar leaf columns of a struct element, in declaration order.
+type PackedLeaves = Vec<(Vec<String>, ValTy)>;
 
 /// One column of a struct-of-arrays collection.
 #[derive(Debug, Clone)]
 struct PackedField {
-    field: String,
+    /// The field path from the struct root, for example `["inner", "x"]`.
+    path: Vec<String>,
     name: String,
     id: Id,
     ty: ValTy,
@@ -1597,7 +1601,7 @@ impl Compiler<'_> {
                 continue;
             };
 
-            if let Some(fields) = self.list_struct_element(&statement) {
+            if let Some(fields) = self.list_struct_leaves(&statement) {
                 let unique = self.unique_list_name(&name);
                 let scope = self.active_name();
                 let info = self.add_packed_lists(&unique, &scope, false, &fields);
@@ -2052,14 +2056,6 @@ impl Compiler<'_> {
         (temp_fields, copies)
     }
 
-    fn field_value(&mut self, file: usize, init: &SyntaxNode) -> Option<Lowered> {
-        if let Some(expr) = init.children().next() {
-            return Some(self.lower_value(file, &expr));
-        }
-        let name = direct_ident(init)?;
-        Some(self.lower_name(file, init, &name))
-    }
-
     /// Emits `set`, `change by`, or `change by -value` into one variable.
     fn store(
         &mut self,
@@ -2203,10 +2199,7 @@ impl Compiler<'_> {
         }
 
         if lhs.kind() == SyntaxKind::FieldExpr {
-            let Some(base_node) = lhs.children().next() else {
-                return;
-            };
-            if base_node.kind() == SyntaxKind::IndexExpr {
+            if let Some(access) = indexed_field_chain(&lhs) {
                 let op = if negate {
                     AssignOp::Sub
                 } else if change {
@@ -2214,9 +2207,12 @@ impl Compiler<'_> {
                 } else {
                     AssignOp::Set
                 };
-                self.assign_packed_field(file, &lhs, &base_node, &value, chain, op);
+                self.assign_packed_field(file, &lhs, &access, &value, chain, op);
                 return;
             }
+            let Some(base_node) = lhs.children().next() else {
+                return;
+            };
             let Some(field) = direct_ident(&lhs) else {
                 self.report(file, &lhs, "field name is missing");
                 return;
@@ -2277,6 +2273,14 @@ impl Compiler<'_> {
                 self.report(file, &base, "only a whole list variable can be indexed");
                 return;
             };
+            if info.is_packed() {
+                self.report(
+                    file,
+                    &lhs,
+                    "index into a struct list, then assign one of its fields",
+                );
+                return;
+            }
             let index = self.list_index_input(file, &index_node);
             let value = self.lower_value(file, &value);
             let item = if change {
@@ -2848,11 +2852,7 @@ impl Compiler<'_> {
                     return;
                 };
                 if list.is_packed() {
-                    self.report(
-                        file,
-                        call,
-                        "`delete_at` is not lowered for a struct list yet",
-                    );
+                    self.emit_packed_delete(file, args.get(1), &list, chain);
                     return;
                 }
                 fields.insert("LIST".to_owned(), bound_field(&list.name, &list.id));
@@ -3043,13 +3043,13 @@ impl Compiler<'_> {
     }
 
     fn lower_field(&mut self, file: usize, expr: &SyntaxNode) -> Lowered {
+        if let Some(access) = indexed_field_chain(expr) {
+            return self.lower_packed_field(file, expr, &access);
+        }
         let Some(base_node) = expr.children().next() else {
             self.report(file, expr, "field access needs a base expression");
             return self.error_value();
         };
-        if base_node.kind() == SyntaxKind::IndexExpr {
-            return self.lower_packed_field(file, expr, &base_node);
-        }
         let Some(field) = direct_ident(expr) else {
             self.report(file, expr, "field name is missing");
             return self.error_value();
@@ -3101,24 +3101,8 @@ impl Compiler<'_> {
         }
     }
 
-    fn struct_literal_field(
-        &mut self,
-        file: usize,
-        literal: &SyntaxNode,
-        field: &str,
-    ) -> Option<Lowered> {
-        let list = literal
-            .children()
-            .find(|child| child.kind() == SyntaxKind::FieldInitList)?;
-        let init = list.children().find(|child| {
-            child.kind() == SyntaxKind::FieldInit
-                && direct_ident(child).is_some_and(|name| name == field)
-        })?;
-        self.field_value(file, &init)
-    }
-
-    /// Appends one record to a struct-of-arrays collection: one `add to list` per field,
-    /// in field order, so the columns stay aligned.
+    /// Appends one record to a struct-of-arrays collection: one `add to list` per leaf
+    /// column, in field order, so the columns stay aligned.
     fn emit_packed_add(
         &mut self,
         file: usize,
@@ -3130,37 +3114,29 @@ impl Compiler<'_> {
         let Some(packed) = info.packed.clone() else {
             return;
         };
-
-        let literal = value.filter(|node| node.kind() == SyntaxKind::StructLitExpr);
-        let record =
-            value
-                .and_then(single_ident)
-                .and_then(|name| match self.lookup_binding(&name) {
-                    Some(Binding::Struct { fields }) => Some(fields),
-                    _ => None,
-                });
-
-        if literal.is_none() && record.is_none() {
+        let Some(expression) = value else {
             self.report(
                 file,
                 call,
                 "add_to on a struct list needs a struct literal or a struct value",
             );
             return;
-        }
+        };
+        let Some(values) = self.lower_struct_expr(file, expression) else {
+            self.report(
+                file,
+                call,
+                "add_to on a struct list needs a struct literal or a struct value",
+            );
+            return;
+        };
 
         for field in &packed {
-            let lowered = if let Some(literal) = literal {
-                self.struct_literal_field(file, literal, &field.field)
-            } else if let Some(fields) = &record {
-                fields
-                    .get(&field.field)
-                    .and_then(|binding| self.lower_scalar_binding(binding))
-            } else {
-                None
-            };
-
-            let item = lowered.map_or_else(|| num_input(0.0), |lowered| lowered.input);
+            let key = field.path.join(".");
+            let item = values.get(&key).map_or_else(
+                || default_scalar_input(field.ty),
+                |lowered| lowered.input.clone(),
+            );
             let mut add = Block::new("data_addtolist");
             add.fields
                 .insert("LIST".to_owned(), bound_field(&field.name, &field.id));
@@ -3169,18 +3145,60 @@ impl Compiler<'_> {
         }
     }
 
+    /// Removes one row from a struct-of-arrays collection: one `delete of list` per leaf
+    /// column at the same index, so every column drops the same row.
+    fn emit_packed_delete(
+        &mut self,
+        file: usize,
+        index_node: Option<&SyntaxNode>,
+        info: &ListInfo,
+        chain: &mut Chain,
+    ) {
+        let Some(packed) = info.packed.clone() else {
+            return;
+        };
+        let index = match index_node {
+            Some(node) => self.list_index_input(file, node),
+            None => num_input(1.0),
+        };
+        // A literal index can be shared; a computed index is evaluated once into a
+        // temporary so every column deletes the same row and no expression repeats.
+        let temp = if primitive_number(&index).is_some() {
+            None
+        } else {
+            let temp = self.temp_var(ValTy::Num);
+            let mut set = Block::new("data_setvariableto");
+            set.fields
+                .insert("VARIABLE".to_owned(), bound_field(&temp.name, &temp.id));
+            set.inputs.insert("VALUE".to_owned(), index.clone());
+            self.push(chain, set);
+            Some(temp)
+        };
+
+        for field in &packed {
+            let input = if let Some(temp) = &temp {
+                let read = self.variable_block(temp);
+                ValTy::Num.wrap(&read)
+            } else {
+                index.clone()
+            };
+            let mut block = Block::new("data_deleteoflist");
+            block
+                .fields
+                .insert("LIST".to_owned(), bound_field(&field.name, &field.id));
+            block.inputs.insert("INDEX".to_owned(), input);
+            self.push(chain, block);
+        }
+    }
+
     /// Reads one column of a struct-of-arrays collection at a shared index.
     fn lower_packed_field(
         &mut self,
         file: usize,
         expr: &SyntaxNode,
-        index_expr: &SyntaxNode,
+        access: &IndexedField,
     ) -> Lowered {
-        let Some(field_name) = direct_ident(expr) else {
-            self.report(file, expr, "field name is missing");
-            return self.error_value();
-        };
-        let mut parts = index_expr.children();
+        let mut parts = access.index.children();
         let (Some(base), Some(index_node)) = (parts.next(), parts.next()) else {
             return self.error_value();
         };
@@ -3188,11 +3206,14 @@ impl Compiler<'_> {
             self.report(file, &base, "only a list variable can be indexed");
             return self.error_value();
         };
-        let Some(field) = info.field(&field_name).cloned() else {
+        let Some(field) = info.field_at(&access.path).cloned() else {
             self.report(
                 file,
                 expr,
-                format!("`{field_name}` is not a field of this struct list"),
+                format!(
+                    "`{}` is not a field of this struct list",
+                    access.path.join(".")
+                ),
             );
             return self.error_value();
         };
@@ -3215,16 +3236,12 @@ impl Compiler<'_> {
         &mut self,
         file: usize,
         lhs: &SyntaxNode,
-        index_expr: &SyntaxNode,
+        access: &IndexedField,
         value: &SyntaxNode,
         chain: &mut Chain,
         op: AssignOp,
     ) {
-        let Some(field_name) = direct_ident(lhs) else {
-            self.report(file, lhs, "field name is missing");
-            return;
-        };
-        let mut parts = index_expr.children();
+        let mut parts = access.index.children();
         let (Some(base), Some(index_node)) = (parts.next(), parts.next()) else {
             return;
         };
@@ -3232,11 +3249,14 @@ impl Compiler<'_> {
             self.report(file, &base, "only a list variable can be indexed");
             return;
         };
-        let Some(field) = info.field(&field_name).cloned() else {
+        let Some(field) = info.field_at(&access.path).cloned() else {
             self.report(
                 file,
                 lhs,
-                format!("`{field_name}` is not a field of this struct list"),
+                format!(
+                    "`{}` is not a field of this struct list",
+                    access.path.join(".")
+                ),
             );
             return;
         };
@@ -3602,12 +3622,7 @@ impl Compiler<'_> {
                     return self.error_value();
                 };
                 if list.is_packed() {
-                    self.report(
-                        file,
-                        call,
-                        "`contains` is not defined for a struct list; compare a field",
-                    );
-                    return self.error_value();
+                    return self.lower_packed_contains(file, call, &list, args.get(1));
                 }
                 let item = self.arg(file, args.get(1), 0.0);
                 let mut block = Block::new("data_listcontainsitem");
@@ -3801,6 +3816,160 @@ impl Compiler<'_> {
         }
     }
 
+    /// Whether any row of a struct-of-arrays collection equals a struct value.
+    ///
+    /// A row matches when every column equals the corresponding field of `value`. That is
+    /// not the same as each column containing its field somewhere: those matches could be
+    /// on different rows, so this lowers to a counted scan over the first column that
+    /// records whether any row matches in a temporary.
+    fn lower_packed_contains(
+        &mut self,
+        file: usize,
+        call: &SyntaxNode,
+        info: &ListInfo,
+        value: Option<&SyntaxNode>,
+    ) -> Lowered {
+        let Some(packed) = info.packed.clone() else {
+            return self.error_value();
+        };
+        let Some(value) = value else {
+            self.report(file, call, "`contains` needs a value to look for");
+            return self.error_value();
+        };
+        let Some(values) = self.lower_struct_expr(file, value) else {
+            self.report(
+                file,
+                call,
+                "`contains` on a struct list needs a struct value",
+            );
+            return self.error_value();
+        };
+
+        let found = self.temp_var(ValTy::Bool);
+        let index = self.temp_var(ValTy::Num);
+
+        let mut local = Chain::default();
+        let mut init_found = Block::new("data_setvariableto");
+        init_found
+            .fields
+            .insert("VARIABLE".to_owned(), bound_field(&found.name, &found.id));
+        init_found
+            .inputs
+            .insert("VALUE".to_owned(), bool_input(false));
+        self.push(&mut local, init_found);
+
+        let mut init_index = Block::new("data_setvariableto");
+        init_index
+            .fields
+            .insert("VARIABLE".to_owned(), bound_field(&index.name, &index.id));
+        init_index.inputs.insert("VALUE".to_owned(), num_input(1.0));
+        self.push(&mut local, init_index);
+
+        let Some(first_column) = packed.first().cloned() else {
+            return self.error_value();
+        };
+        let mut length = Block::new("data_lengthoflist");
+        length.fields.insert(
+            "LIST".to_owned(),
+            bound_field(&first_column.name, &first_column.id),
+        );
+        let length_id = self.push_block(length);
+        let mut repeat = Block::new("control_repeat");
+        repeat
+            .inputs
+            .insert("TIMES".to_owned(), ValTy::Num.wrap(&length_id));
+        let repeat_id = self.push(&mut local, repeat);
+
+        let mut body = Chain::default();
+        let mut condition: Option<ValueRef> = None;
+        for field in &packed {
+            let index_read = self.variable_block(&index);
+            let mut item = Block::new("data_itemoflist");
+            item.fields
+                .insert("LIST".to_owned(), bound_field(&field.name, &field.id));
+            item.inputs
+                .insert("INDEX".to_owned(), ValTy::Num.wrap(&index_read));
+            let item_id = self.push_block(item);
+            let key = field.path.join(".");
+            let expected = values.get(&key).map_or_else(
+                || default_scalar_input(field.ty),
+                |lowered| lowered.input.clone(),
+            );
+            let mut equals = Block::new("operator_equals");
+            equals
+                .inputs
+                .insert("OPERAND1".to_owned(), field.ty.wrap(&item_id));
+            equals.inputs.insert("OPERAND2".to_owned(), expected);
+            let equals_id = self.push_block(equals);
+            let operand = ValTy::Bool.wrap(&equals_id);
+            condition = Some(match condition {
+                None => operand,
+                Some(left) => {
+                    let mut and = Block::new("operator_and");
+                    and.inputs.insert("OPERAND1".to_owned(), left);
+                    and.inputs.insert("OPERAND2".to_owned(), operand);
+                    let and_id = self.push_block(and);
+                    ValTy::Bool.wrap(&and_id)
+                }
+            });
+        }
+        let condition = condition.unwrap_or_else(|| bool_input(false));
+
+        let mut check = Block::new("control_if");
+        check.inputs.insert("CONDITION".to_owned(), condition);
+        let check_id = self.push(&mut body, check);
+        let mut then_chain = Chain::default();
+        let mut mark = Block::new("data_setvariableto");
+        mark.fields
+            .insert("VARIABLE".to_owned(), bound_field(&found.name, &found.id));
+        mark.inputs.insert("VALUE".to_owned(), bool_input(true));
+        self.push(&mut then_chain, mark);
+        if let Some(first_then) = then_chain.first.clone() {
+            if let Some(target) = self.targets.get_mut(self.active) {
+                if let Some(entry) = target.blocks.get_mut(&first_then) {
+                    entry.parent = Some(check_id.clone());
+                }
+            }
+            self.set_input(&check_id, "SUBSTACK", as_block(first_then));
+        }
+
+        let mut step = Block::new("data_changevariableby");
+        step.fields
+            .insert("VARIABLE".to_owned(), bound_field(&index.name, &index.id));
+        step.inputs.insert("VALUE".to_owned(), num_input(1.0));
+        self.push(&mut body, step);
+
+        if let Some(first_body) = body.first.clone() {
+            if let Some(target) = self.targets.get_mut(self.active) {
+                if let Some(entry) = target.blocks.get_mut(&first_body) {
+                    entry.parent = Some(repeat_id.clone());
+                }
+            }
+            self.set_input(&repeat_id, "SUBSTACK", as_block(first_body));
+        }
+
+        // The scan is a statement sequence that must run before the expression's consumer;
+        // queue its top-level blocks as pending so the next statement push chains them.
+        let mut ids = Vec::new();
+        let mut cursor = local.first.clone();
+        while let Some(id) = cursor {
+            let next = self
+                .targets
+                .get(self.active)
+                .and_then(|target| target.blocks.get(&id))
+                .and_then(|block| block.next.clone());
+            ids.push(id);
+            cursor = next;
+        }
+        self.pending = ids;
+
+        let read = self.variable_block(&found);
+        Lowered {
+            input: ValTy::Bool.wrap(&read),
+            ty: ValTy::Bool,
+        }
+    }
+
     fn arg(&mut self, file: usize, arg: Option<&SyntaxNode>, default: f64) -> ValueRef {
         arg.map_or_else(
             || num_input(default),
@@ -3860,7 +4029,7 @@ impl Compiler<'_> {
             let Some(name) = direct_ident(&declaration) else {
                 continue;
             };
-            if let Some(fields) = self.list_struct_element(&declaration) {
+            if let Some(fields) = self.list_struct_leaves(&declaration) {
                 let scope = self.active_name();
                 let info = self.add_packed_lists(&name, &scope, false, &fields);
                 self.target_lists.insert(name, info);
@@ -3898,7 +4067,7 @@ impl Compiler<'_> {
 
     fn collect_global_lists(&mut self) {
         let files = self.files;
-        let mut packed_found: Vec<(String, Vec<(String, ValTy)>)> = Vec::new();
+        let mut packed_found: Vec<(String, PackedLeaves)> = Vec::new();
         let mut scalar_found: Vec<(String, ValTy, Vec<IrValue>)> = Vec::new();
 
         for parsed in files {
@@ -3909,7 +4078,7 @@ impl Compiler<'_> {
                 let Some(name) = direct_ident(&node) else {
                     continue;
                 };
-                if let Some(fields) = self.list_struct_element(&node) {
+                if let Some(fields) = self.list_struct_leaves(&node) {
                     packed_found.push((name, fields));
                     continue;
                 }
@@ -4260,8 +4429,12 @@ impl Compiler<'_> {
         }
     }
 
-    /// Reads `list<Struct>` and returns the struct's fields as columns.
-    fn list_struct_element(&self, node: &SyntaxNode) -> Option<Vec<(String, ValTy)>> {
+    /// Reads `list<Struct>` and returns the element's scalar leaf columns, in field order.
+    ///
+    /// A nested struct field is flattened into its leaves, so a `list<Outer>` whose
+    /// `Outer` holds a `Vec2` becomes `inner.x`/`inner.y` columns instead of one numeric
+    /// column.
+    fn list_struct_leaves(&self, node: &SyntaxNode) -> Option<PackedLeaves> {
         let type_ref = node
             .children()
             .find(|child| child.kind() == SyntaxKind::TypeRef)?;
@@ -4272,30 +4445,31 @@ impl Compiler<'_> {
             .children()
             .find(|child| child.kind() == SyntaxKind::TypeRef)?;
         let name = direct_ident(&inner)?;
-        let definition = self
+        let index = self
             .project
             .structs
             .iter()
-            .find(|structure| structure.name == name)?;
-        let fields: Vec<(String, ValTy)> = definition
-            .fields
-            .iter()
-            .map(|field| (field.name.clone(), ty_of(&field.ty).unwrap_or(ValTy::Num)))
-            .collect();
-        (!fields.is_empty()).then_some(fields)
+            .position(|structure| structure.name == name)?;
+        let id = heddle_hir::StructId(u32::try_from(index).ok()?);
+        let shape = self.shape_from_ty(&Ty::Struct(id))?;
+        let Shape::Struct(_) = &shape else {
+            return None;
+        };
+        let leaves = shape.leaves();
+        (!leaves.is_empty()).then_some(leaves)
     }
 
-    /// Creates one Scratch list per struct field and returns the packed handle.
+    /// Creates one Scratch list per scalar struct leaf and returns the packed handle.
     fn add_packed_lists(
         &mut self,
         base: &str,
         scope: &str,
         stage: bool,
-        fields: &[(String, ValTy)],
+        fields: &PackedLeaves,
     ) -> ListInfo {
         let mut packed = Vec::with_capacity(fields.len());
-        for (field, ty) in fields {
-            let name = format!("{base}.{field}");
+        for (path, ty) in fields {
+            let name = format!("{base}.{}", path.join("."));
             let id = heddle_ir::ids::list_id(scope, &name);
             let target = if stage {
                 self.targets.first_mut()
@@ -4312,7 +4486,7 @@ impl Compiler<'_> {
                 );
             }
             packed.push(PackedField {
-                field: field.clone(),
+                path: path.clone(),
                 name,
                 id,
                 ty: *ty,
@@ -4629,6 +4803,40 @@ fn direct_ident(node: &SyntaxNode) -> Option<String> {
         .map(|token| token.text().to_owned())
 }
 
+/// A field chain rooted at an index expression: `xs[i].inner.x` is the index expression
+/// `xs[i]` with the path `["inner", "x"]`.
+struct IndexedField {
+    index: SyntaxNode,
+    path: Vec<String>,
+}
+
+/// Recognises a field chain rooted at an index expression, as `xs[i].inner.x` gives the
+/// index expression `xs[i]` and the path `["inner", "x"]`. Returns `None` when the chain
+/// is rooted somewhere else, such as a plain struct variable.
+fn indexed_field_chain(expr: &SyntaxNode) -> Option<IndexedField> {
+    let mut path = Vec::new();
+    let mut current = expr.clone();
+    loop {
+        match current.kind() {
+            SyntaxKind::ParenExpr => {
+                current = current.children().next()?;
+            }
+            SyntaxKind::FieldExpr => {
+                let field = direct_ident(&current)?;
+                path.insert(0, field);
+                current = current.children().next()?;
+            }
+            SyntaxKind::IndexExpr => {
+                return (!path.is_empty()).then_some(IndexedField {
+                    index: current,
+                    path,
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn single_ident(node: &SyntaxNode) -> Option<String> {
     if node.kind() != SyntaxKind::PathExpr {
         return None;
@@ -4933,6 +5141,82 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert_eq!(columns.len(), 2, "appends must touch both columns");
+    }
+
+    #[test]
+    fn packs_nested_struct_list_fields_into_leaf_columns() {
+        let src = "struct Inner { x: f64  y: f64 }\nstruct Item { inner: Inner  tag: str }\nsprite Cat {\n    var items: list<Item> = []\n    when flag {\n        add_to(items, .{ inner: .{ x: 1.0, y: 2.0 }, tag: \"a\" })\n        items[0].inner.x = 5.0\n        say(items[0].inner.y + length(items))\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let target = &out.sb3().project.targets[1];
+        let mut names: Vec<String> = target
+            .lists
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["items.inner.x", "items.inner.y", "items.tag"]);
+        let blocks = sprite_blocks(&out);
+        let read_fields: std::collections::BTreeSet<String> = blocks
+            .values()
+            .filter(|block| block.opcode == "data_itemoflist")
+            .filter_map(|block| block.fields.get("LIST"))
+            .filter_map(|value| value.get(0))
+            .filter_map(|value| value.as_str())
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            read_fields.contains("items.inner.y"),
+            "nested field reads must use the leaf column: {read_fields:?}"
+        );
+    }
+
+    #[test]
+    fn packed_delete_at_deletes_every_column_once() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var xs: list<Vec2> = []\n    var i: f64 = 0\n    when flag {\n        delete_at(xs, 0)\n        delete_at(xs, i)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert_eq!(
+            blocks
+                .values()
+                .filter(|block| block.opcode == "data_deleteoflist")
+                .count(),
+            4,
+            "each delete_at removes one row from both columns"
+        );
+        assert_eq!(
+            blocks
+                .values()
+                .filter(|block| block.opcode == "operator_add")
+                .count(),
+            1,
+            "a computed index is evaluated once, not once per column"
+        );
+    }
+
+    #[test]
+    fn packed_contains_scans_rows_instead_of_columns() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var xs: list<Vec2> = []\n    when flag {\n        if contains(xs, .{ x: 1.0, y: 2.0 }) { say(1.0) }\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert!(
+            !blocks
+                .values()
+                .any(|block| block.opcode == "data_listcontainsitem"),
+            "row equality cannot be a column membership check"
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "control_repeat"),
+            "a row scan needs a loop"
+        );
+        assert!(
+            blocks.values().any(|block| block.opcode == "operator_and"),
+            "every field must match in the same row"
+        );
     }
 
     #[test]
@@ -5602,6 +5886,43 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["bullets.x".to_owned(), "bullets.y".to_owned()]);
+    }
+
+    #[test]
+    fn decompiled_packed_delete_stays_packed() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var bullets: list<Vec2> = []\n    when flag {\n        add_to(bullets, .{ x: 1.0, y: 2.0 })\n        add_to(bullets, .{ x: 3.0, y: 4.0 })\n        delete_at(bullets, 0)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+
+        assert!(
+            decompiled.source.contains("delete_at(bullets, 0)"),
+            "a packed delete must decompile as one call: {}",
+            decompiled.source
+        );
+        assert!(
+            !decompiled.source.contains("bullets_x"),
+            "columns must not flatten: {}",
+            decompiled.source
+        );
+        let parsed = parse(&decompiled.source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{}",
+            parsed.errors(),
+            decompiled.source
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-packed-delete.hd",
+            text: &decompiled.source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{}",
+            analysis.diagnostics,
+            decompiled.source
+        );
     }
 
     #[test]

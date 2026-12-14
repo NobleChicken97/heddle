@@ -84,6 +84,18 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Packed struct lists handle whole rows: `delete_at`, row-equality `contains`, nested
+  fields.** `list<Struct>` now packs every scalar leaf as `base.field.subfield` (a nested
+  struct field no longer becomes a number column), so reads, writes and appends work
+  through any depth. `delete_at(xs, i)` emits one `delete of list` per column at the same
+  index, with a computed index evaluated once into a temporary. `contains(xs, v)` lowers
+  to a counted row scan in temporary variables because a row matches only when every field
+  equals the value (checking each column separately could match fields from different
+  rows). The decompiler fuses complete packed delete runs back into `delete_at(base, i)`
+  and requires complete, same-index delete runs before detecting a group; nested leaf
+  columns stay flat rather than being guessed into a struct.
+  `tests/fixtures/pass/packed.hd` runs all four shapes in the real VM (16 passing fixture
+  tests); the CI report count is updated to 16.
 - **Struct lowering is recursive: nested access, sprite vars, parameters and returns.**
   `Binding::Struct` is now a tree of bindings and every struct leaf is one Scratch variable
   (or argument/report slot) named by its dotted path. A sprite-level `var v: Vec2 = .{...}`
@@ -391,16 +403,20 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. The name in `heddle_test_current` is exact for a synchronous test (the documented
-   requirement) and can mislabel a failure if a test yields before asserting. Making that
-   impossible needs a per-call name argument rather than a global; only worth it if
-   asynchronous tests become supported.
-2. **Packed struct lists: `delete_at`, `contains`, and nested fields.** `delete_at(xs, i)`
-   on a packed list must remove the same row from every column; `contains(xs, v)` needs a
-   row-equality decision (a row matches when every field equals the value) before lowering;
-   and a `list<Struct>` whose field is itself a struct should pack as `base.field.subfield`
-   columns instead of falling back to a number column. Keep the decompiler's record
-   detection conservative and add a VM test per shape.
+1. **Packed struct lists in the decompiler: single-column groups and `bool` fields.** The
+   decompiler needs at least two columns and classifies columns only as `f64` or `str`, so
+   a one-field struct list or a `bool` field comes back flat or numeric. Infer boolean
+   columns from use, and reconstruct a single-column group when its appends, clears and
+   deletes are complete; extend VM tests per shape.
+2. **Struct-typed `global` declarations.** `global` struct variables are not scalarised,
+   and assigning a struct to a variable inferred from a struct literal (no `: Type` in
+   HIR) is rejected by the type checker before codegen sees it. Scalarise global structs
+   the same way as sprite-level ones and cover both shapes in the real VM.
+
+Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
+documented requirement) and can mislabel a failure if a test yields before asserting.
+Making that impossible needs a per-call name argument rather than a global; only worth
+it if asynchronous tests become supported.
 
 
 ## Known gaps
@@ -433,8 +449,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   and struct returns are scalarised; struct-typed `global` declarations are not, and
   assigning a struct to a variable inferred from a struct literal (no `: Type` in HIR) is
   rejected by the type checker before codegen sees it.
-- Packed lists: `delete_at` and `contains` are diagnosed; nested struct fields fall back
-  to numbers.
+- Packed lists: the collection starts empty. The decompiler reconstructs flat groups but
+  leaves nested leaf columns flat, and a `contains` row scan decompiles as its lowered
+  loop rather than one `contains` call.
 - Module-level functions are copied into every sprite.
 - No LSP, no package manager, no MCP.
 - `axis()` and a few `BUILTINS` names still have no lowering.

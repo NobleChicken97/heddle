@@ -18,7 +18,9 @@ and every build is byte-for-byte reproducible.
 > real VM, with procedures, `let` locals, structs scalarised to one Scratch variable per
 > leaf (nested `a.b.c` access, sprite-level `var v: Vec2` declarations, and struct
 > parameters, returns and arguments), struct-of-arrays lists (`list<Vec2>` becomes one
-> Scratch list per field), lists
+> Scratch list per leaf field — nested struct fields pack as `base.field.subfield`
+> columns, `delete_at` removes the same row from every column, and `contains` checks
+> row equality across every field), lists
 > with zero-based indexing, string joins and letter access, value-returning functions,
 > and a source map beside every build. The emitter also folds constants, applies algebraic
 > identities, removes constant branches, inlines small procedures and drops definitions
@@ -27,7 +29,8 @@ and every build is byte-for-byte reproducible.
 > time, so a size-versus-speed trade is measured, not assumed. `heddle check --effects` prints
 > each function's inferred effects (`pure / yield / mutate / volatile / spawn`). `heddle
 > decompile` turns an `.sb3` back into Heddle source, including procedures, return values and struct-of-arrays collections
-> (a packed `list<Struct>` comes back as a struct, not flattened columns), and every example, plus the
+> (a flat packed `list<Struct>` comes back as a struct, not flattened columns; nested leaf columns
+> stay flat rather than being guessed), and every example, plus the
 > aggregate project with all of them in one file, round-trips through build → decompile → build with a
 > differential VM check. Sprites pair with targets by position, so two `sprite Cat` blocks are two
 > distinct sprites that share a name, and a decompiled aggregate still compiles. A literal list or letter index comes back as a literal (`xs[0]`), not `xs[(1) - 1]`, so rebuilding does not re-add the boundary `operator_add` the optimiser had folded away. `heddle diff` compares two projects structurally. `heddle run`

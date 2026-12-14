@@ -1,0 +1,73 @@
+//! Packed struct lists: row-aligned `delete_at`, row-equality `contains`, and nested
+//! struct fields packed into leaf columns.
+
+struct PackedPos {
+    x: f64
+    y: f64
+}
+
+struct PackedBody {
+    pos: PackedPos
+    mass: f64
+}
+
+sprite Cat {
+    var rows: list < PackedPos > = []
+    var bodies: list < PackedBody > = []
+
+    test "packed delete_at drops one row from every column" {
+        clear_list(rows)
+        add_to(rows, .{ x: 1.0, y: 2.0 })
+        add_to(rows, .{ x: 3.0, y: 4.0 })
+        add_to(rows, .{ x: 5.0, y: 6.0 })
+        let i: f64 = 1.0
+        delete_at(rows, i + 1.0)
+        assert_eq(length(rows), 2.0)
+        assert_eq(rows[0].x, 1.0)
+        assert_eq(rows[0].y, 2.0)
+        assert_eq(rows[1].x, 3.0)
+        assert_eq(rows[1].y, 4.0)
+        delete_at(rows, 0)
+        assert_eq(length(rows), 1.0)
+        assert_eq(rows[0].x, 3.0)
+        assert_eq(rows[0].y, 4.0)
+    }
+
+    test "packed contains matches whole rows" {
+        clear_list(rows)
+        add_to(rows, .{ x: 1.0, y: 2.0 })
+        add_to(rows, .{ x: 3.0, y: 4.0 })
+        assert(contains(rows, .{ x: 1.0, y: 2.0 }))
+        assert(contains(rows, .{ x: 3.0, y: 4.0 }))
+        assert(!contains(rows, .{ x: 1.0, y: 4.0 }))
+        assert(!contains(rows, .{ x: 9.0, y: 2.0 }))
+        let query: PackedPos = .{ x: 3.0, y: 4.0 }
+        assert(contains(rows, query))
+    }
+
+    test "packed contains finds a later row sharing an earlier field" {
+        clear_list(rows)
+        add_to(rows, .{ x: 1.0, y: 2.0 })
+        add_to(rows, .{ x: 1.0, y: 3.0 })
+        assert(contains(rows, .{ x: 1.0, y: 3.0 }))
+        assert(!contains(rows, .{ x: 1.0, y: 4.0 }))
+        clear_list(rows)
+        assert(!contains(rows, .{ x: 1.0, y: 2.0 }))
+    }
+
+    test "nested struct fields pack into leaf columns" {
+        clear_list(bodies)
+        add_to(bodies, .{ pos: .{ x: 1.0, y: 2.0 }, mass: 5.0 })
+        add_to(bodies, .{ pos: .{ x: 3.0, y: 4.0 }, mass: 6.0 })
+        assert_eq(length(bodies), 2.0)
+        assert_eq(bodies[0].pos.x, 1.0)
+        assert_eq(bodies[1].pos.y, 4.0)
+        bodies[0].pos.x = 9.0
+        assert_eq(bodies[0].pos.x, 9.0)
+        assert(contains(bodies, .{ pos: .{ x: 9.0, y: 2.0 }, mass: 5.0 }))
+        assert(!contains(bodies, .{ pos: .{ x: 9.0, y: 4.0 }, mass: 5.0 }))
+        delete_at(bodies, 0)
+        assert_eq(length(bodies), 1.0)
+        assert_eq(bodies[0].pos.x, 3.0)
+    }
+}
