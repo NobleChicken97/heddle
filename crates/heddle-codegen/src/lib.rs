@@ -27,39 +27,12 @@ pub struct CodegenDiagnostic {
     pub message: String,
 }
 
-/// Where a block came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SourceRef {
-    /// Index into the source list passed to [`compile`].
-    pub file: usize,
-    /// Span within that file.
-    pub span: Span,
-}
-
-/// Block id to source position.
-#[derive(Debug, Default, Clone)]
-pub struct SourceMap {
-    /// One entry per emitted block.
-    pub blocks: std::collections::BTreeMap<Id, SourceRef>,
-}
-
-impl SourceMap {
-    /// Serialises as `{"version":1,"files":[...],"blocks":{id:[file,start,end]}}`.
-    #[must_use]
-    pub fn to_json(&self, files: &[String]) -> String {
-        let blocks: std::collections::BTreeMap<&Id, (usize, u32, u32)> = self
-            .blocks
-            .iter()
-            .map(|(id, source)| (id, (source.file, source.span.start(), source.span.end())))
-            .collect();
-        serde_json::json!({
-            "version": 1,
-            "files": files,
-            "blocks": blocks,
-        })
-        .to_string()
-    }
-}
+/// Where a block came from, and the table the build writes.
+///
+/// The map is a side table on [`heddle_ir::ProjectIr`], not a type this crate owns: it
+/// travels with the graph through the pass pipeline so a pass can attach a span and the
+/// build writes one map for the project it emitted.
+pub use heddle_ir::{SourceMap, SourceSpan};
 
 /// What compilation produced.
 #[derive(Debug)]
@@ -496,7 +469,7 @@ struct Compiler<'a> {
     local_counter: u64,
     span: Span,
     active_file: usize,
-    map: BTreeMap<Id, SourceRef>,
+    map: BTreeMap<Id, SourceSpan>,
     counter: u64,
     active: usize,
     pending: Vec<Id>,
@@ -3461,10 +3434,7 @@ impl Compiler<'_> {
         }
         self.map.insert(
             id.clone(),
-            SourceRef {
-                file: self.active_file,
-                span: self.span,
-            },
+            SourceSpan::new(self.active_file, self.span.start(), self.span.end()),
         );
         id
     }
@@ -4266,6 +4236,27 @@ mod tests {
                 .as_object()
                 .is_some_and(|map| !map.is_empty())
         );
+    }
+
+    #[test]
+    fn a_source_map_span_slices_back_to_the_call() {
+        // The map is a byte range, not an opaque token: a consumer can read the source
+        // text a block came from without asking the compiler again.
+        let src = "sprite Cat { when flag { say(\"a\") } }";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        let (say, _) = sprite_blocks(&out)
+            .iter()
+            .find(|(_, block)| block.opcode == "looks_say")
+            .expect("the say");
+        let span = out.map.get(say).expect("the say has a source");
+        assert_eq!(span.file, 0);
+        let text = &src[span.start as usize..span.end as usize];
+        // A CST node's range starts at its leading trivia, so the slice may carry the space
+        // before the statement; what it must contain is the call and nothing but the call.
+        assert_eq!(text.trim(), "say(\"a\")", "the span is the call expression");
+        assert!(!span.is_empty());
     }
 
     #[test]

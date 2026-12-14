@@ -18,6 +18,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::source::SourceMap;
+
 /// A block, costume, variable, list or broadcast identifier.
 pub type Id = String;
 
@@ -32,6 +34,13 @@ pub struct ProjectIr {
     pub extensions: Vec<String>,
     /// Format and tool metadata.
     pub meta: Meta,
+    /// Where each block came from, keyed by block id.
+    ///
+    /// A side table, not part of the project: the wire format has nowhere to store it, so
+    /// [`ProjectIr::from_project`] leaves it empty and [`ProjectIr::to_project`] ignores it.
+    /// It rides along so a pass can attach a span to a block it creates and the build can
+    /// write one map for the graph it emitted. A block with no entry never came from source.
+    pub source_map: SourceMap,
 }
 
 impl ProjectIr {

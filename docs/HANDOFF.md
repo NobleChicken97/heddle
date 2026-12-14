@@ -17,8 +17,9 @@ and what to do next. Keep it short enough to read first and specific enough to a
   id-addressed block graph with typed inputs, fields and script roots (ADR-0006). Every
   build converts through it (`Sb3 -> ProjectIr -> passes -> Sb3`), so it is the
   representation the compiler optimises, not a detour taken by one pass (ADR-0010), and it
-  owns the id formulas and the allocator a pass uses to create blocks (ADR-0011).
-  `to_project` is total and exact, so an empty pipeline is an identity.
+  owns the id formulas and the allocator a pass uses to create blocks (ADR-0011). The source
+  map rides on it as a side table that survives the passes (ADR-0012). `to_project` is total
+  and exact, so an empty pipeline is an identity.
 - Every generated project has been executed in a real `scratch-vm` via
   `tools/vm-probe/probe.js`, not just inspected.
 - The aggregate project round-trips too: `decompile dist/hello.sb3` → `build` → VM diff,
@@ -46,8 +47,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 221 tests: 42 syntax, 30 hir, 52 codegen (including the 2 IR round-trip), 22 ir,
-  17 opt (plus the cost-table doctest), 22 cli, 17 sb3, 11 vmt, 7 driver.
+- 227 tests: 42 syntax, 30 hir, 53 codegen (including the 2 IR round-trip), 26 ir,
+  17 opt (plus the cost-table doctest), 23 cli, 17 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -62,6 +63,7 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   fixture green, fail fixture non-zero, `--json` parsed and `--filter` proven to cut the
   run), the IR build path (`heddle diff` and a VM differential between a plain and a
   pass-enabled build), the hoisting size/speed trade measured by `heddle bench --vm`,
+  the source map checked against the project the VM loaded (`tools/vm-probe/check-map.js`),
   decompile round-trip for every example and for the aggregate, rustdoc, weekly schedule).
 - Release: `.github/workflows/release.yml` on `v*` tags.
 - First run [49005316721](https://github.com/NobleChicken97/heddle/actions/runs/49005316721)
@@ -342,18 +344,23 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   reported a non-boolean operand; and sprite variables were not in a typed handler scope,
   so `var b: bool` read as a number. `emit_body` now builds a scope of globals and sprite
   variables with their declared types, and negation is boolean.
+- **The source map is an IR side table.** `SourceSpan` and `SourceMap` live in
+  `heddle-ir`; `ProjectIr` carries `source_map` (empty on read, ignored on write, so it is
+  a side table rather than a wire field) and codegen fills that type instead of its own.
+  The CLI attaches the map to the IR before the passes and calls `retain_sources()` after
+  them, so the written map never names a pruned block; a block a pass creates has no entry,
+  because it did not come from source. New CI step `tools/vm-probe/check-map.js` loads the
+  built project in the real VM and fails if any map id is not a block the VM loaded (verified
+  both ways: green on the corpus, red with one fabricated id). ADR-0012.
 
 ## Next slice
 
-1. **Move emission into the IR.** The build path converts through `ProjectIr` and the IR owns
-   the id space (`ids::IdAllocator`, ADR-0011), but codegen still constructs `heddle_sb3`
-   blocks and records the source map in its own `BTreeMap<Id, SourceRef>`, both before the
-   IR exists. Give `ProjectIr` the source-map side table, have codegen build a graph instead
-   of an `Sb3`, and have the emitter read that graph, so a pass can attach a span to a block
-   it creates and `build` stops paying a conversion. This is session-sized — it touches the
-   whole emitter (4.7k lines) — so start it first, and land it in steps that each keep the
-   gate green: first the side table on `ProjectIr` filled by codegen, then the emitter
-   reading the graph, then codegen building one.
+1. **Move emission into the IR, steps 2 and 3** (step 1, the side table, is done above).
+   Step 2: have the emitter read the graph instead of writing an `Sb3`, so the CLI stops
+   converting `output.sb3` and serialises the IR directly. Step 3: have codegen build a
+   `ProjectIr` rather than an `Sb3` + parallel map, so `build` stops paying a conversion at
+   all. Each step must keep the gate green and the emitted bytes identical (the determinism
+   job is the proof); after step 3 the only `Sb3` in the path is the writer's.
 2. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
@@ -363,8 +370,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ## Known gaps
 
 - Emission still happens before the IR: `heddle build` converts `Sb3 -> IR -> Sb3`, so a
-  pass rewrites the graph and can create blocks with emitter-shaped ids, but it cannot attach
-  a source span to one, and every build pays one conversion.
+  pass rewrites the graph and can create blocks with emitter-shaped ids and read or attach
+  source spans, but every build still pays one conversion and codegen still writes `Sb3`
+  blocks. Steps 2 and 3 of the handoff item remove that.
 - The cost table is one machine's wall clock (Windows 11, Node 26, median of 5 rounds). It
   ranks opcodes; it does not predict nanoseconds elsewhere. Re-run `heddle bench
   --calibrate` on the machine that matters, and treat a change in the arithmetic/read ratio

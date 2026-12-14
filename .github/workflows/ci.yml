@@ -104,6 +104,9 @@ jobs:
         run: npm ci
         working-directory: tools/vm-probe
 
+      - name: the source map names blocks the project has
+        run: node tools/vm-probe/check-map.js dist/hello.sb3
+
       - name: the output runs in the real Scratch VM
         run: |
           node tools/vm-probe/probe.js dist/hello.sb3 \

@@ -46,7 +46,10 @@ and every build is byte-for-byte reproducible.
 > pass rewrites the graph instead of bolting another round trip onto the emitter, and an
 > empty pipeline is an exact identity. It also owns the id formulas — blocks, variables,
 > lists and broadcasts — so a pass that creates a block or a variable gets the same id the
-> emitter would have made, and one golden test pins the hash. The first block-graph pass
+> emitter would have made, and one golden test pins the hash. The source map is a side
+> table on the IR rather than a table the emitter keeps, so it travels with the project
+> through the passes and is pruned to the blocks that survive; CI loads the built project in
+> the real VM and checks that every id the map names is a block the project has. The first block-graph pass
 > is loop-invariant hoisting, and it now prices its own trade: `heddle-opt::cost` carries a
 > per-opcode weight measured in the real VM (`heddle bench --calibrate`, whose pairs the
 > profiler proves differ only by the measured block), and that says a variable read costs

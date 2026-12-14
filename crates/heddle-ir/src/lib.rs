@@ -11,18 +11,24 @@
 //! ([`ProjectIr::to_project`]) and preserves ids, order and bytes, which is what lets the
 //! source map keep pointing at the same blocks across an optimization pass.
 //!
+//! The source map ([`SourceMap`]) rides along as a side table on [`ProjectIr`]: the wire
+//! format has nowhere to store a span, so it is empty on the way in, ignored on the way out,
+//! and carried through a pass so a pass that creates a block can attach where it came from.
+//!
 //! The design follows ADR-0003 (MIR models Scratch: a graph of blocks with `next` and input
 //! edges, not SSA) and ADR-0006 (the concrete representation and why it mirrors the wire
 //! format).
 
 mod convert;
 mod model;
+mod source;
 mod validate;
 
 pub use model::{
     Block, Costume, Field, Id, ListDef, Literal, Meta, NumberKind, ProjectIr, Script, TargetIr,
     TargetProps, Value, ValueRef, Variable,
 };
+pub use source::{SourceMap, SourceSpan};
 pub use validate::IrDiagnostic;
 
 pub mod ids;

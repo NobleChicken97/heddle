@@ -20,6 +20,7 @@ use crate::model::{
     Block, Costume, Field, Id, ListDef, Literal, Meta, NumberKind, ProjectIr, Script, TargetIr,
     TargetProps, Value, ValueRef, Variable,
 };
+use crate::source::SourceMap;
 use crate::validate::IrDiagnostic;
 
 impl ProjectIr {
@@ -53,6 +54,7 @@ impl ProjectIr {
                 vm: project.meta.vm.clone(),
                 agent: project.meta.agent.clone(),
             },
+            source_map: SourceMap::new(),
         })
     }
 

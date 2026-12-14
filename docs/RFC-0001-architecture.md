@@ -99,7 +99,9 @@ default.
 `Field` make the encoding of an input slot and a field explicit instead of a JSON array;
 and `Script` is a root plus a canvas position, so the stack is the `next` chain. Reading is
 fallible and writing is total, and every example — optimised and `--no-opt` — plus the
-aggregate converts there and back to an equal project (ADR-0006). The `Stmt`/`Value` view
+aggregate converts there and back to an equal project (ADR-0006). The source map is a side
+table on `ProjectIr`: empty on the way in, ignored on the way out, carried through a pass,
+and pruned to the graph that is actually written (ADR-0012). The `Stmt`/`Value` view
 is what a pass builds by resolving ids over that graph; keeping the ids on the graph is
 what lets the result be written back with its source map intact.
 
