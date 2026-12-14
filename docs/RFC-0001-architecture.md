@@ -94,6 +94,15 @@ pipeline would create temporaries eagerly and inflate output. Here, every shared
 a *decision* the cost model makes, so `let t = expensive(); f(t, t)` is a trade, not a
 default.
 
+**What exists now.** `heddle-ir` implements the graph layer underneath the sketch above.
+`ProjectIr` mirrors one `project.json` with ids preserved; `ValueRef`, `Literal` and
+`Field` make the encoding of an input slot and a field explicit instead of a JSON array;
+and `Script` is a root plus a canvas position, so the stack is the `next` chain. Reading is
+fallible and writing is total, and every example — optimised and `--no-opt` — plus the
+aggregate converts there and back to an equal project (ADR-0006). The `Stmt`/`Value` view
+is what a pass builds by resolving ids over that graph; keeping the ids on the graph is
+what lets the result be written back with its source map intact.
+
 ## 5. Data layout
 
 Aggregate lowering is a planner, not a fixed rule:

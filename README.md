@@ -35,8 +35,12 @@ and every build is byte-for-byte reproducible.
 > the runner sums into the length of the run. `--filter TEXT` compiles and runs only the tests
 > whose name contains TEXT, so a focused run pays only for those tests; `--json` prints one
 > machine-readable report (`total`, `passed`, `failed`, `missed`, `steps`, per-test
-> `{name, ok, message}`, and any `unattributed` failures) instead of human text. The
-> block-graph optimizer is next. See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
+> `{name, ok, message}`, and any `unattributed` failures) instead of human text. The MIR
+> substrate is in place: `heddle-ir` models a whole `project.json` — blocks, typed inputs,
+> fields and script roots, with no `serde_json` in its signatures — and every example, plus
+> the aggregate, converts to it and back to an equal project, so a pass can rewrite the
+> graph without renumbering a block or invalidating a source map. The block-graph optimizer
+> is next. See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why
 

@@ -1,6 +1,6 @@
 # Session handoff
 
-Last updated: 2026-12-13 (Europe/London).
+Last updated: 2026-12-14 (Europe/London).
 
 This file is the resume point. It records what is true right now, what was verified how,
 and what to do next. Keep it short enough to read first and specific enough to act on.
@@ -13,6 +13,10 @@ and what to do next. Keep it short enough to read first and specific enough to a
   progress. M3 covers handlers, procedures, `let` locals, struct scalarisation,
   struct-of-arrays lists, zero-based list indexing, string joins/letter access,
   value-returning functions, `for` ranges, sensing/motion reporters, and source maps.
+- MIR exists as of this slice: `heddle-ir` reads and writes a whole `project.json` as an
+  id-addressed block graph with typed inputs, fields and script roots (ADR-0006). It is
+  not wired into `heddle build` yet; `to_project` is total and exact, so a pass can run
+  between an `Sb3` read and a write.
 - Every generated project has been executed in a real `scratch-vm` via
   `tools/vm-probe/probe.js`, not just inspected.
 - The aggregate project round-trips too: `decompile dist/hello.sb3` → `build` → VM diff,
@@ -33,17 +37,22 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 165 tests: 42 syntax, 30 hir, 49 codegen, 13 cli, 17 sb3, 7 vmt, 7 driver.
+- 184 tests: 42 syntax, 30 hir, 49 codegen, 2 codegen IR round-trip, 17 ir, 13 cli, 17 sb3,
+  7 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
+- `ProjectIr::from_project` / `to_project` convert a whole project in both directions; every
+  example (optimised and `--no-opt`) and the aggregate return from `to_project` equal to the
+  project they came from (`crates/heddle-codegen/tests/ir_round_trip.rs`).
 
 ## CI
 
 - Pipeline: `.github/workflows/ci.yml` (rustfmt, clippy, test matrix linux/macos/windows
-  plus MSRV 1.85, e2e build + determinism + real VM + `heddle test` (pass fixture green,
-  fail fixture non-zero, `--json` parsed and `--filter` proven to cut the run), decompile
-  round-trip for every example and for the aggregate, rustdoc, weekly schedule).
+  plus MSRV 1.85, e2e build + determinism + IR round-trip + real VM + `heddle test` (pass
+  fixture green, fail fixture non-zero, `--json` parsed and `--filter` proven to cut the
+  run), decompile round-trip for every example and for the aggregate, rustdoc, weekly
+  schedule).
 - Release: `.github/workflows/release.yml` on `v*` tags.
 - First run [49005316721](https://github.com/NobleChicken97/heddle/actions/runs/49005316721)
   was 7/8 green: every job passed except `test (ubuntu-latest, 1.85)`.
@@ -62,6 +71,26 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **`heddle-ir` is a real MIR.** The crate was a doc-comment stub; it now owns `ProjectIr`,
+  `TargetIr`, `Block`, `Script`, `ValueRef`, `Literal`, `Field` and `Value`, and the two
+  conversions `from_project` / `to_project` against `heddle_sb3::Project`. Blocks keep the
+  ids Scratch gave them and the graph is `next` plus the input slots, so a pass can rewrite
+  it without renumbering anything — which is what keeps `.sb3.map.json`, the block diff and
+  the decompiler's correspondence valid. Inputs stop being JSON arrays: a literal keeps its
+  primitive code (a positive number stays positive, an angle stays an angle), a menu is
+  `ValueRef::Menu`, and a reporter over a shadow is `Shadowed`. Fields keep all three shapes
+  in the wild (`["abs"]`, `["abs", null]`, `["x", "v…"]`), because a two-element rewrite
+  would break the byte-exact round trip. Reading is fallible and names the target, block and
+  slot of an encoding the IR cannot model; writing is total. `parent` is carried verbatim
+  rather than derived: the emitter leaves input reporters and menu shadows parentless (51 of
+  the aggregate's 108 blocks carry one), so deriving it would rewrite a project read and
+  written unchanged; `validate()` instead checks the other direction, that a `parent` names
+  its block. Evidence: 17 unit tests plus
+  `crates/heddle-codegen/tests/ir_round_trip.rs`, which converts every example (optimised
+  and `--no-opt`) and the aggregate and requires an equal project back. Dropping `parent`
+  and writing `["abs", null]` for a one-element field were both tried and both fail that
+  test. See ADR-0006.
 
 - **`heddle diff` pairs targets by position.** Two sprites may share a name — the aggregate
   build does — and a name-keyed diff compared only one of each. Positional pairing reports
@@ -226,24 +255,32 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **`heddle-ir` bootstrap.** The crate is still a doc-comment stub. Define an explicit
-   block-graph IR independent of `serde_json` — `Block`, `ValueRef`, `Script`, `TargetIr`,
-   `ProjectIr` — with `from_project(&heddle_sb3::Project)` and `to_project()`, plus tests
-   that round-trip every example and the aggregate. No codegen change yet: this is the
-   substrate the hoisting pass needs (a def-use graph over blocks, not CST text).
-2. **Loop-invariant hoisting: deferred to MIR.** A design review of the direct-CST emitter
-   found a two-phase identity problem (names must be analysed before scopes exist, ids
-   substituted after) and a blunt purity rule that would reject most real loops. A narrow
-   v1 is possible, but a silent miscompile is the wrong trade before `heddle-ir` has a
-   def-use graph. Record an ADR when it lands.
+1. **Loop-invariant hoisting on the IR.** The reason it was deferred is gone: there is now
+   a def-use substrate, and `to_project` is exact. Wire a pass as
+   `build -> Sb3 -> ProjectIr -> pass -> to_project`, land it as `heddle-opt::hoist`, and
+   keep `--no-opt` as the differential baseline. Start with a narrow rule that is provably
+   safe from the graph plus `Effects`: a `pure` reporter whose inputs are all invariant
+   (a literal, or a variable no block inside the loop assigns) is hoisted to a
+   `data_setvariableto` in front of the loop, once per hoisted value, and its uses become
+   `data_variable` reads. Do not hoist across a `yield`/`volatile`/`spawn`. Prove it three
+   ways in one slice: block count down on the example corpus (`heddle bench`), VM traces
+   equal with `tools/vm-probe/diff.js`, and a test that fails when the pass is disabled.
+   Record an ADR with the rule as written.
+2. **Wire the IR toward the emitter.** Codegen still emits `heddle_sb3` values directly. The
+   pass above only needs the `Sb3 -> IR -> Sb3` seam; moving emission into `ProjectIr`
+   proper (so ids and the source map are allocated by the IR) is a separate slice and not a
+   prerequisite. Note it now so a future reader does not assume the emitter already goes
+   through the IR.
 3. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
    asynchronous tests become supported.
 
+
 ## Known gaps
 
-- Transformations still live in the emitter; there is no MIR rewrite pass yet.
+- The MIR now exists (`heddle-ir`, ADR-0006) but no pass runs on it yet: transformations
+  still live in the emitter and `heddle build` does not convert through the IR.
 - A decompiled aggregate is behaviourally equal, and structurally identical for six of the
   eight examples. The two that still differ do so for known reasons, not index arithmetic:
   `bounce` has a variable sanitised from `step.x` to `step_x`, and `function` materialises

@@ -1,8 +1,9 @@
 //! Lowering from checked Heddle source to Scratch 3 blocks.
 //!
-//! This is a direct walk of the typed syntax tree into the block graph. The graph *is*
-//! the IR at this stage: [`heddle_ir`] becomes the optimizer's representation in M5, when
-//! passes need to rewrite scripts rather than emit them once.
+//! This is a direct walk of the typed syntax tree into the block graph. The emitter writes
+//! `heddle_sb3` values directly; `heddle-ir` models the same graph for the passes that
+//! rewrite it, and converts to and from a project without loss (ADR-0006), but `build`
+//! does not route through it yet.
 //!
 //! Coverage is deliberately explicit. Anything not yet lowered produces a diagnostic with
 //! a span instead of silently emitting nothing, because a project that loads but does the

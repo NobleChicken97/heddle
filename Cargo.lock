@@ -79,6 +79,7 @@ name = "heddle-codegen"
 version = "0.1.0"
 dependencies = [
  "heddle-hir",
+ "heddle-ir",
  "heddle-sb3",
  "heddle-syntax",
  "serde_json",
@@ -101,6 +102,10 @@ dependencies = [
 [[package]]
 name = "heddle-ir"
 version = "0.1.0"
+dependencies = [
+ "heddle-sb3",
+ "serde_json",
+]
 
 [[package]]
 name = "heddle-lsp"

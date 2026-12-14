@@ -14,5 +14,8 @@ heddle-sb3 = { path = "../heddle-sb3" }
 heddle-syntax = { path = "../heddle-syntax" }
 serde_json = "1.0.157"
 
+[dev-dependencies]
+heddle-ir = { path = "../heddle-ir" }
+
 [lints]
 workspace = true
