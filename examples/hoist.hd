@@ -1,0 +1,15 @@
+//! Loop-invariant hoisting: `radius * 3` cannot change while the loop runs, so the IR pass
+//! computes it once in front of the loop and reads a temporary inside. The VM checks the
+//! result, not the block count.
+
+sprite Hoister {
+    var radius: f64 = 2.0
+    var total: f64 = 0
+
+    when flag {
+        repeat 4 {
+            total = total + radius * 3.0
+        }
+        say(total)
+    }
+}

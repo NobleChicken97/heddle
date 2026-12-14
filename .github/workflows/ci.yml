@@ -215,6 +215,13 @@ jobs:
           cargo run -q -p heddle-cli -- build examples --out dist/raw.sb3 --no-opt
           node tools/vm-probe/diff.js dist/hello.sb3 dist/raw.sb3 --steps 60
 
+      - name: loop-invariant hoisting preserves behaviour
+        run: |
+          cargo run -q -p heddle-cli -- build examples/hoist.hd --out dist/hoist.sb3 --hoist
+          cargo run -q -p heddle-cli -- build examples/hoist.hd --out dist/hoist-raw.sb3 --no-opt
+          node tools/vm-probe/probe.js dist/hoist.sb3 --sprite Hoister --expect-var total=24
+          node tools/vm-probe/diff.js dist/hoist.sb3 dist/hoist-raw.sb3 --steps 30
+
       - name: decompile then recompile preserves behaviour
         run: |
           for name in hello bounce inventory particles strings function optimize compare; do

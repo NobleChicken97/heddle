@@ -1,3 +1,529 @@
-//! Heddle optimizer: cost model, passes, data-layout planning.
+//! Optimization passes over the Heddle IR.
 //!
-//! Scaffolding only: see `docs/RFC-0001-architecture.md` for the design.
+//! The first pass is loop-invariant hoisting: an arithmetic reporter whose operands cannot
+//! change during a loop is evaluated once before the loop and read from a temporary inside
+//! it. The rule is deliberately narrow — whitelisted numeric operators, operands that are
+//! literals or reads of variables the loop never assigns, and no procedure calls, yields,
+//! broadcasts or clones anywhere in the body. A pure reporter that reads a variable assigned
+//! by the loop is not invariant, and a volatile reporter (`mouse_x`, `timer`, ...) is not in
+//! the whitelist at all, so neither can be hoisted.
+
+use std::collections::BTreeSet;
+
+use heddle_ir::{Block, Field, Id, ProjectIr, TargetIr, ValueRef};
+
+/// What a pass changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HoistStats {
+    /// Number of expressions moved out of a loop.
+    pub hoisted: u64,
+}
+
+/// Hoists loop-invariant arithmetic in every target.
+pub fn hoist(project: &mut ProjectIr) -> HoistStats {
+    let mut stats = HoistStats::default();
+    for target in &mut project.targets {
+        stats.hoisted += hoist_target(target);
+    }
+    stats
+}
+
+/// Numeric reporters with no side effects and no volatile read.
+const PURE: [&str; 5] = [
+    "operator_add",
+    "operator_subtract",
+    "operator_multiply",
+    "operator_divide",
+    "operator_mod",
+];
+
+/// Anything that can yield, spawn or call code the pass cannot see through.
+const OPAQUE: [&str; 8] = [
+    "control_wait",
+    "control_wait_until",
+    "event_broadcast",
+    "event_broadcastandwait",
+    "control_create_clone_of",
+    "control_stop",
+    "control_start_as_clone",
+    "procedures_call",
+];
+
+fn hoist_target(target: &mut TargetIr) -> u64 {
+    let loops: Vec<Id> = target
+        .blocks
+        .iter()
+        .filter(|(_, block)| {
+            matches!(
+                block.opcode.as_str(),
+                "control_repeat" | "control_forever" | "control_repeat_until"
+            )
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    let mut count = 0;
+    for loop_id in loops {
+        if !target.blocks.contains_key(&loop_id) {
+            continue;
+        }
+        let Some(body) = body_of(target, &loop_id) else {
+            continue;
+        };
+        let reachable = reachable_blocks(target, &body);
+        if reachable.iter().any(|id| {
+            target.blocks.get(id).is_some_and(|block| {
+                OPAQUE.contains(&block.opcode.as_str())
+                    || block.opcode.starts_with("procedures_call")
+            })
+        }) {
+            continue;
+        }
+
+        let assigned = assigned_variables(target, &reachable);
+        let mut guard = 0;
+        while guard < 64 {
+            guard += 1;
+            // Recompute reachability: a hoisted expression moves out of the body, and must
+            // not be found again on the next round.
+            let current = reachable_blocks(target, &body);
+            let Some((candidate, signature)) = first_candidate(target, &current, &assigned) else {
+                break;
+            };
+            if !hoist_one(target, &loop_id, &candidate, &signature) {
+                break;
+            }
+            count += 1;
+        }
+    }
+    count
+}
+
+fn body_of(target: &TargetIr, loop_id: &str) -> Option<Id> {
+    target
+        .blocks
+        .get(loop_id)?
+        .inputs
+        .get("SUBSTACK")?
+        .block()
+        .cloned()
+}
+
+/// Every block reachable from a stack: its successors and every block in its inputs.
+fn reachable_blocks(target: &TargetIr, start: &str) -> BTreeSet<Id> {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![start.to_owned()];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(block) = target.blocks.get(&id) else {
+            continue;
+        };
+        if let Some(next) = &block.next {
+            stack.push(next.clone());
+        }
+        for value in block.inputs.values() {
+            if let Some(child) = value.block() {
+                stack.push(child.clone());
+            }
+        }
+    }
+    seen
+}
+
+fn bound_id(block: &Block, field: &str) -> Option<Id> {
+    match block.fields.get(field)? {
+        Field::Bound { id, .. } => Some(id.clone()),
+        Field::Value(_) | Field::NullValue(_) => None,
+    }
+}
+
+/// Variables written anywhere in the loop body.
+fn assigned_variables(target: &TargetIr, reachable: &BTreeSet<Id>) -> BTreeSet<Id> {
+    let mut assigned = BTreeSet::new();
+    for id in reachable {
+        let Some(block) = target.blocks.get(id) else {
+            continue;
+        };
+        if matches!(
+            block.opcode.as_str(),
+            "data_setvariableto" | "data_changevariableby"
+        ) {
+            if let Some(variable) = bound_id(block, "VARIABLE") {
+                assigned.insert(variable);
+            }
+        }
+    }
+    assigned
+}
+
+fn invariant(target: &TargetIr, value: &ValueRef, assigned: &BTreeSet<Id>) -> bool {
+    match value {
+        ValueRef::Literal(_) | ValueRef::Menu(_) => true,
+        ValueRef::Block(id) | ValueRef::Shadowed { block: id, .. } => {
+            target.blocks.get(id).is_some_and(|block| {
+                block.opcode == "data_variable"
+                    && bound_id(block, "VARIABLE").is_some_and(|id| !assigned.contains(&id))
+            })
+        }
+    }
+}
+
+fn first_candidate(
+    target: &TargetIr,
+    reachable: &BTreeSet<Id>,
+    assigned: &BTreeSet<Id>,
+) -> Option<(Id, String)> {
+    for id in reachable {
+        let Some(block) = target.blocks.get(id) else {
+            continue;
+        };
+        if !PURE.contains(&block.opcode.as_str()) {
+            continue;
+        }
+        let operands: Vec<&ValueRef> = block
+            .inputs
+            .iter()
+            .filter(|(name, _)| matches!(name.as_str(), "NUM1" | "NUM2"))
+            .map(|(_, value)| value)
+            .collect();
+        if operands.len() != 2
+            || !operands
+                .iter()
+                .all(|value| invariant(target, value, assigned))
+        {
+            continue;
+        }
+        // A read with no computation attached is not worth a store of its own.
+        if operands.iter().all(|value| value.block().is_none()) {
+            continue;
+        }
+        let signature = format!("{}:{:?}", block.opcode, block.inputs);
+        return Some((id.clone(), signature));
+    }
+    None
+}
+
+fn hoist_one(target: &mut TargetIr, loop_id: &str, candidate: &str, signature: &str) -> bool {
+    let Some(predecessor) = predecessor_of(target, loop_id) else {
+        // A root loop has no stack position in front of it to insert a store into.
+        return false;
+    };
+
+    let (variable_id, variable_name) = fresh_variable(target);
+    target.variables.insert(
+        variable_id.clone(),
+        heddle_ir::Variable {
+            name: variable_name.clone(),
+            value: heddle_ir::Value::Int(0),
+        },
+    );
+
+    let store_id = fresh_block_id(target, signature);
+    let mut store = Block::new("data_setvariableto");
+    store.fields.insert(
+        "VARIABLE".to_owned(),
+        Field::Bound {
+            value: variable_name.clone(),
+            id: variable_id.clone(),
+        },
+    );
+    // The expression itself becomes the store's VALUE, so it runs once in front of the
+    // loop; the store's input is a shadowed reporter, the shape the emitter writes.
+    store.inputs.insert(
+        "VALUE".to_owned(),
+        ValueRef::Shadowed {
+            block: candidate.to_owned(),
+            shadow: heddle_ir::Literal::Number {
+                value: 0.0,
+                kind: heddle_ir::NumberKind::Plain,
+            },
+        },
+    );
+    store.parent = Some(predecessor.clone());
+    store.next = Some(loop_id.to_owned());
+
+    insert_before(target, &predecessor, loop_id, &store_id);
+    target.blocks.insert(store_id.clone(), store);
+    if let Some(candidate_block) = target.blocks.get_mut(candidate) {
+        candidate_block.parent = Some(store_id.clone());
+    }
+    if let Some(loop_block) = target.blocks.get_mut(loop_id) {
+        loop_block.parent = Some(store_id.clone());
+    }
+
+    replace_uses(target, candidate, &store_id, &variable_id, &variable_name);
+    true
+}
+
+/// The block that currently points at the loop, either through `next` or an input slot.
+fn predecessor_of(target: &TargetIr, loop_id: &str) -> Option<Id> {
+    if let Some((id, _)) = target
+        .blocks
+        .iter()
+        .find(|(_, block)| block.next.as_deref() == Some(loop_id))
+    {
+        return Some(id.clone());
+    }
+    target
+        .blocks
+        .iter()
+        .find(|(_, block)| {
+            block
+                .inputs
+                .values()
+                .any(|value| value.block().map(String::as_str) == Some(loop_id))
+        })
+        .map(|(id, _)| id.clone())
+}
+
+fn insert_before(target: &mut TargetIr, predecessor: &str, loop_id: &str, store_id: &str) {
+    let Some(block) = target.blocks.get_mut(predecessor) else {
+        return;
+    };
+    if block.next.as_deref() == Some(loop_id) {
+        block.next = Some(store_id.to_owned());
+        return;
+    }
+    for value in block.inputs.values_mut() {
+        if value.block().map(String::as_str) == Some(loop_id) {
+            match value {
+                ValueRef::Menu(id) | ValueRef::Block(id) => *id = store_id.to_owned(),
+                ValueRef::Shadowed { block, .. } => *block = store_id.to_owned(),
+                ValueRef::Literal(_) => {}
+            }
+        }
+    }
+}
+
+/// Points every read of the hoisted value at a fresh variable reporter.
+///
+/// The store itself is skipped: it is the one place that still reads the expression.
+fn replace_uses(
+    target: &mut TargetIr,
+    candidate: &str,
+    store: &str,
+    variable_id: &str,
+    variable_name: &str,
+) {
+    let users: Vec<Id> = target
+        .blocks
+        .iter()
+        .filter(|(id, block)| {
+            id.as_str() != candidate
+                && id.as_str() != store
+                && block
+                    .inputs
+                    .values()
+                    .any(|value| value.block().map(String::as_str) == Some(candidate))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    for user in users {
+        let read_id = fresh_block_id(target, "read");
+        let mut read = Block::new("data_variable");
+        read.fields.insert(
+            "VARIABLE".to_owned(),
+            Field::Bound {
+                value: variable_name.to_owned(),
+                id: variable_id.to_owned(),
+            },
+        );
+        read.parent = Some(user.clone());
+        target.blocks.insert(read_id.clone(), read);
+
+        if let Some(block) = target.blocks.get_mut(&user) {
+            for value in block.inputs.values_mut() {
+                if value.block().map(String::as_str) == Some(candidate) {
+                    *value = ValueRef::Block(read_id.clone());
+                }
+            }
+        }
+    }
+}
+
+fn fresh_variable(target: &TargetIr) -> (Id, String) {
+    let mut index = 0_u64;
+    loop {
+        let id = format!("hoist{index}");
+        let name = format!("__heddle_hoist_{index}");
+        let taken = target.variables.contains_key(&id)
+            || target
+                .variables
+                .values()
+                .any(|variable| variable.name == name);
+        if !taken {
+            return (id, name);
+        }
+        index += 1;
+    }
+}
+
+fn fresh_block_id(target: &TargetIr, _hint: &str) -> Id {
+    let mut index = 0_u64;
+    loop {
+        let id = format!("h{index}");
+        if !target.blocks.contains_key(&id) {
+            return id;
+        }
+        index += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use heddle_ir::ProjectIr;
+    use heddle_sb3::{Block, Project, Target};
+    use serde_json::{Value as Json, json};
+
+    use super::hoist;
+
+    /// `repeat 4 { total = total + radius * 3 }`, with `radius` optionally written in the loop.
+    fn project(radius_assigned: bool) -> Project {
+        let stage = Target::stage();
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("vradius".to_owned(), ("radius".to_owned(), Json::from(0)));
+        sprite
+            .variables
+            .insert("vtotal".to_owned(), ("total".to_owned(), Json::from(0)));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+        hat.next = Some("repeat".to_owned());
+
+        let mut repeat = Block::new("control_repeat");
+        repeat
+            .inputs
+            .insert("TIMES".to_owned(), json!([1, [4, "4"]]));
+        repeat
+            .inputs
+            .insert("SUBSTACK".to_owned(), json!([2, "set"]));
+        repeat.parent = Some("hat".to_owned());
+
+        let mut set = Block::new("data_setvariableto");
+        set.fields
+            .insert("VARIABLE".to_owned(), json!(["total", "vtotal"]));
+        set.inputs
+            .insert("VALUE".to_owned(), json!([3, "add", [4, "0"]]));
+        set.parent = Some("repeat".to_owned());
+
+        let mut add = Block::new("operator_add");
+        add.inputs
+            .insert("NUM1".to_owned(), json!([3, "read_total", [4, "0"]]));
+        add.inputs
+            .insert("NUM2".to_owned(), json!([3, "mul", [4, "0"]]));
+        add.parent = Some("set".to_owned());
+
+        let mut mul = Block::new("operator_multiply");
+        mul.inputs
+            .insert("NUM1".to_owned(), json!([3, "read_radius", [4, "0"]]));
+        mul.inputs.insert("NUM2".to_owned(), json!([1, [4, "3"]]));
+        mul.parent = Some("add".to_owned());
+
+        let mut read_total = Block::new("data_variable");
+        read_total
+            .fields
+            .insert("VARIABLE".to_owned(), json!(["total", "vtotal"]));
+        read_total.parent = Some("add".to_owned());
+
+        let mut read_radius = Block::new("data_variable");
+        read_radius
+            .fields
+            .insert("VARIABLE".to_owned(), json!(["radius", "vradius"]));
+        read_radius.parent = Some("mul".to_owned());
+
+        sprite.blocks.insert("hat".to_owned(), hat);
+        sprite.blocks.insert("repeat".to_owned(), repeat);
+        sprite.blocks.insert("add".to_owned(), add);
+        sprite.blocks.insert("mul".to_owned(), mul);
+        sprite.blocks.insert("read_total".to_owned(), read_total);
+        sprite.blocks.insert("read_radius".to_owned(), read_radius);
+
+        if radius_assigned {
+            let mut write = Block::new("data_setvariableto");
+            write
+                .fields
+                .insert("VARIABLE".to_owned(), json!(["radius", "vradius"]));
+            write
+                .inputs
+                .insert("VALUE".to_owned(), json!([1, [4, "1"]]));
+            write.parent = Some("set".to_owned());
+            set.next = Some("write_radius".to_owned());
+            sprite.blocks.insert("write_radius".to_owned(), write);
+        }
+
+        sprite.blocks.insert("set".to_owned(), set);
+
+        Project {
+            targets: vec![stage, sprite],
+            ..Project::default()
+        }
+    }
+
+    fn hoisted_project(radius_assigned: bool) -> (ProjectIr, u64) {
+        let mut ir = ProjectIr::from_project(&project(radius_assigned)).expect("valid project");
+        let stats = hoist(&mut ir);
+        (ir, stats.hoisted)
+    }
+
+    #[test]
+    fn hoists_a_product_that_cannot_change() {
+        let (ir, hoisted) = hoisted_project(false);
+        assert_eq!(hoisted, 1);
+
+        let target = &ir.targets[1];
+        assert!(
+            target
+                .variables
+                .values()
+                .any(|variable| variable.name.starts_with("__heddle_hoist_")),
+            "the temporary is declared"
+        );
+
+        let hat = target.blocks.get("hat").expect("hat");
+        let store_id = hat.next.as_ref().expect("a store follows the hat");
+        let store = target.blocks.get(store_id).expect("store block");
+        assert_eq!(store.opcode, "data_setvariableto");
+        assert_eq!(store.next.as_deref(), Some("repeat"));
+        assert_eq!(
+            target
+                .blocks
+                .get("mul")
+                .and_then(|block| block.parent.as_deref()),
+            Some(store_id.as_str()),
+            "the multiply now runs in front of the loop"
+        );
+
+        let add = target.blocks.get("add").expect("add");
+        let input = add.inputs.get("NUM2").expect("NUM2");
+        let read = target
+            .blocks
+            .get(input.block().expect("the product is read from a variable"))
+            .expect("read block");
+        assert_eq!(read.opcode, "data_variable");
+    }
+
+    #[test]
+    fn refuses_when_an_operand_is_written_in_the_loop() {
+        let (ir, hoisted) = hoisted_project(true);
+        assert_eq!(hoisted, 0);
+        assert!(
+            ir.targets[1]
+                .blocks
+                .values()
+                .any(|block| block.opcode == "operator_multiply"),
+            "the multiply must stay"
+        );
+    }
+
+    #[test]
+    fn hoisting_is_idempotent() {
+        let (mut ir, first) = hoisted_project(false);
+        assert_eq!(first, 1);
+        assert_eq!(hoist(&mut ir).hoisted, 0);
+    }
+}

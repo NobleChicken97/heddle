@@ -62,6 +62,7 @@ fn print_help() {
     println!("  build       compile to an .sb3");
     println!("    --out     output path (default dist/heddle.sb3)");
     println!("    --no-opt  disable constant folding and algebraic identities");
+    println!("    --hoist   evaluate loop-invariant expressions once (experimental)");
     println!("  run         execute a built project in the headless Scratch VM");
     println!("    --steps   runtime steps to execute (default 60)");
     println!("    --json    print the observed state as JSON");
@@ -82,6 +83,7 @@ fn print_help() {
 fn cmd_build(args: &[String]) -> ExitCode {
     let mut out = PathBuf::from("dist/heddle.sb3");
     let mut optimize = true;
+    let mut hoist = false;
     let mut roots = Vec::new();
     let mut index = 0;
 
@@ -94,12 +96,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 }
             }
             "--no-opt" => optimize = false,
+            "--hoist" => hoist = true,
             other => roots.push(other.to_owned()),
         }
         index += 1;
     }
 
-    let built = match build_project(&roots, optimize, false, None) {
+    let built = match build_project(&roots, optimize, false, None, hoist) {
         Ok(built) => built,
         Err(code) => return code,
     };
@@ -119,13 +122,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     println!(
-        "wrote {} ({} blocks, {} targets; {} folded, {} simplified, {} inlined)",
+        "wrote {} ({} blocks, {} targets; {} folded, {} simplified, {} inlined, {} hoisted)",
         out.display(),
         built.blocks,
         built.sb3.project.targets.len(),
         built.stats.folded,
         built.stats.simplified,
-        built.stats.inlined
+        built.stats.inlined,
+        built.hoisted
     );
     ExitCode::SUCCESS
 }
@@ -140,6 +144,8 @@ struct Built {
     blocks: usize,
     /// What the optimizer did.
     stats: Stats,
+    /// Expressions moved out of loops by the IR pass.
+    hoisted: u64,
     /// The `test` blocks, in source order.
     tests: Vec<TestSpec>,
 }
@@ -180,6 +186,7 @@ fn build_project(
     optimize: bool,
     test_mode: bool,
     test_filter: Option<&str>,
+    hoist: bool,
 ) -> Result<Built, ExitCode> {
     let files = match collect(roots) {
         Ok(files) => files,
@@ -265,13 +272,42 @@ fn build_project(
         .map(|file| file.path.display().to_string())
         .collect();
 
+    let mut sb3 = output.sb3;
+    let mut hoisted = 0;
+    if hoist {
+        hoisted = hoist_ir(&mut sb3.project);
+    }
+    let blocks = sb3
+        .project
+        .targets
+        .iter()
+        .map(|target| target.blocks.len())
+        .sum();
+
     Ok(Built {
-        sb3: output.sb3,
+        sb3,
         map_json: output.map.to_json(&map_files),
-        blocks: output.blocks,
+        blocks,
         stats: output.stats,
+        hoisted,
         tests: select_tests(&analysis.project.tests, test_filter),
     })
+}
+
+/// Runs IR passes over a compiled project, returning how many expressions were hoisted.
+///
+/// A conversion failure means the project is not representable in the IR; the build keeps
+/// the unoptimised project rather than failing, because the emitter is still the source of
+/// truth.
+fn hoist_ir(project: &mut heddle_sb3::Project) -> u64 {
+    let Ok(mut ir) = heddle_ir::ProjectIr::from_project(project) else {
+        return 0;
+    };
+    let stats = heddle_opt::hoist(&mut ir);
+    if stats.hoisted > 0 {
+        *project = ir.to_project();
+    }
+    stats.hoisted
 }
 
 /// Command `run`: execute a project and report what the VM observed.
@@ -370,7 +406,7 @@ fn project_bytes(path: &Path) -> Result<Vec<u8>, ExitCode> {
         return Err(ExitCode::FAILURE);
     };
 
-    let built = build_project(&[root.display().to_string()], true, false, None)?;
+    let built = build_project(&[root.display().to_string()], true, false, None, false)?;
     built.sb3.to_bytes().map_err(|error| {
         eprintln!("heddle: could not encode the project: {error}");
         ExitCode::FAILURE
@@ -601,7 +637,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let built = match build_project(&roots, true, true, filter.as_deref()) {
+    let built = match build_project(&roots, true, true, filter.as_deref(), false) {
         Ok(built) => built,
         Err(code) => return code,
     };
@@ -743,7 +779,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 
         let parses: Vec<heddle_syntax::Parse> =
             sources.iter().map(|file| parse(&file.text)).collect();
-        let optimised = compile_with(
+        let mut optimised = compile_with(
             &analysis.project,
             &parses,
             Options {
@@ -766,22 +802,31 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
 
+        hoist_ir(&mut optimised.sb3.project);
+        let optimised_blocks: usize = optimised
+            .sb3
+            .project
+            .targets
+            .iter()
+            .map(|target| target.blocks.len())
+            .sum();
+
         let saved = if raw.blocks == 0 {
             0.0
         } else {
-            100.0 * (1.0 - optimised.blocks as f64 / raw.blocks as f64)
+            100.0 * (1.0 - optimised_blocks as f64 / raw.blocks as f64)
         };
         println!(
             "{:<24} {:>8} {:>8} {:>7.1}% {:>7} {:>8}",
             root,
-            optimised.blocks,
+            optimised_blocks,
             raw.blocks,
             saved,
             optimised.stats.folded,
             optimised.stats.simplified
         );
 
-        total_blocks += optimised.blocks;
+        total_blocks += optimised_blocks;
         total_raw += raw.blocks;
         total_folded += optimised.stats.folded;
         total_simplified += optimised.stats.simplified;

@@ -652,6 +652,53 @@ impl Compiler<'_> {
 
     // ---- scripts --------------------------------------------------------------
 
+    /// Applies literal initialisers to the target's stored variable values.
+    ///
+    /// Scratch initialises variables from `project.json`, not from a script, so the value
+    /// belongs in the variable map rather than in an emitted block. Non-literal
+    /// initialisers are left at zero until a constant evaluator exists.
+    fn apply_variable_initialisers(&mut self, node: &SyntaxNode) {
+        let Some(target) = self.targets.get_mut(self.active) else {
+            return;
+        };
+        for declaration in node
+            .children()
+            .filter(|child| child.kind() == SyntaxKind::VarDecl)
+        {
+            let Some(name) = direct_ident(&declaration) else {
+                continue;
+            };
+            let Some(expression) = declaration
+                .children()
+                .find(|child| child.kind() != SyntaxKind::TypeRef)
+            else {
+                continue;
+            };
+            // Numbers become JSON numbers; Scratch stores variable values untyped, but a
+            // numeric value is what the VM reads back as a number rather than a string.
+            let numeric = direct_token(&expression, SyntaxKind::Int)
+                .or_else(|| direct_token(&expression, SyntaxKind::Float));
+            let value = if let Some(token) = numeric {
+                token.text().parse::<f64>().map_or_else(
+                    |_| literal_element(&expression),
+                    |number| Some(serde_json::json!(number)),
+                )
+            } else {
+                literal_element(&expression)
+            };
+            let Some(value) = value else {
+                continue;
+            };
+            if let Some(entry) = target
+                .variables
+                .values_mut()
+                .find(|(variable, _)| variable == &name)
+            {
+                entry.1 = value;
+            }
+        }
+    }
+
     fn emit_body(&mut self, file: usize, node: &SyntaxNode, target: usize) {
         self.active = target;
         self.active_file = file;
@@ -661,6 +708,7 @@ impl Compiler<'_> {
         self.scopes.clear();
         self.target_lists.clear();
         self.declare_target_lists(file, node);
+        self.apply_variable_initialisers(node);
 
         // Globals and sprite variables are in scope for every handler and procedure here.
         let mut variables: BTreeMap<String, Binding> = self
@@ -4540,6 +4588,25 @@ mod tests {
                 decompiled.source
             );
         }
+    }
+
+    #[test]
+    fn sprite_variable_initialisers_are_stored() {
+        let out = build(
+            "sprite Cat { var radius: f64 = 2.5 var label: str = \"hi\" when flag { say(radius) } }",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let target = &out.sb3.project.targets[1];
+        let value = |name: &str| {
+            target
+                .variables
+                .values()
+                .find(|(variable, _)| variable == name)
+                .map(|(_, value)| value.clone())
+                .expect(name)
+        };
+        assert_eq!(value("radius"), serde_json::json!(2.5));
+        assert_eq!(value("label"), serde_json::json!("hi"));
     }
 
     #[test]
