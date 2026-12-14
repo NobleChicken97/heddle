@@ -74,6 +74,7 @@ dependencies = [
  "heddle-sb3",
  "heddle-syntax",
  "heddle-vmt",
+ "serde_json",
 ]
 
 [[package]]

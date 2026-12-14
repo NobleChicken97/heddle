@@ -2,11 +2,18 @@
 //!
 //! The first pass is loop-invariant hoisting: an arithmetic reporter whose operands cannot
 //! change during a loop is evaluated once before the loop and read from a temporary inside
-//! it. The rule is deliberately narrow — whitelisted numeric operators, operands that are
+//! it. The rule is deliberately narrow â€” whitelisted numeric operators, operands that are
 //! literals or reads of variables the loop never assigns, and no procedure calls, yields,
 //! broadcasts or clones anywhere in the body. A pure reporter that reads a variable assigned
 //! by the loop is not invariant, and a volatile reporter (`mouse_x`, `timer`, ...) is not in
 //! the whitelist at all, so neither can be hoisted.
+//!
+//! Correctness is not the only gate: a hoist replaces a per-iteration expression with a
+//! per-iteration variable read and a one-off store, and [`cost`] says a read costs several
+//! arithmetic operations in the real VM. A loop whose literal count cannot pay that back is
+//! left alone (ADR-0009).
+
+pub mod cost;
 
 use std::collections::BTreeSet;
 
@@ -81,13 +88,15 @@ fn hoist_target(target: &mut TargetIr) -> u64 {
         }
 
         let assigned = assigned_variables(target, &reachable);
+        let trips = target.blocks.get(&loop_id).and_then(cost::literal_trips);
         let mut guard = 0;
         while guard < 64 {
             guard += 1;
             // Recompute reachability: a hoisted expression moves out of the body, and must
             // not be found again on the next round.
             let current = reachable_blocks(target, &body);
-            let Some((candidate, signature)) = first_candidate(target, &current, &assigned) else {
+            let Some((candidate, signature)) = first_candidate(target, &current, &assigned, trips)
+            else {
                 break;
             };
             if !hoist_one(target, &loop_id, &candidate, &signature) {
@@ -174,6 +183,7 @@ fn first_candidate(
     target: &TargetIr,
     reachable: &BTreeSet<Id>,
     assigned: &BTreeSet<Id>,
+    trips: Option<u64>,
 ) -> Option<(Id, String)> {
     for id in reachable {
         let Some(block) = target.blocks.get(id) else {
@@ -197,6 +207,10 @@ fn first_candidate(
         }
         // A read with no computation attached is not worth a store of its own.
         if operands.iter().all(|value| value.block().is_none()) {
+            continue;
+        }
+        // A loop whose literal count cannot pay for the store and the read is left alone.
+        if !cost::hoisting_pays(target, id, trips) {
             continue;
         }
         let signature = format!("{}:{:?}", block.opcode, block.inputs);
@@ -380,8 +394,9 @@ mod tests {
 
     use super::hoist;
 
-    /// `repeat 4 { total = total + radius * 3 }`, with `radius` optionally written in the loop.
-    fn project(radius_assigned: bool) -> Project {
+    /// `repeat times { total = total + radius * 3 }`, with `radius` optionally written in
+    /// the loop.
+    fn project(radius_assigned: bool, times: u32) -> Project {
         let stage = Target::stage();
         let mut sprite = Target::sprite("Cat", 1);
         sprite
@@ -398,7 +413,7 @@ mod tests {
         let mut repeat = Block::new("control_repeat");
         repeat
             .inputs
-            .insert("TIMES".to_owned(), json!([1, [4, "4"]]));
+            .insert("TIMES".to_owned(), json!([1, [4, times.to_string()]]));
         repeat
             .inputs
             .insert("SUBSTACK".to_owned(), json!([2, "set"]));
@@ -464,15 +479,16 @@ mod tests {
         }
     }
 
-    fn hoisted_project(radius_assigned: bool) -> (ProjectIr, u64) {
-        let mut ir = ProjectIr::from_project(&project(radius_assigned)).expect("valid project");
+    fn hoisted_project(radius_assigned: bool, times: u32) -> (ProjectIr, u64) {
+        let mut ir =
+            ProjectIr::from_project(&project(radius_assigned, times)).expect("valid project");
         let stats = hoist(&mut ir);
         (ir, stats.hoisted)
     }
 
     #[test]
     fn hoists_a_product_that_cannot_change() {
-        let (ir, hoisted) = hoisted_project(false);
+        let (ir, hoisted) = hoisted_project(false, 12);
         assert_eq!(hoisted, 1);
 
         let target = &ir.targets[1];
@@ -508,8 +524,23 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_loop_too_short_to_pay_for_the_store() {
+        // A variable read costs several arithmetic operations in the VM (ADR-0009), so
+        // hoisting into a one-iteration loop trades a multiply for a store and a read.
+        let (ir, hoisted) = hoisted_project(false, 1);
+        assert_eq!(hoisted, 0);
+        assert!(
+            ir.targets[1]
+                .blocks
+                .values()
+                .any(|block| block.opcode == "operator_multiply"),
+            "the multiply must stay where it is"
+        );
+    }
+
+    #[test]
     fn refuses_when_an_operand_is_written_in_the_loop() {
-        let (ir, hoisted) = hoisted_project(true);
+        let (ir, hoisted) = hoisted_project(true, 12);
         assert_eq!(hoisted, 0);
         assert!(
             ir.targets[1]
@@ -522,7 +553,7 @@ mod tests {
 
     #[test]
     fn hoisting_is_idempotent() {
-        let (mut ir, first) = hoisted_project(false);
+        let (mut ir, first) = hoisted_project(false, 12);
         assert_eq!(first, 1);
         assert_eq!(hoist(&mut ir).hoisted, 0);
     }

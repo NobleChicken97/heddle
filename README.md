@@ -41,8 +41,13 @@ and every build is byte-for-byte reproducible.
 > substrate is in place: `heddle-ir` models a whole `project.json` — blocks, typed inputs,
 > fields and script roots, with no `serde_json` in its signatures — and every example, plus
 > the aggregate, converts to it and back to an equal project, so a pass can rewrite the
-> graph without renumbering a block or invalidating a source map. The block-graph optimizer
-> is next. See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
+> graph without renumbering a block or invalidating a source map. The first block-graph pass
+> is loop-invariant hoisting, and it now prices its own trade: `heddle-opt::cost` carries a
+> per-opcode weight measured in the real VM (`heddle bench --calibrate`, whose pairs the
+> profiler proves differ only by the measured block), and that says a variable read costs
+> about 2.2 arithmetic operations while a store costs about 4. A loop whose literal count
+> cannot repay the store is left alone, which is why `--hoist` stays opt-in.
+> See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why
 

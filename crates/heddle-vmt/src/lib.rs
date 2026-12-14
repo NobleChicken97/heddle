@@ -33,6 +33,9 @@ const HARNESS: &str = "run.js";
 /// The execution-count harness, alongside [`HARNESS`].
 const BENCH: &str = "bench.js";
 
+/// The multi-project timing harness behind [`bench_pairs`].
+const CALIBRATE: &str = "calibrate.js";
+
 /// Observable state of one target after a run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TargetTrace {
@@ -258,6 +261,120 @@ fn bench_in(harness: &Path, project: &[u8], steps: u32) -> Result<BenchTrace, Vm
     serde_json::from_str(stdout.trim()).map_err(|source| VmtError::Json { stdout, source })
 }
 
+/// Runs each pair of projects `rounds` times in one Node process and keeps the median
+/// difference of each pair, in input order.
+///
+/// Timing a project in its own process mixes the work it does with process start-up and JIT
+/// warm-up, which is larger than a single block's cost. One process, with the baseline
+/// measured immediately before its test, is what makes a per-opcode difference measurable;
+/// the calibration corpus in the CLI is the only caller.
+///
+/// # Errors
+///
+/// Returns [`VmtError`] on the same conditions as [`bench`], plus when the report does not
+/// contain one entry per pair.
+pub fn bench_pairs(pairs: &[(Vec<u8>, Vec<u8>)], rounds: u32) -> Result<Vec<PairRun>, VmtError> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let harness = harness_dir()?;
+    let directory = batch_directory();
+
+    let result = pairs_in(&harness, &directory, pairs, rounds);
+    let _ = fs::remove_dir_all(&directory);
+    result
+}
+
+/// Writes the pairs to a scratch directory, runs them once, and parses the report.
+fn pairs_in(
+    harness: &Path,
+    directory: &Path,
+    pairs: &[(Vec<u8>, Vec<u8>)],
+    rounds: u32,
+) -> Result<Vec<PairRun>, VmtError> {
+    fs::create_dir_all(directory).map_err(|source| VmtError::Temporary {
+        path: directory.to_path_buf(),
+        source,
+    })?;
+
+    let mut entries = Vec::with_capacity(pairs.len());
+    for (index, (base, test)) in pairs.iter().enumerate() {
+        let base_path = directory.join(format!("pair-{index}-base.sb3"));
+        let test_path = directory.join(format!("pair-{index}-test.sb3"));
+        for (path, bytes) in [(&base_path, base), (&test_path, test)] {
+            fs::write(path, bytes).map_err(|source| VmtError::Temporary {
+                path: path.clone(),
+                source,
+            })?;
+        }
+        entries.push(serde_json::json!({ "base": base_path, "test": test_path }));
+    }
+
+    let spec = directory.join("spec.json");
+    let spec_json = serde_json::json!({ "pairs": entries });
+    fs::write(&spec, spec_json.to_string()).map_err(|source| VmtError::Temporary {
+        path: spec.clone(),
+        source,
+    })?;
+
+    let output = Command::new("node")
+        .arg(harness.join(CALIBRATE))
+        .arg(&spec)
+        .arg(rounds.max(1).to_string())
+        .output()
+        .map_err(|source| VmtError::NodeMissing { source })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(VmtError::NodeFailed {
+            status: output.status.code(),
+            stderr: stderr.trim_end().to_owned(),
+        });
+    }
+
+    let report: PairReport =
+        serde_json::from_str(stdout.trim()).map_err(|source| VmtError::Json {
+            stdout: stdout.clone(),
+            source,
+        })?;
+    if report.runs.len() != pairs.len() {
+        return Err(VmtError::NodeFailed {
+            status: None,
+            stderr: format!(
+                "the calibration harness returned {} runs for {} pairs",
+                report.runs.len(),
+                pairs.len()
+            ),
+        });
+    }
+    Ok(report.runs)
+}
+
+/// One pair's measurement from a [`bench_pairs`] run.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PairRun {
+    /// The baseline run whose difference is the median.
+    pub base: BenchTrace,
+    /// The test run whose difference is the median.
+    pub test: BenchTrace,
+    /// Milliseconds the test took over its own baseline, the median over the rounds.
+    pub delta_ms: f64,
+}
+
+/// The pair harness report, as `calibrate.js` prints it.
+#[derive(Debug, Deserialize)]
+struct PairReport {
+    runs: Vec<PairRun>,
+}
+
+/// A unique scratch directory for one batch.
+fn batch_directory() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("heddle-vmt-batch-{}-{serial}", std::process::id()))
+}
+
 /// Writes `project` to a scratch file, runs one harness script over it, and returns stdout.
 fn run_script(
     harness: &Path,
@@ -431,6 +548,7 @@ mod tests {
         let directory = resolve_harness(None).expect("workspace harness resolves");
         assert!(directory.join(HARNESS).is_file());
         assert!(directory.join(BENCH).is_file());
+        assert!(directory.join(CALIBRATE).is_file());
     }
 
     #[test]
@@ -449,6 +567,23 @@ mod tests {
         assert_eq!(bench.opcode_executions("operator_multiply"), 1);
         assert_eq!(bench.executions_matching("operator_"), 5);
         assert_eq!(bench.increments.get("Sequencer.stepThread"), Some(&5));
+    }
+
+    #[test]
+    fn parses_a_pair_report() {
+        let sample = r#"{"rounds":2,"runs":[
+            {"base":{"steps":1,"elapsed_ms":1.0,"executed_blocks":1,
+                     "operators":{"data_setvariableto":1},"increments":{}},
+             "test":{"steps":1,"elapsed_ms":1.5,"executed_blocks":2,
+                     "operators":{"operator_add":1,"data_setvariableto":1},"increments":{}},
+             "delta_ms":0.25}
+        ]}"#;
+        let report: PairReport = serde_json::from_str(sample).expect("pair report parses");
+
+        assert_eq!(report.runs.len(), 1);
+        assert_eq!(report.runs[0].test.opcode_executions("operator_add"), 1);
+        assert_eq!(report.runs[0].base.opcode_executions("operator_add"), 0);
+        assert!((report.runs[0].delta_ms - 0.25).abs() < f64::EPSILON);
     }
 
     #[test]

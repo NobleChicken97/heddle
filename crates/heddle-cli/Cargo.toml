@@ -21,6 +21,7 @@ heddle-opt = { path = "../heddle-opt" }
 heddle-sb3 = { path = "../heddle-sb3" }
 heddle-syntax = { path = "../heddle-syntax" }
 heddle-vmt = { path = "../heddle-vmt" }
+serde_json = "1.0.157"
 
 [lints]
 workspace = true

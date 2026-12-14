@@ -11,6 +11,8 @@ use heddle_sb3::{Sb3, decompile_bytes, diff_projects};
 use heddle_syntax::parse;
 use heddle_vmt::Trace;
 
+mod calibrate;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Exit code for a command that is recognised but not implemented yet.
@@ -73,6 +75,10 @@ fn print_help() {
     println!("  bench       compare optimised and unoptimised block counts");
     println!("    --vm      also run both builds in the VM and report executed operations");
     println!("    --steps   runtime steps for --vm (default 60; 0 runs to completion)");
+    println!("    --calibrate   measure per-opcode cost in the real VM, then print the table");
+    println!("    --check       with --calibrate: prove each pair is isolated, measure nothing");
+    println!("    --iterations  loop count per calibration program (default 200000)");
+    println!("    --repeat      calibration rounds per program, median kept (default 3)");
     println!("    --json    print one machine-readable object per input");
     println!("  decompile   turn an .sb3 back into Heddle source");
     println!("    --out     write to a file instead of stdout");
@@ -722,12 +728,35 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let mut run_vm = false;
     let mut json = false;
     let mut steps = heddle_vmt::DEFAULT_STEPS;
+    let mut calibrate = false;
+    let mut check = false;
+    let mut iterations = 200_000;
+    let mut repeats = 3;
     let mut index = 0;
 
     while index < args.len() {
         match args[index].as_str() {
             "--vm" => run_vm = true,
             "--json" => json = true,
+            "--calibrate" => calibrate = true,
+            "--check" => check = true,
+            "--iterations" | "--repeat" => {
+                let option = args[index].clone();
+                match args.get(index + 1).map(|value| value.parse::<u32>()) {
+                    Some(Ok(parsed)) if parsed > 0 => {
+                        if option == "--iterations" {
+                            iterations = parsed;
+                        } else {
+                            repeats = parsed;
+                        }
+                        index += 1;
+                    }
+                    _ => {
+                        eprintln!("heddle: {option} expects a whole number greater than zero");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             "--steps" | "-n" => match args.get(index + 1).map(|value| value.parse::<u32>()) {
                 Some(Ok(parsed)) => {
                     steps = parsed;
@@ -749,6 +778,15 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             other => roots.push(other.to_owned()),
         }
         index += 1;
+    }
+
+    if calibrate {
+        return cmd_calibrate(iterations, repeats, json, check);
+    }
+
+    if check {
+        eprintln!("heddle: --check only applies to --calibrate");
+        return ExitCode::FAILURE;
     }
 
     if roots.is_empty() {
@@ -894,6 +932,48 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         print_bench_table(&rows);
     }
 
+    ExitCode::SUCCESS
+}
+
+/// Runs the calibration corpus and prints the weights, or verifies the corpus.
+fn cmd_calibrate(iterations: u32, repeats: u32, json: bool, check: bool) -> ExitCode {
+    if check {
+        let verified = match calibrate::verify(iterations) {
+            Ok(verified) => verified,
+            Err(error) => {
+                eprintln!("heddle: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let printed = if json {
+            calibrate::print_verification_json(&verified, iterations)
+        } else {
+            calibrate::print_verification(&verified, iterations);
+            Ok(())
+        };
+        if let Err(error) = printed {
+            eprintln!("heddle: {error}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let rows = match calibrate::measure(iterations, repeats) {
+        Ok(rows) => rows,
+        Err(error) => {
+            eprintln!("heddle: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json {
+        if let Err(error) = calibrate::print_json(&rows, iterations, repeats) {
+            eprintln!("heddle: {error}");
+            return ExitCode::FAILURE;
+        }
+    } else {
+        calibrate::print_table(&rows, iterations, repeats);
+    }
     ExitCode::SUCCESS
 }
 

@@ -36,12 +36,16 @@ heddle test tests/fixtures/pass --filter hundred --json
 heddle bench examples/hoist.hd --vm --steps 30
                                           # optimised vs raw: static blocks, executed
                                           # operations by opcode, wall clock
+heddle bench --calibrate                  # measure per-opcode cost in the real VM and
+                                          # print the table `heddle-opt::cost` carries
+heddle bench --calibrate --check          # prove each calibration pair differs only by
+                                          # the measured opcode (no clock, CI-safe)
 heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 194 tests: 42 syntax, 30 hir, 52 codegen (including the 2 IR round-trip), 17 ir, 3 opt,
-  16 cli, 17 sb3, 10 vmt, 7 driver.
+- 210 tests: 42 syntax, 30 hir, 52 codegen (including the 2 IR round-trip), 17 ir,
+  12 opt (plus the cost-table doctest), 21 cli, 17 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -73,6 +77,25 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **The operator cost table is measured, and hoisting is gated by it.** `heddle-opt::cost`
+  prices an opcode in units of one `operator_add`, and `heddle bench --calibrate` is how the
+  numbers are made: one baseline/test pair per opcode built as `.sb3` bytes, arithmetic
+  nested 32 deep inside a single store, a variable read feeding eight stores, a statement
+  chained eight times, both halves of a pair run back to back in one Node process, median of
+  the rounds. Every pair is checked by the profiler's counts before it is priced, and
+  `--check` is that proof alone — what CI runs, because it uses no clock and cannot flake.
+  The measured ratios are the point: a read costs ~2.15 arithmetic operations and a store
+  ~3.98 (they go through Scratch's string casts), so a hoist saves a cheap operator and pays
+  an expensive read. `hoist` now skips a loop whose literal trip count cannot repay
+  `n*(E-R) > E+S`; `repeat until`, `forever` and computed counts are treated as many.
+  `examples/hoist.hd` loops 12 times (above the ~7-iteration break-even) and asserts
+  `total = 72`. `--hoist` stays opt-in: most of the corpus loops too few times, and the M5
+  gate wants a 30% weighted cut. ADR-0009. The harness geometry took three attempts
+  (per-process timing, then per-process medians, then pairs with a nested chain) because a
+  35 ns block is not visible against a 400 ms process; `tools/vm-probe/calibrate.js` also
+  had to use one VM and one profiler, since `scratch-vm` caches profiler frame ids in module
+  scope and a second profiler counts nothing.
 
 - **`heddle bench --vm` measures executed operations in the real VM.** `tools/vm-probe/bench.js`
   drives a project in `scratch-vm` and prints `executed_blocks`, a per-opcode execution
@@ -290,19 +313,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Calibrate the operator cost table, then decide hoisting.** The measurement now exists:
-   `heddle bench --vm` reports static blocks, executed operations by opcode, and wall clock
-   for both builds. What is missing is a cost per opcode, so "faster" can be scored
-   statically. Two candidate methods: a synthetic microbenchmark corpus (one operator per
-   terminating program, timed against an empty-loop baseline) or a regression of elapsed
-   time on per-opcode counts across the examples. With weights in hand, decide whether
-   `--hoist` becomes default-on and which expressions are worth moving (a one-iteration
-   loop should not pay for the store). The M5 gate is a 30% weighted cost cut with zero
-   semantic diffs.
-2. **Wire the IR toward the emitter.** Codegen still emits `heddle_sb3` values directly. The
+1. **Wire the IR toward the emitter.** Codegen still emits `heddle_sb3` values directly. The
    hoisting pass only needed the `Sb3 -> IR -> Sb3` seam; moving emission into `ProjectIr`
    proper (so ids and the source map are allocated by the IR) is a separate slice.
-3. The name in `heddle_test_current` is exact for a synchronous test (the documented
+2. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
    asynchronous tests become supported.
@@ -310,8 +324,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Known gaps
 
-- The MIR now exists (`heddle-ir`, ADR-0006) but no pass runs on it yet: transformations
-  still live in the emitter and `heddle build` does not convert through the IR.
+- The MIR now exists (`heddle-ir`, ADR-0006) and the hoisting pass runs on it, but emission
+  still happens before it: `heddle build` does not convert through the IR, so a pass is an
+  extra round trip rather than the representation.
+- The cost table is one machine's wall clock (Windows 11, Node 26, median of 5 rounds). It
+  ranks opcodes; it does not predict nanoseconds elsewhere. Re-run `heddle bench
+  --calibrate` on the machine that matters, and treat a change in the arithmetic/read ratio
+  as a reason to re-check the hoisting break-even.
 - A decompiled aggregate is behaviourally equal, and structurally identical for six of the
   eight examples. The two that still differ do so for known reasons, not index arithmetic:
   `bounce` has a variable sanitised from `step.x` to `step_x`, and `function` materialises
@@ -320,10 +339,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Decompiler: a packed group needs at least two field columns to be recognised, and field
   types are inferred only as `f64` or `str`; a one-field struct list or a bool field comes
   back flat or numeric. A group whose appends are partial or reordered also stays flat.
-- Hoisting deferred (see above); no dead-variable elimination. Dead-variable elimination was
-  attempted and reverted: "unreferenced by a block" is not "dead", because a test runner or
-  an external tool reads state from the trace, and a declared-but-unused variable can be
-  intentional. Prune only when a manifest marks an entry private.
+- Hoisting: no dead-variable elimination. It was attempted and reverted: "unreferenced by a
+  block" is not "dead", because a test runner or an external tool reads state from the
+  trace, and a declared-but-unused variable can be intentional. Prune only when a manifest
+  marks an entry private.
 - `heddle test`: tests live inside a sprite/stage and run one after another in declared
   order. A budget is a share of the run, not a hard per-test cap: the VM exposes one step
   counter for the whole project, so a test that overruns its share can use the steps the

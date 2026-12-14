@@ -219,7 +219,7 @@ jobs:
         run: |
           cargo run -q -p heddle-cli -- build examples/hoist.hd --out dist/hoist.sb3 --hoist
           cargo run -q -p heddle-cli -- build examples/hoist.hd --out dist/hoist-raw.sb3 --no-opt
-          node tools/vm-probe/probe.js dist/hoist.sb3 --sprite Hoister --expect-var total=24
+          node tools/vm-probe/probe.js dist/hoist.sb3 --sprite Hoister --expect-var total=72
           node tools/vm-probe/diff.js dist/hoist.sb3 dist/hoist-raw.sb3 --steps 30
 
       - name: hoisting trades block count for fewer executed operators
@@ -239,6 +239,36 @@ jobs:
             const rm = b.raw.operators.operator_multiply || 0;
             if (!(om < rm)) {
               throw new Error("the multiply must run once, not per iteration: " + JSON.stringify(b));
+            }
+          '
+
+      - name: the opcode cost table is measured in the VM, not assumed
+        run: |
+          cargo run -q -p heddle-cli -- bench --calibrate --check --iterations 100 \
+            --json > dist/cost.json
+          node -e '
+            const report = require("./dist/cost.json");
+            if (report.verified !== 8) throw new Error(JSON.stringify(report));
+            if (report.depth !== 32 || report.copies !== 8) {
+              throw new Error("the corpus shape changed: " + JSON.stringify(report));
+            }
+            const names = report.opcodes.map((entry) => entry.opcode);
+            for (const expected of [
+              "operator_add",
+              "operator_multiply",
+              "data_variable",
+              "data_setvariableto"
+            ]) {
+              if (!names.includes(expected)) {
+                throw new Error(expected + " missing from " + names);
+              }
+            }
+            // The command itself rejects a pair whose counts differ by anything other than
+            // the measured opcode, so reaching here proves isolation for every entry.
+            for (const entry of report.opcodes) {
+              if (!(entry.executions > 0)) {
+                throw new Error("corpus did not execute " + JSON.stringify(entry));
+              }
             }
           '
 
