@@ -386,7 +386,10 @@ impl<'a> Checker<'a> {
 
         let target = self.expr_ty(&lhs, None);
         let found = self.expr_ty(&rhs, Some(&target));
-        if !target.accepts(&found) {
+        // A `let` inferred from a struct literal has no name for its type, so its binding
+        // is `Unknown`; the literal's fields are checked where the shape is known, and a
+        // later assignment must not report against a type inference never named.
+        if !matches!(target, Ty::Unknown) && !target.accepts(&found) {
             let span = span_of(&rhs);
             self.mismatch(span, &target, &found);
         }

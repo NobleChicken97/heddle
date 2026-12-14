@@ -149,6 +149,7 @@ pub fn compile_with(
         diagnostics: Vec::new(),
         targets: Vec::new(),
         globals: BTreeMap::new(),
+        global_structs: BTreeMap::new(),
         global_lists: BTreeMap::new(),
         target_lists: BTreeMap::new(),
         broadcasts: BTreeMap::new(),
@@ -675,6 +676,7 @@ struct Compiler<'a> {
     diagnostics: Vec<CodegenDiagnostic>,
     targets: Vec<TargetIr>,
     globals: BTreeMap<String, VarInfo>,
+    global_structs: BTreeMap<String, Binding>,
     global_lists: BTreeMap<String, ListInfo>,
     target_lists: BTreeMap<String, ListInfo>,
     broadcasts: BTreeMap<String, Id>,
@@ -930,6 +932,26 @@ impl Compiler<'_> {
             if matches!(global.ty, Ty::List(_)) {
                 continue;
             }
+            if matches!(global.ty, Ty::Struct(_)) {
+                if let Some(shape @ Shape::Struct(_)) = self.shape_from_ty(&global.ty) {
+                    for (path, _) in shape.leaves() {
+                        let name = format!("{}.{}", global.name, path.join("."));
+                        let id = heddle_ir::ids::variable_id("Stage", &name);
+                        if let Some(stage) = self.targets.first_mut() {
+                            stage.variables.insert(
+                                id,
+                                Variable {
+                                    name,
+                                    value: IrValue::Int(0),
+                                },
+                            );
+                        }
+                    }
+                    let binding = self.existing_struct_binding(&global.name, &shape, "Stage");
+                    self.global_structs.insert(global.name.clone(), binding);
+                    continue;
+                }
+            }
             let ty = ty_of(&global.ty).unwrap_or(ValTy::Num);
             let id = self.variable_id("Stage", &global.name);
             self.globals.insert(
@@ -1142,6 +1164,9 @@ impl Compiler<'_> {
             .iter()
             .map(|(name, info)| (name.clone(), Binding::Var(info.clone())))
             .collect();
+        for (name, binding) in &self.global_structs {
+            variables.insert(name.clone(), binding.clone());
+        }
         if let Some(target_name) = self.targets.get(target).map(|target| target.name.clone()) {
             for declaration in node
                 .children()
@@ -5168,6 +5193,34 @@ mod tests {
         assert!(
             read_fields.contains("items.inner.y"),
             "nested field reads must use the leaf column: {read_fields:?}"
+        );
+    }
+
+    #[test]
+    fn global_struct_variables_scalarise_to_stage_fields() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nglobal hero: Vec2 = .{ x: 1.0, y: 2.0 }\nsprite Cat {\n    when flag {\n        hero.x = 3.0\n        let copy = .{ x: 1.0, y: 2.0 }\n        copy = hero\n        say(hero.x + copy.y)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let stage = &out.sb3().project.targets[0];
+        let mut names: Vec<String> = stage
+            .variables
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        assert!(names.contains(&"hero.x".to_owned()), "{names:?}");
+        assert!(names.contains(&"hero.y".to_owned()), "{names:?}");
+        let blocks = sprite_blocks(&out);
+        let fields: std::collections::BTreeSet<String> = blocks
+            .values()
+            .filter_map(|block| block.fields.get("VARIABLE"))
+            .filter_map(|value| value.get(0))
+            .filter_map(|value| value.as_str())
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            fields.contains("hero.x"),
+            "global struct fields must be addressable: {fields:?}"
         );
     }
 

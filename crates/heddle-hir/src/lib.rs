@@ -1541,6 +1541,15 @@ mod tests {
     }
 
     #[test]
+    fn accepts_assignment_to_an_inferred_struct_variable() {
+        let found = messages(&[(
+            "a.hd",
+            "module a\nstruct V {\n    x: f64\n    y: f64\n}\nfn f(w: V) {\n    let v = .{ x: 1.0, y: 2.0 }\n    v = w\n    v.x = 3.0\n}\n",
+        )]);
+        assert_eq!(found, Vec::<String>::new(), "{found:?}");
+    }
+
+    #[test]
     fn reports_indexing_a_non_list() {
         let found = messages(&[(
             "a.hd",

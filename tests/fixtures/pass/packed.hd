@@ -20,6 +20,8 @@ struct PackedScore {
     score: f64
 }
 
+global packed_global: PackedPos = .{ x: 0.0, y: 0.0 }
+
 sprite Cat {
     var rows: list < PackedPos > = []
     var bodies: list < PackedBody > = []
@@ -110,5 +112,16 @@ sprite Cat {
         delete_at(scores, 0)
         assert_eq(length(scores), 1.0)
         assert_eq(scores[0].score, 9.0)
+    }
+
+    test "global struct variable and inferred assignment" {
+        packed_global = .{ x: 2.0, y: 3.0 }
+        assert_eq(packed_global.x, 2.0)
+        packed_global.y += 4.0
+        assert_eq(packed_global.y, 7.0)
+        let inferred = .{ x: 1.0, y: 2.0 }
+        inferred = packed_global
+        assert_eq(inferred.x, 2.0)
+        assert_eq(inferred.y, 7.0)
     }
 }

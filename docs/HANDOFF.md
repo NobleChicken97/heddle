@@ -84,6 +84,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Struct-typed `global` variables scalarise; an inferred struct variable can be
+  assigned.** `global g: Vec2` now allocates `g.x`/`g.y` on the Stage and enters every
+  sprite's scope as a struct binding, so field reads/writes and whole-struct assignment
+  work from any sprite. `assign` no longer reports a mismatch when the target is
+  `Ty::Unknown` (a `let` inferred from a struct literal has no named type), which codegen
+  already inferred from the literal. `tests/fixtures/pass/packed.hd` covers a global
+  struct and the inferred assignment in the real VM (19 passing fixture tests); the CI
+  report count is updated to 19.
 - **The decompiler reconstructs one-field packed groups and `bool` columns.** A single
   `base.field` list now becomes a struct and `list<Struct>` when its appends, clears and
   deletes are complete, and a column's type is inferred from the values written to it:
@@ -410,10 +418,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Struct-typed `global` declarations.** `global` struct variables are not scalarised,
-   and assigning a struct to a variable inferred from a struct literal (no `: Type` in
-   HIR) is rejected by the type checker before codegen sees it. Scalarise global structs
-   the same way as sprite-level ones and cover both shapes in the real VM.
+1. **Global initialisers.** Scalar and struct `global` initialisers are parsed and
+   checked but not baked into the Stage variables, so the VM starts them at 0. Bake
+   literal initialisers for scalars and struct leaves (the sprite-level
+   `collect_struct_initialiser_updates` path exists) and cover a global read before any
+   assignment.
 2. **Boolean variables in the decompiler.** `variable_is_boolean` already infers a
    boolean variable for packed columns, but target variable declarations still emit only
    `str` or `f64`, so a decompiled source that uses a bool variable in a bool context can
@@ -450,10 +459,9 @@ it if asynchronous tests become supported.
   mislabel its own failure, and the run is never green on an unattributed failure. A filter
   is a plain substring of the declared name, and the JSON report counts only the selected
   tests.
-- Structs: local and sprite-level variables, nested access (`a.b.c`), struct parameters
-  and struct returns are scalarised; struct-typed `global` declarations are not, and
-  assigning a struct to a variable inferred from a struct literal (no `: Type` in HIR) is
-  rejected by the type checker before codegen sees it.
+- Structs: local, sprite-level and `global` variables, nested access (`a.b.c`), struct
+  parameters and struct returns are scalarised; scalar and struct `global` initialisers
+  are not baked, so a global starts at 0 until assigned.
 - Packed lists: the collection starts empty. The decompiler reconstructs flat groups but
   leaves nested leaf columns flat, and a `contains` row scan decompiles as its lowered
   loop rather than one `contains` call.
