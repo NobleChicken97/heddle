@@ -873,6 +873,7 @@ impl Compiler<'_> {
     fn run(&mut self) {
         self.create_targets();
         self.collect_variables();
+        self.apply_global_initialisers();
         self.collect_global_lists();
         if self.test_mode {
             self.install_test_harness();
@@ -1021,6 +1022,58 @@ impl Compiler<'_> {
                         value: IrValue::Int(0),
                     },
                 );
+            }
+        }
+    }
+
+    /// Bakes literal `global` initialisers into the Stage's stored variables.
+    ///
+    /// Globals are project-wide, so their values belong in `project.json` before any
+    /// sprite runs, exactly as sprite-level `var` initialisers do.
+    fn apply_global_initialisers(&mut self) {
+        let mut updates: Vec<(String, IrValue)> = Vec::new();
+        for parsed in self.files {
+            for node in parsed
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == SyntaxKind::GlobalDecl)
+            {
+                let Some(name) = direct_ident(&node) else {
+                    continue;
+                };
+                let Some(expression) = node
+                    .children()
+                    .find(|child| child.kind() != SyntaxKind::TypeRef)
+                else {
+                    continue;
+                };
+                if let Some(Shape::Struct(fields)) = self.declared_shape(&node) {
+                    if expression.kind() == SyntaxKind::StructLitExpr {
+                        self.collect_struct_initialiser_updates(
+                            &name,
+                            &fields,
+                            &expression,
+                            &mut updates,
+                        );
+                    }
+                    continue;
+                }
+                if let Some(value) = literal_ir_value(&expression) {
+                    updates.push((name, value));
+                }
+            }
+        }
+
+        let Some(stage) = self.targets.first_mut() else {
+            return;
+        };
+        for (name, value) in updates {
+            if let Some(variable) = stage
+                .variables
+                .values_mut()
+                .find(|variable| variable.name == name)
+            {
+                variable.value = value;
             }
         }
     }
@@ -5194,6 +5247,24 @@ mod tests {
             read_fields.contains("items.inner.y"),
             "nested field reads must use the leaf column: {read_fields:?}"
         );
+    }
+
+    #[test]
+    fn global_literal_initialisers_are_baked() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nglobal total: f64 = 7.0\nglobal hero: Vec2 = .{ x: 1.0, y: 2.0 }\nsprite Cat {\n    when flag { say(total + hero.x) }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let stage = &out.sb3().project.targets[0];
+        let value = |name: &str| {
+            stage
+                .variables
+                .values()
+                .find(|(variable, _)| variable == name)
+                .and_then(|(_, value)| value.as_f64())
+        };
+        assert_eq!(value("total"), Some(7.0));
+        assert_eq!(value("hero.x"), Some(1.0));
+        assert_eq!(value("hero.y"), Some(2.0));
     }
 
     #[test]

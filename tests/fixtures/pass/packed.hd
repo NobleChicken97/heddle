@@ -21,6 +21,8 @@ struct PackedScore {
 }
 
 global packed_global: PackedPos = .{ x: 0.0, y: 0.0 }
+global packed_start: PackedPos = .{ x: 5.0, y: 6.0 }
+global packed_count: f64 = 42.0
 
 sprite Cat {
     var rows: list < PackedPos > = []
@@ -112,6 +114,12 @@ sprite Cat {
         delete_at(scores, 0)
         assert_eq(length(scores), 1.0)
         assert_eq(scores[0].score, 9.0)
+    }
+
+    test "global initialisers are baked" {
+        assert_eq(packed_start.x, 5.0)
+        assert_eq(packed_start.y, 6.0)
+        assert_eq(packed_count, 42.0)
     }
 
     test "global struct variable and inferred assignment" {
