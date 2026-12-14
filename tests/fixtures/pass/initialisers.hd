@@ -11,10 +11,10 @@ global global_flag: bool = 2.0 >= 2.0
 
 sprite Cat {
     var folded_plus: f64 = 1.0 + 2.0
-    var folded_neg: f64 = -(2.0 * 3.0)
+    var folded_neg: f64 = - (2.0 * 3.0)
     var folded_str: str = "a" + "b"
     var folded_flag: bool = 1.0 < 2.0
-    var folded_logic: bool = 1.0 < 2.0 && !(3.0 > 4.0)
+    var folded_logic: bool = 1.0 < 2.0 && ! (3.0 > 4.0)
     var folded_pair: InitPair = .{ x: 1.0 + 2.0, ok: 1.0 < 2.0 }
     var seed: f64 = 8.0
     var copy: f64 = seed
