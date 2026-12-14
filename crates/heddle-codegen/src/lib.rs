@@ -164,6 +164,7 @@ pub fn compile_with(
         pending: Vec::new(),
         return_slot: None,
         call_counter: 0,
+        temp_counter: 0,
         in_function: false,
         optimize: options.optimize,
         stats: Stats::default(),
@@ -213,6 +214,11 @@ struct Lowered {
     ty: ValTy,
 }
 
+enum LoweredValue {
+    Scalar(Lowered),
+    Struct(BTreeMap<String, Lowered>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ValTy {
     Num,
@@ -239,20 +245,28 @@ fn ty_of(ty: &Ty) -> Option<ValTy> {
     }
 }
 
-/// The scalar type of a `var name: T` declaration, or `None` for lists.
-fn declared_scalar_type(node: &SyntaxNode) -> Option<ValTy> {
-    let ty = node
-        .children()
-        .find(|child| child.kind() == SyntaxKind::TypeRef)?;
-    let name = direct_ident(&ty)?;
-    if name == "list" {
-        return None;
+fn infer_scalar_shape(expression: &SyntaxNode) -> Shape {
+    let token = expression
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| !token.kind().is_trivia());
+    match token.map(|token| token.kind()) {
+        Some(SyntaxKind::Str) => Shape::Scalar(ValTy::Text),
+        Some(SyntaxKind::True | SyntaxKind::False) => Shape::Scalar(ValTy::Bool),
+        _ => Shape::Scalar(ValTy::Num),
     }
-    Some(match name.as_str() {
-        "str" => ValTy::Text,
-        "bool" => ValTy::Bool,
-        _ => ValTy::Num,
-    })
+}
+
+/// The type name written in a `TypeRef`, as in `f64`, `Vec2` or `list`.
+fn type_ref_name(type_ref: &SyntaxNode) -> Option<String> {
+    direct_ident(type_ref)
+}
+
+/// The type name of a declaration or parameter node, if it has a `TypeRef`.
+fn declared_type_name(node: &SyntaxNode) -> Option<String> {
+    node.children()
+        .find(|child| child.kind() == SyntaxKind::TypeRef)
+        .and_then(|type_ref| type_ref_name(&type_ref))
 }
 
 /// A numeric literal input: `[1, [4, "0"]]`.
@@ -368,6 +382,14 @@ fn primitive_text(input: &ValueRef) -> Option<&str> {
     }
 }
 
+fn default_scalar_input(ty: ValTy) -> ValueRef {
+    match ty {
+        ValTy::Num => num_input(0.0),
+        ValTy::Text => text_input(""),
+        ValTy::Bool => bool_input(false),
+    }
+}
+
 fn primitive_bool(input: &ValueRef) -> Option<bool> {
     match primitive_text(input)? {
         "true" => Some(true),
@@ -472,6 +494,41 @@ struct VarInfo {
     ty: ValTy,
 }
 
+/// The shape of a scalarised value: a Scratch scalar, or a struct of shapes.
+///
+/// Struct lowering is recursive: a nested struct field is flattened into a variable per
+/// leaf (`a.b.c`), so this is the declaration-side counterpart of the binding tree.
+#[derive(Debug, Clone)]
+enum Shape {
+    Scalar(ValTy),
+    Struct(Vec<(String, Shape)>),
+}
+
+impl Shape {
+    fn leaves(&self) -> Vec<(Vec<String>, ValTy)> {
+        let mut out = Vec::new();
+        collect_shape_leaves(self, &mut Vec::new(), &mut out);
+        out
+    }
+}
+
+fn collect_shape_leaves(
+    shape: &Shape,
+    path: &mut Vec<String>,
+    out: &mut Vec<(Vec<String>, ValTy)>,
+) {
+    match shape {
+        Shape::Scalar(ty) => out.push((path.clone(), *ty)),
+        Shape::Struct(fields) => {
+            for (name, field) in fields {
+                path.push(name.clone());
+                collect_shape_leaves(field, path, out);
+                path.pop();
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ListInfo {
     name: String,
@@ -526,8 +583,39 @@ struct PackedField {
 enum Binding {
     Var(VarInfo),
     Arg { name: String, ty: ValTy },
-    Struct { fields: BTreeMap<String, VarInfo> },
+    Struct { fields: BTreeMap<String, Binding> },
     List(ListInfo),
+}
+
+fn binding_var_at<'a>(binding: &'a Binding, path: &[String]) -> Option<&'a VarInfo> {
+    let Some((first, rest)) = path.split_first() else {
+        return match binding {
+            Binding::Var(info) => Some(info),
+            _ => None,
+        };
+    };
+    match binding {
+        Binding::Struct { fields } => fields
+            .get(first)
+            .and_then(|next| binding_var_at(next, rest)),
+        _ => None,
+    }
+}
+
+fn collect_var_leaves(
+    fields: &BTreeMap<String, Binding>,
+    path: &mut Vec<String>,
+    out: &mut Vec<(String, VarInfo)>,
+) {
+    for (name, binding) in fields {
+        path.push(name.clone());
+        match binding {
+            Binding::Struct { fields: nested } => collect_var_leaves(nested, path, out),
+            Binding::Var(info) => out.push((path.join("."), info.clone())),
+            Binding::Arg { .. } | Binding::List(_) => {}
+        }
+        path.pop();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -535,14 +623,27 @@ struct ArgSig {
     id: String,
     name: String,
     ty: ValTy,
+    /// Index of the source parameter this Scratch argument belongs to.
+    param: usize,
+    /// Field path inside that parameter (empty for a scalar parameter).
+    path: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SourceParam {
+    name: String,
+    shape: Shape,
 }
 
 #[derive(Debug, Clone)]
 struct FnSig {
     proccode: String,
+    /// Scratch arguments after struct parameters are flattened to one per leaf.
     args: Vec<ArgSig>,
+    /// Source parameters in declaration order.
+    params: Vec<SourceParam>,
     warp: bool,
-    ret: Option<VarInfo>,
+    ret: Option<Binding>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -583,8 +684,9 @@ struct Compiler<'a> {
     counter: u64,
     active: usize,
     pending: Vec<Id>,
-    return_slot: Option<VarInfo>,
+    return_slot: Option<Binding>,
     call_counter: u64,
+    temp_counter: u64,
     in_function: bool,
     optimize: bool,
     stats: Stats,
@@ -603,6 +705,165 @@ struct Compiler<'a> {
 }
 
 impl Compiler<'_> {
+    // ---- struct shapes --------------------------------------------------------
+
+    /// Converts a checked HIR type into a scalarisation shape.
+    fn shape_from_ty(&self, ty: &Ty) -> Option<Shape> {
+        self.shape_from_ty_seen(ty, &mut Vec::new())
+    }
+
+    fn shape_from_ty_seen(&self, ty: &Ty, seen: &mut Vec<heddle_hir::StructId>) -> Option<Shape> {
+        match ty {
+            Ty::F64 | Ty::I64 => Some(Shape::Scalar(ValTy::Num)),
+            Ty::Str => Some(Shape::Scalar(ValTy::Text)),
+            Ty::Bool => Some(Shape::Scalar(ValTy::Bool)),
+            Ty::Struct(id) => {
+                if seen.contains(id) {
+                    return None;
+                }
+                let definition = self.project.structs.get(id.0 as usize)?;
+                seen.push(*id);
+                let fields = definition
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        let shape = self
+                            .shape_from_ty_seen(&field.ty, seen)
+                            .unwrap_or(Shape::Scalar(ValTy::Num));
+                        (field.name.clone(), shape)
+                    })
+                    .collect();
+                seen.pop();
+                Some(Shape::Struct(fields))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves a declared type name from source syntax into a shape.
+    fn shape_from_type_name(&self, name: &str) -> Option<Shape> {
+        match name {
+            "f64" | "i64" => Some(Shape::Scalar(ValTy::Num)),
+            "str" => Some(Shape::Scalar(ValTy::Text)),
+            "bool" => Some(Shape::Scalar(ValTy::Bool)),
+            _ => {
+                let index = self
+                    .project
+                    .structs
+                    .iter()
+                    .position(|structure| structure.name == name)?;
+                let id = heddle_hir::StructId(u32::try_from(index).ok()?);
+                self.shape_from_ty(&Ty::Struct(id))
+            }
+        }
+    }
+
+    /// The shape of a `var`/`let` declaration, or `None` for lists.
+    fn declared_shape(&self, node: &SyntaxNode) -> Option<Shape> {
+        let name = declared_type_name(node)?;
+        if name == "list" {
+            return None;
+        }
+        Some(
+            self.shape_from_type_name(&name)
+                .unwrap_or(Shape::Scalar(ValTy::Num)),
+        )
+    }
+
+    /// Infers a shape from a struct literal when the declaration has no type annotation.
+    fn literal_shape(&self, literal: &SyntaxNode) -> Option<Shape> {
+        if literal.kind() != SyntaxKind::StructLitExpr {
+            return None;
+        }
+        let list = literal
+            .children()
+            .find(|child| child.kind() == SyntaxKind::FieldInitList)?;
+        let mut fields = Vec::new();
+        for init in list
+            .children()
+            .filter(|child| child.kind() == SyntaxKind::FieldInit)
+        {
+            let Some(name) = direct_ident(&init) else {
+                continue;
+            };
+            let shape = match init.children().next() {
+                Some(expression) if expression.kind() == SyntaxKind::StructLitExpr => self
+                    .literal_shape(&expression)
+                    .unwrap_or(Shape::Scalar(ValTy::Num)),
+                Some(expression) => infer_scalar_shape(&expression),
+                None => Shape::Scalar(ValTy::Num),
+            };
+            fields.push((name, shape));
+        }
+        Some(Shape::Struct(fields))
+    }
+
+    fn allocate_var(&mut self, preferred: &str, ty: ValTy) -> VarInfo {
+        let unique = self.unique_var_name(preferred);
+        let id = self.local_var_id(&unique);
+        if let Some(target) = self.targets.get_mut(self.active) {
+            target.variables.insert(
+                id.clone(),
+                Variable {
+                    name: unique.clone(),
+                    value: IrValue::Int(0),
+                },
+            );
+        }
+        VarInfo {
+            name: unique,
+            id,
+            ty,
+        }
+    }
+
+    /// Allocates fresh Scratch variables for every leaf of a struct shape on the active
+    /// target, named `base.field` (and `base.field.subfield` for nested structs).
+    fn allocate_struct_binding(&mut self, base: &str, shape: &Shape) -> Binding {
+        let Shape::Struct(fields) = shape else {
+            return Binding::Struct {
+                fields: BTreeMap::new(),
+            };
+        };
+        let mut map = BTreeMap::new();
+        for (name, field_shape) in fields {
+            let path = format!("{base}.{name}");
+            let binding = match field_shape {
+                Shape::Scalar(ty) => Binding::Var(self.allocate_var(&path, *ty)),
+                Shape::Struct(_) => self.allocate_struct_binding(&path, field_shape),
+            };
+            map.insert(name.clone(), binding);
+        }
+        Binding::Struct { fields: map }
+    }
+
+    /// A binding tree for target-level struct variables, whose names and ids were already
+    /// allocated by [`Self::collect_variables`] as `base.field`.
+    fn existing_struct_binding(&self, base: &str, shape: &Shape, target_name: &str) -> Binding {
+        let Shape::Struct(fields) = shape else {
+            return Binding::Struct {
+                fields: BTreeMap::new(),
+            };
+        };
+        let mut map = BTreeMap::new();
+        for (name, field_shape) in fields {
+            let path = format!("{base}.{name}");
+            let binding = match field_shape {
+                Shape::Scalar(ty) => {
+                    let id = heddle_ir::ids::variable_id(target_name, &path);
+                    Binding::Var(VarInfo {
+                        name: path,
+                        id,
+                        ty: *ty,
+                    })
+                }
+                Shape::Struct(_) => self.existing_struct_binding(&path, field_shape, target_name),
+            };
+            map.insert(name.clone(), binding);
+        }
+        Binding::Struct { fields: map }
+    }
+
     fn run(&mut self) {
         self.create_targets();
         self.collect_variables();
@@ -696,11 +957,34 @@ impl Compiler<'_> {
                 continue;
             };
             cursor += 1;
+            let shapes: Vec<Option<Shape>> = sprite
+                .vars
+                .iter()
+                .map(|var| match var.ty {
+                    Ty::Struct(_) => self.shape_from_ty(&var.ty),
+                    _ => None,
+                })
+                .collect();
             let Some(target) = self.targets.get_mut(index) else {
                 continue;
             };
-            for var in &sprite.vars {
+            for (var, shape) in sprite.vars.iter().zip(shapes) {
                 if matches!(var.ty, Ty::List(_)) {
+                    continue;
+                }
+                if let Some(Shape::Struct(_)) = shape {
+                    let shape = shape.expect("matched a struct shape");
+                    for (path, _) in shape.leaves() {
+                        let name = format!("{}.{}", var.name, path.join("."));
+                        let id = heddle_ir::ids::variable_id(&target.name, &name);
+                        target.variables.insert(
+                            id,
+                            Variable {
+                                name,
+                                value: IrValue::Int(0),
+                            },
+                        );
+                    }
                     continue;
                 }
                 let id = heddle_ir::ids::variable_id(&target.name, &var.name);
@@ -747,9 +1031,7 @@ impl Compiler<'_> {
     /// belongs in the variable map rather than in an emitted block. Non-literal
     /// initialisers are left at zero until a constant evaluator exists.
     fn apply_variable_initialisers(&mut self, node: &SyntaxNode) {
-        let Some(target) = self.targets.get_mut(self.active) else {
-            return;
-        };
+        let mut updates: Vec<(String, IrValue)> = Vec::new();
         for declaration in node
             .children()
             .filter(|child| child.kind() == SyntaxKind::VarDecl)
@@ -763,27 +1045,78 @@ impl Compiler<'_> {
             else {
                 continue;
             };
-            // Numbers stay numbers; Scratch stores variable values untyped, but a numeric
-            // value is what the VM reads back as a number rather than a string.
-            let numeric = direct_token(&expression, SyntaxKind::Int)
-                .or_else(|| direct_token(&expression, SyntaxKind::Float));
-            let value = if let Some(token) = numeric {
-                token.text().parse::<f64>().map_or_else(
-                    |_| literal_element(&expression),
-                    |number| Some(IrValue::Float(number)),
-                )
-            } else {
-                literal_element(&expression)
-            };
-            let Some(value) = value else {
+            if let Some(Shape::Struct(fields)) = self.declared_shape(&declaration) {
+                if expression.kind() == SyntaxKind::StructLitExpr {
+                    self.collect_struct_initialiser_updates(
+                        &name,
+                        &fields,
+                        &expression,
+                        &mut updates,
+                    );
+                }
                 continue;
-            };
+            }
+            if let Some(value) = literal_ir_value(&expression) {
+                updates.push((name, value));
+            }
+        }
+
+        let Some(target) = self.targets.get_mut(self.active) else {
+            return;
+        };
+        for (name, value) in updates {
             if let Some(variable) = target
                 .variables
                 .values_mut()
                 .find(|variable| variable.name == name)
             {
                 variable.value = value;
+            }
+        }
+    }
+
+    fn collect_struct_initialiser_updates(
+        &self,
+        base: &str,
+        fields: &[(String, Shape)],
+        literal: &SyntaxNode,
+        out: &mut Vec<(String, IrValue)>,
+    ) {
+        let Some(list) = literal
+            .children()
+            .find(|child| child.kind() == SyntaxKind::FieldInitList)
+        else {
+            return;
+        };
+        for init in list
+            .children()
+            .filter(|child| child.kind() == SyntaxKind::FieldInit)
+        {
+            let Some(name) = direct_ident(&init) else {
+                continue;
+            };
+            let Some(field_shape) = fields
+                .iter()
+                .find(|(field, _)| field == &name)
+                .map(|(_, shape)| shape)
+            else {
+                continue;
+            };
+            let Some(expression) = init.children().next() else {
+                continue;
+            };
+            let path = format!("{base}.{name}");
+            match field_shape {
+                Shape::Scalar(_) => {
+                    if let Some(value) = literal_ir_value(&expression) {
+                        out.push((path, value));
+                    }
+                }
+                Shape::Struct(nested) => {
+                    if expression.kind() == SyntaxKind::StructLitExpr {
+                        self.collect_struct_initialiser_updates(&path, nested, &expression, out);
+                    }
+                }
             }
         }
     }
@@ -813,11 +1146,19 @@ impl Compiler<'_> {
                 let Some(name) = direct_ident(&declaration) else {
                     continue;
                 };
-                let Some(ty) = declared_scalar_type(&declaration) else {
+                let Some(shape) = self.declared_shape(&declaration) else {
                     continue;
                 };
-                let id = heddle_ir::ids::variable_id(&target_name, &name);
-                variables.insert(name.clone(), Binding::Var(VarInfo { name, id, ty }));
+                match shape {
+                    Shape::Scalar(ty) => {
+                        let id = heddle_ir::ids::variable_id(&target_name, &name);
+                        variables.insert(name.clone(), Binding::Var(VarInfo { name, id, ty }));
+                    }
+                    Shape::Struct(_) => {
+                        let binding = self.existing_struct_binding(&name, &shape, &target_name);
+                        variables.insert(name, binding);
+                    }
+                }
             }
         }
         self.scopes.push(variables);
@@ -884,44 +1225,122 @@ impl Compiler<'_> {
         }
     }
 
+    fn signature_params(&self, def: &SyntaxNode, name: &str) -> Vec<SourceParam> {
+        let hir = self
+            .project
+            .fns
+            .iter()
+            .find(|function| function.name == name);
+        let Some(list) = def
+            .children()
+            .find(|child| child.kind() == SyntaxKind::ParamList)
+        else {
+            return Vec::new();
+        };
+        list.children()
+            .filter(|child| child.kind() == SyntaxKind::Param)
+            .enumerate()
+            .filter_map(|(index, param)| {
+                let param_name = direct_ident(&param)?;
+                let shape = hir
+                    .and_then(|function| function.params.get(index))
+                    .and_then(|param| self.shape_from_ty(&param.ty))
+                    .or_else(|| {
+                        let type_name = declared_type_name(&param)?;
+                        if type_name == "list" {
+                            Some(Shape::Scalar(ValTy::Num))
+                        } else {
+                            Some(
+                                self.shape_from_type_name(&type_name)
+                                    .unwrap_or(Shape::Scalar(ValTy::Num)),
+                            )
+                        }
+                    })
+                    .unwrap_or(Shape::Scalar(ValTy::Num));
+                Some(SourceParam {
+                    name: param_name,
+                    shape,
+                })
+            })
+            .collect()
+    }
+
+    fn flatten_args(params: &[SourceParam]) -> Vec<ArgSig> {
+        let mut args = Vec::new();
+        for (index, param) in params.iter().enumerate() {
+            match &param.shape {
+                Shape::Scalar(ty) => args.push(ArgSig {
+                    id: format!(
+                        "a{}",
+                        heddle_ir::ids::hash(&format!("{}:{index}", param.name))
+                    ),
+                    name: param.name.clone(),
+                    ty: *ty,
+                    param: index,
+                    path: Vec::new(),
+                }),
+                Shape::Struct(_) => {
+                    for (path, ty) in param.shape.leaves() {
+                        let scan_name = format!("{}.{}", param.name, path.join("."));
+                        args.push(ArgSig {
+                            id: format!(
+                                "a{}",
+                                heddle_ir::ids::hash(&format!("{scan_name}:{index}"))
+                            ),
+                            name: scan_name,
+                            ty,
+                            param: index,
+                            path,
+                        });
+                    }
+                }
+            }
+        }
+        args
+    }
+
     fn register_fn(&mut self, file: usize, def: &SyntaxNode) {
         let Some(name) = direct_ident(def) else {
             return;
         };
 
-        let args = argument_signature(def);
+        let params = self.signature_params(def, &name);
+        let args = Self::flatten_args(&params);
         let warp = direct_token(def, SyntaxKind::Warp).is_some();
         let mut proccode = name.clone();
         for arg in &args {
             proccode.push_str(if arg.ty == ValTy::Bool { " %b" } else { " %s" });
         }
 
-        // Scratch procedures cannot return a value, so a returning function gets a
-        // dedicated variable that its body assigns and its call sites read.
-        let ret = match return_type(def).as_deref() {
-            None | Some("unit") => None,
-            Some(text) => {
-                let ty = match text {
+        let ret_ty = self
+            .project
+            .fns
+            .iter()
+            .find(|function| function.name == name)
+            .map(|function| function.ret.clone());
+        let ret_shape = match ret_ty {
+            Some(Ty::Unit) => None,
+            Some(Ty::Error | Ty::Unknown) | None => match return_type(def).as_deref() {
+                None | Some("unit") => None,
+                Some(text) => Some(Shape::Scalar(match text {
                     "str" => ValTy::Text,
                     "bool" => ValTy::Bool,
                     _ => ValTy::Num,
-                };
-                let unique = self.unique_var_name(&format!("{name}$ret"));
-                let id = self.local_var_id(&unique);
-                if let Some(target) = self.targets.get_mut(self.active) {
-                    target.variables.insert(
-                        id.clone(),
-                        Variable {
-                            name: unique.clone(),
-                            value: IrValue::Int(0),
-                        },
-                    );
-                }
-                Some(VarInfo {
-                    name: unique,
-                    id,
-                    ty,
-                })
+                })),
+            },
+            Some(ty) => Some(self.shape_from_ty(&ty).unwrap_or(Shape::Scalar(ValTy::Num))),
+        };
+
+        // Scratch procedures cannot return a value, so a returning function gets a
+        // dedicated variable per scalar result (or per struct leaf) that its body assigns
+        // and its call sites read.
+        let ret = match ret_shape {
+            None => None,
+            Some(Shape::Scalar(ty)) => {
+                Some(Binding::Var(self.allocate_var(&format!("{name}$ret"), ty)))
+            }
+            Some(shape @ Shape::Struct(_)) => {
+                Some(self.allocate_struct_binding(&format!("{name}$ret"), &shape))
             }
         };
 
@@ -931,6 +1350,7 @@ impl Compiler<'_> {
             FnSig {
                 proccode,
                 args,
+                params,
                 warp,
                 ret,
             },
@@ -999,14 +1419,41 @@ impl Compiler<'_> {
         }
 
         let mut scope = BTreeMap::new();
-        for arg in &sig.args {
-            scope.insert(
-                arg.name.clone(),
-                Binding::Arg {
-                    name: arg.name.clone(),
-                    ty: arg.ty,
-                },
-            );
+        let mut param_copies: Vec<(String, ValTy, VarInfo)> = Vec::new();
+        for (index, param) in sig.params.iter().enumerate() {
+            match &param.shape {
+                Shape::Scalar(_) => {
+                    if let Some(arg) = sig
+                        .args
+                        .iter()
+                        .find(|arg| arg.param == index && arg.path.is_empty())
+                    {
+                        scope.insert(
+                            param.name.clone(),
+                            Binding::Arg {
+                                name: arg.name.clone(),
+                                ty: arg.ty,
+                            },
+                        );
+                    }
+                }
+                Shape::Struct(_) => {
+                    let binding = self.allocate_struct_binding(&param.name, &param.shape);
+                    for (path, _) in param.shape.leaves() {
+                        let Some(arg) = sig
+                            .args
+                            .iter()
+                            .find(|arg| arg.param == index && arg.path == path)
+                        else {
+                            continue;
+                        };
+                        if let Some(var) = binding_var_at(&binding, &path) {
+                            param_copies.push((arg.name.clone(), arg.ty, var.clone()));
+                        }
+                    }
+                    scope.insert(param.name.clone(), binding);
+                }
+            }
         }
         self.scopes.push(scope);
         self.return_slot = sig.ret.clone();
@@ -1016,6 +1463,22 @@ impl Compiler<'_> {
             first: Some(definition_id.clone()),
             last: Some(definition_id.clone()),
         };
+        for (arg_name, ty, var) in param_copies {
+            let mut reporter = Block::new(if ty == ValTy::Bool {
+                "argument_reporter_boolean"
+            } else {
+                "argument_reporter_string_number"
+            });
+            reporter
+                .fields
+                .insert("VALUE".to_owned(), plain_field(arg_name));
+            let reporter_id = self.push_block(reporter);
+            let mut set = Block::new("data_setvariableto");
+            set.fields
+                .insert("VARIABLE".to_owned(), bound_field(&var.name, &var.id));
+            set.inputs.insert("VALUE".to_owned(), ty.wrap(&reporter_id));
+            self.push(&mut chain, set);
+        }
         self.emit_statements(file, &body, &mut chain, sig.ret.as_ref());
         self.in_function = false;
         self.return_slot = None;
@@ -1087,7 +1550,7 @@ impl Compiler<'_> {
         file: usize,
         block: &SyntaxNode,
         chain: &mut Chain,
-        tail: Option<&VarInfo>,
+        tail: Option<&Binding>,
     ) {
         self.scopes.push(BTreeMap::new());
         self.hoist_locals(block);
@@ -1097,15 +1560,24 @@ impl Compiler<'_> {
 
         for (index, statement) in statements.iter().enumerate() {
             if Some(index) == last {
-                if let (Some(info), SyntaxKind::ExprStmt) = (tail, statement.kind()) {
+                if let (Some(slot), SyntaxKind::ExprStmt) = (tail, statement.kind()) {
                     if let Some(expression) = statement.children().next() {
-                        let value = self.lower_value(file, &expression);
-                        let mut store = Block::new("data_setvariableto");
-                        store
-                            .fields
-                            .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
-                        store.inputs.insert("VALUE".to_owned(), value.input);
-                        self.push(chain, store);
+                        match slot.clone() {
+                            Binding::Var(info) => {
+                                let value = self.lower_value(file, &expression);
+                                let mut store = Block::new("data_setvariableto");
+                                store.fields.insert(
+                                    "VARIABLE".to_owned(),
+                                    bound_field(&info.name, &info.id),
+                                );
+                                store.inputs.insert("VALUE".to_owned(), value.input);
+                                self.push(chain, store);
+                            }
+                            Binding::Struct { fields } => {
+                                self.assign_struct_expr(file, &expression, &fields, chain, true);
+                            }
+                            Binding::Arg { .. } | Binding::List(_) => {}
+                        }
                     }
                     continue;
                 }
@@ -1153,13 +1625,20 @@ impl Compiler<'_> {
                 continue;
             }
 
-            if let Some(literal) = statement
+            let literal = statement
                 .children()
-                .find(|child| child.kind() == SyntaxKind::StructLitExpr)
-            {
-                let fields = self.declare_struct(&name, &literal);
+                .find(|child| child.kind() == SyntaxKind::StructLitExpr);
+            let shape = match self.declared_shape(&statement) {
+                Some(shape @ Shape::Struct(_)) => Some(shape),
+                Some(_) => None,
+                None => literal
+                    .as_ref()
+                    .and_then(|literal| self.literal_shape(literal)),
+            };
+            if let Some(shape @ Shape::Struct(_)) = shape {
+                let binding = self.allocate_struct_binding(&name, &shape);
                 if let Some(scope) = self.scopes.last_mut() {
-                    scope.insert(name, Binding::Struct { fields });
+                    scope.insert(name, binding);
                 }
                 continue;
             }
@@ -1187,47 +1666,6 @@ impl Compiler<'_> {
                 );
             }
         }
-    }
-
-    /// Scalarised lowering: one Scratch variable per struct field, named `value.field`.
-    fn declare_struct(&mut self, base: &str, literal: &SyntaxNode) -> BTreeMap<String, VarInfo> {
-        let mut fields = BTreeMap::new();
-        let Some(list) = literal
-            .children()
-            .find(|child| child.kind() == SyntaxKind::FieldInitList)
-        else {
-            return fields;
-        };
-
-        for init in list
-            .children()
-            .filter(|child| child.kind() == SyntaxKind::FieldInit)
-        {
-            let Some(field) = direct_ident(&init) else {
-                continue;
-            };
-            let unique = self.unique_var_name(&format!("{base}.{field}"));
-            let id = self.local_var_id(&unique);
-            if let Some(target) = self.targets.get_mut(self.active) {
-                target.variables.insert(
-                    id.clone(),
-                    Variable {
-                        name: unique.clone(),
-                        value: IrValue::Int(0),
-                    },
-                );
-            }
-            fields.insert(
-                field,
-                VarInfo {
-                    name: unique,
-                    id,
-                    ty: ValTy::Num,
-                },
-            );
-        }
-
-        fields
     }
 
     fn unique_var_name(&mut self, preferred: &str) -> String {
@@ -1267,12 +1705,12 @@ impl Compiler<'_> {
             return;
         };
 
-        if let Some(literal) = statement
-            .children()
-            .find(|child| child.kind() == SyntaxKind::StructLitExpr)
-        {
-            if let Some(Binding::Struct { fields }) = self.lookup_binding(&name) {
-                self.emit_struct_values(file, &literal, &fields, chain);
+        if let Some(Binding::Struct { fields }) = self.lookup_binding(&name) {
+            if let Some(expression) = statement
+                .children()
+                .find(|child| child.kind() != SyntaxKind::TypeRef)
+            {
+                self.assign_struct_expr(file, &expression, &fields, chain, true);
             }
             return;
         }
@@ -1295,40 +1733,323 @@ impl Compiler<'_> {
         self.store(chain, &info, &value, file, false, false);
     }
 
-    fn emit_struct_values(
+    /// Copies a struct-valued expression into the scalar variables of `dest`.
+    ///
+    /// Literal initialisers assign field by field (the common fresh-variable case). Any
+    /// other source is first evaluated into temporaries so an assignment like
+    /// `v = .{ x: v.y, y: v.x }` or `a = b` cannot overwrite a value it still needs.
+    fn assign_struct_expr(
         &mut self,
         file: usize,
-        literal: &SyntaxNode,
-        fields: &BTreeMap<String, VarInfo>,
+        expr: &SyntaxNode,
+        dest: &BTreeMap<String, Binding>,
         chain: &mut Chain,
+        allow_direct_literal: bool,
     ) {
-        let Some(list) = literal
-            .children()
-            .find(|child| child.kind() == SyntaxKind::FieldInitList)
-        else {
+        let mut dest_leaves: Vec<(String, VarInfo)> = Vec::new();
+        collect_var_leaves(dest, &mut Vec::new(), &mut dest_leaves);
+        let Some(values) = self.lower_struct_expr(file, expr) else {
+            self.report(file, expr, "expected a struct value");
             return;
         };
 
-        for init in list
-            .children()
-            .filter(|child| child.kind() == SyntaxKind::FieldInit)
-        {
-            let Some(field) = direct_ident(&init) else {
+        if allow_direct_literal && expr.kind() == SyntaxKind::StructLitExpr {
+            for (path, info) in dest_leaves {
+                if let Some(value) = values.get(&path) {
+                    let mut block = Block::new("data_setvariableto");
+                    block
+                        .fields
+                        .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
+                    block.inputs.insert("VALUE".to_owned(), value.input.clone());
+                    self.push(chain, block);
+                }
+            }
+            return;
+        }
+
+        let mut temps: Vec<(String, VarInfo)> = Vec::new();
+        for (path, value) in &values {
+            let temp = self.temp_var(value.ty);
+            let mut set = Block::new("data_setvariableto");
+            set.fields
+                .insert("VARIABLE".to_owned(), bound_field(&temp.name, &temp.id));
+            set.inputs.insert("VALUE".to_owned(), value.input.clone());
+            self.push(chain, set);
+            temps.push((path.clone(), temp));
+        }
+
+        for (path, temp) in &temps {
+            let Some((_, info)) = dest_leaves.iter().find(|(leaf, _)| leaf == path) else {
                 continue;
             };
-            let Some(info) = fields.get(&field) else {
-                continue;
-            };
-            let Some(value) = self.field_value(file, &init) else {
-                continue;
-            };
+            let read = self.variable_block(temp);
             let mut block = Block::new("data_setvariableto");
             block
                 .fields
                 .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
-            block.inputs.insert("VALUE".to_owned(), value.input);
+            block.inputs.insert("VALUE".to_owned(), temp.ty.wrap(&read));
             self.push(chain, block);
         }
+    }
+
+    fn temp_var(&mut self, ty: ValTy) -> VarInfo {
+        self.temp_counter += 1;
+        let name = format!("__heddle_tmp_{}", self.temp_counter);
+        self.allocate_var(&name, ty)
+    }
+
+    /// Lowers a struct-valued expression into a flat map of field paths -> scalar values.
+    fn lower_struct_expr(
+        &mut self,
+        file: usize,
+        expr: &SyntaxNode,
+    ) -> Option<BTreeMap<String, Lowered>> {
+        let previous = self.set_span(expr);
+        let lowered = self.lower_struct_expr_inner(file, expr);
+        self.span = previous;
+        lowered
+    }
+
+    fn lower_struct_expr_inner(
+        &mut self,
+        file: usize,
+        expr: &SyntaxNode,
+    ) -> Option<BTreeMap<String, Lowered>> {
+        match expr.kind() {
+            SyntaxKind::ParenExpr => {
+                let inner = expr.children().next()?;
+                self.lower_struct_expr_inner(file, &inner)
+            }
+            SyntaxKind::StructLitExpr => self.lower_struct_literal(file, expr),
+            SyntaxKind::PathExpr | SyntaxKind::FieldExpr | SyntaxKind::CallExpr => {
+                match self.try_resolve_place_binding(file, expr)? {
+                    Binding::Struct { fields } => Some(self.lower_binding_struct(&fields)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_struct_literal(
+        &mut self,
+        file: usize,
+        literal: &SyntaxNode,
+    ) -> Option<BTreeMap<String, Lowered>> {
+        let list = literal
+            .children()
+            .find(|child| child.kind() == SyntaxKind::FieldInitList);
+        let mut out = BTreeMap::new();
+        let Some(list) = list else {
+            return Some(out);
+        };
+        for init in list
+            .children()
+            .filter(|child| child.kind() == SyntaxKind::FieldInit)
+        {
+            let Some(name) = direct_ident(&init) else {
+                continue;
+            };
+            match init.children().next() {
+                Some(value_expr) => match self.lower_struct_or_scalar(file, &value_expr) {
+                    LoweredValue::Scalar(value) => {
+                        out.insert(name, value);
+                    }
+                    LoweredValue::Struct(nested) => {
+                        for (path, value) in nested {
+                            out.insert(format!("{name}.{path}"), value);
+                        }
+                    }
+                },
+                None => match self.lookup_binding(&name) {
+                    Some(Binding::Struct { fields }) => {
+                        for (path, value) in self.lower_binding_struct(&fields) {
+                            out.insert(format!("{name}.{path}"), value);
+                        }
+                    }
+                    _ => {
+                        let value = self.lower_name(file, &init, &name);
+                        out.insert(name, value);
+                    }
+                },
+            }
+        }
+        Some(out)
+    }
+
+    fn lower_struct_or_scalar(&mut self, file: usize, expr: &SyntaxNode) -> LoweredValue {
+        match expr.kind() {
+            SyntaxKind::ParenExpr => match expr.children().next() {
+                Some(inner) => self.lower_struct_or_scalar(file, &inner),
+                None => LoweredValue::Scalar(self.error_value()),
+            },
+            SyntaxKind::StructLitExpr => {
+                LoweredValue::Struct(self.lower_struct_literal(file, expr).unwrap_or_default())
+            }
+            SyntaxKind::PathExpr | SyntaxKind::FieldExpr | SyntaxKind::CallExpr => {
+                match self.try_resolve_place_binding(file, expr) {
+                    Some(Binding::Struct { fields }) => {
+                        LoweredValue::Struct(self.lower_binding_struct(&fields))
+                    }
+                    Some(binding @ (Binding::Var(_) | Binding::Arg { .. })) => {
+                        match self.lower_scalar_binding(&binding) {
+                            Some(value) => LoweredValue::Scalar(value),
+                            None => LoweredValue::Scalar(self.error_value()),
+                        }
+                    }
+                    _ => LoweredValue::Scalar(self.lower_value(file, expr)),
+                }
+            }
+            _ => LoweredValue::Scalar(self.lower_value(file, expr)),
+        }
+    }
+
+    fn lower_binding_struct(
+        &mut self,
+        fields: &BTreeMap<String, Binding>,
+    ) -> BTreeMap<String, Lowered> {
+        let mut out = BTreeMap::new();
+        for (name, binding) in fields {
+            match binding {
+                Binding::Struct { fields: nested } => {
+                    for (path, value) in self.lower_binding_struct(nested) {
+                        out.insert(format!("{name}.{path}"), value);
+                    }
+                }
+                Binding::Var(_) | Binding::Arg { .. } => {
+                    if let Some(value) = self.lower_scalar_binding(binding) {
+                        out.insert(name.clone(), value);
+                    }
+                }
+                Binding::List(_) => {}
+            }
+        }
+        out
+    }
+
+    fn lower_scalar_binding(&mut self, binding: &Binding) -> Option<Lowered> {
+        match binding {
+            Binding::Var(info) => {
+                let id = self.variable_block(info);
+                Some(Lowered {
+                    input: info.ty.wrap(&id),
+                    ty: info.ty,
+                })
+            }
+            Binding::Arg { name, ty } => {
+                let opcode = if *ty == ValTy::Bool {
+                    "argument_reporter_boolean"
+                } else {
+                    "argument_reporter_string_number"
+                };
+                let mut block = Block::new(opcode);
+                block.fields.insert("VALUE".to_owned(), plain_field(name));
+                let id = self.push_block(block);
+                Some(Lowered {
+                    input: ty.wrap(&id),
+                    ty: *ty,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves a path/field/call expression to its binding without reporting diagnostics.
+    fn try_resolve_place_binding(&mut self, file: usize, expr: &SyntaxNode) -> Option<Binding> {
+        match expr.kind() {
+            SyntaxKind::ParenExpr => {
+                let inner = expr.children().next()?;
+                self.try_resolve_place_binding(file, &inner)
+            }
+            SyntaxKind::PathExpr => {
+                let name = single_ident(expr)?;
+                self.lookup_binding(&name)
+            }
+            SyntaxKind::FieldExpr => {
+                let base = expr.children().next()?;
+                if base.kind() == SyntaxKind::IndexExpr {
+                    return None;
+                }
+                let field = direct_ident(expr)?;
+                let binding = self.try_resolve_place_binding(file, &base)?;
+                match binding {
+                    Binding::Struct { fields } => fields.get(&field).cloned(),
+                    _ => None,
+                }
+            }
+            SyntaxKind::CallExpr => {
+                let callee = callee_name(expr)?;
+                let sig = self.fns.get(&callee).cloned()?;
+                if !matches!(sig.ret, Some(Binding::Struct { .. })) {
+                    return None;
+                }
+                Some(self.emit_struct_returning_call(file, expr, &sig))
+            }
+            _ => None,
+        }
+    }
+
+    /// Emits a call to a struct-returning function once and copies each result leaf into a
+    /// per-call-site temporary, so reading multiple fields does not call the function twice.
+    fn emit_struct_returning_call(
+        &mut self,
+        file: usize,
+        call: &SyntaxNode,
+        sig: &FnSig,
+    ) -> Binding {
+        let block = self.build_procedure_call(file, call, sig);
+        let call_id = self.push_block(block);
+        self.pending.push(call_id);
+
+        let Some(Binding::Struct { fields: template }) = sig.ret.clone() else {
+            return Binding::Struct {
+                fields: BTreeMap::new(),
+            };
+        };
+        let (temp_fields, copies) = self.struct_temporaries(&template, &template);
+        for (dest, source) in copies {
+            let read = self.variable_block(&source);
+            let mut set = Block::new("data_setvariableto");
+            set.fields
+                .insert("VARIABLE".to_owned(), bound_field(&dest.name, &dest.id));
+            set.inputs.insert("VALUE".to_owned(), source.ty.wrap(&read));
+            let set_id = self.push_block(set);
+            self.pending.push(set_id);
+        }
+        Binding::Struct {
+            fields: temp_fields,
+        }
+    }
+
+    fn struct_temporaries(
+        &mut self,
+        template: &BTreeMap<String, Binding>,
+        source: &BTreeMap<String, Binding>,
+    ) -> (BTreeMap<String, Binding>, Vec<(VarInfo, VarInfo)>) {
+        let mut temp_fields = BTreeMap::new();
+        let mut copies = Vec::new();
+        for (name, binding) in template {
+            match binding {
+                Binding::Struct { fields: nested } => {
+                    let sub_source = match source.get(name) {
+                        Some(Binding::Struct { fields }) => fields.clone(),
+                        _ => BTreeMap::new(),
+                    };
+                    let (sub_temps, sub_copies) = self.struct_temporaries(nested, &sub_source);
+                    temp_fields.insert(name.clone(), Binding::Struct { fields: sub_temps });
+                    copies.extend(sub_copies);
+                }
+                Binding::Var(info) => {
+                    let temp = self.call_temp(info.ty);
+                    if let Some(Binding::Var(source_info)) = source.get(name) {
+                        copies.push((temp.clone(), source_info.clone()));
+                    }
+                    temp_fields.insert(name.clone(), Binding::Var(temp));
+                }
+                _ => {}
+            }
+        }
+        (temp_fields, copies)
     }
 
     fn field_value(&mut self, file: usize, init: &SyntaxNode) -> Option<Lowered> {
@@ -1393,15 +2114,23 @@ impl Compiler<'_> {
             return;
         }
 
-        if let Some(info) = self.return_slot.clone() {
+        if let Some(slot) = self.return_slot.clone() {
             if let Some(expression) = statement.children().next() {
-                let value = self.lower_value(file, &expression);
-                let mut store = Block::new("data_setvariableto");
-                store
-                    .fields
-                    .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
-                store.inputs.insert("VALUE".to_owned(), value.input);
-                self.push(chain, store);
+                match slot {
+                    Binding::Var(info) => {
+                        let value = self.lower_value(file, &expression);
+                        let mut store = Block::new("data_setvariableto");
+                        store
+                            .fields
+                            .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
+                        store.inputs.insert("VALUE".to_owned(), value.input);
+                        self.push(chain, store);
+                    }
+                    Binding::Struct { fields } => {
+                        self.assign_struct_expr(file, &expression, &fields, chain, true);
+                    }
+                    Binding::Arg { .. } | Binding::List(_) => {}
+                }
             }
         }
 
@@ -1453,6 +2182,18 @@ impl Compiler<'_> {
         let negate = direct_token(statement, SyntaxKind::MinusEq).is_some();
 
         if let Some(name) = single_ident(&lhs) {
+            if let Some(Binding::Struct { fields }) = self.lookup_binding(&name) {
+                if change {
+                    self.report(
+                        file,
+                        &lhs,
+                        format!("`{name}` is a struct; assign one of its fields"),
+                    );
+                } else {
+                    self.assign_struct_expr(file, &value, &fields, chain, false);
+                }
+                return;
+            }
             let Some(info) = self.lookup_var(&name) else {
                 self.report(file, &lhs, format!("unknown variable `{name}`"));
                 return;
@@ -1476,31 +2217,54 @@ impl Compiler<'_> {
                 self.assign_packed_field(file, &lhs, &base_node, &value, chain, op);
                 return;
             }
-            if base_node.kind() != SyntaxKind::PathExpr {
-                self.report(file, &lhs, "chained field assignment is not lowered yet");
-                return;
-            }
-            let Some(base) = single_ident(&base_node) else {
-                self.report(file, &lhs, "field assignment needs a simple name");
-                return;
-            };
             let Some(field) = direct_ident(&lhs) else {
                 self.report(file, &lhs, "field name is missing");
                 return;
             };
-            let Some(Binding::Struct { fields }) = self.lookup_binding(&base) else {
-                self.report(file, &lhs, format!("`{base}` is not a struct"));
-                return;
-            };
-            let Some(info) = fields.get(&field).cloned() else {
+            let Some(base_binding) = self.try_resolve_place_binding(file, &base_node) else {
+                let label = single_ident(&base_node).unwrap_or_else(|| "expression".to_owned());
                 self.report(
                     file,
                     &lhs,
-                    format!("struct `{base}` has no field `{field}`"),
+                    format!("`{label}` is not a struct, so it has no field `{field}`"),
                 );
                 return;
             };
-            self.store(chain, &info, &value, file, change, negate);
+            match base_binding {
+                Binding::Struct { fields } => match fields.get(&field).cloned() {
+                    Some(Binding::Var(info)) => {
+                        self.store(chain, &info, &value, file, change, negate);
+                    }
+                    Some(Binding::Struct { fields: nested }) => {
+                        if change {
+                            self.report(
+                                file,
+                                &lhs,
+                                format!("`{field}` is a struct; assign one of its fields"),
+                            );
+                        } else {
+                            self.assign_struct_expr(file, &value, &nested, chain, false);
+                        }
+                    }
+                    Some(Binding::Arg { .. }) => {
+                        self.report(file, &lhs, "cannot assign to a procedure argument");
+                    }
+                    Some(Binding::List(_)) => {
+                        self.report(file, &lhs, format!("`{field}` is a list, not a field"));
+                    }
+                    None => {
+                        self.report(file, &lhs, format!("struct has no field `{field}`"));
+                    }
+                },
+                Binding::Var(_) | Binding::Arg { .. } | Binding::List(_) => {
+                    let label = single_ident(&base_node).unwrap_or_else(|| "expression".to_owned());
+                    self.report(
+                        file,
+                        &lhs,
+                        format!("`{label}` is not a struct, so it has no field `{field}`"),
+                    );
+                }
+            }
             return;
         }
 
@@ -1733,8 +2497,50 @@ impl Compiler<'_> {
         info
     }
 
-    fn build_procedure_call(&mut self, file: usize, call: &SyntaxNode, sig: &FnSig) -> Block {
+    fn lower_call_inputs(
+        &mut self,
+        file: usize,
+        call: &SyntaxNode,
+        sig: &FnSig,
+    ) -> Vec<(String, ValueRef)> {
         let args = call_args(call);
+        let mut inputs = Vec::new();
+        for (index, param) in sig.params.iter().enumerate() {
+            let Some(arg_node) = args.get(index) else {
+                continue;
+            };
+            let param_args: Vec<&ArgSig> =
+                sig.args.iter().filter(|arg| arg.param == index).collect();
+            match &param.shape {
+                Shape::Scalar(_) => {
+                    if let Some(arg_sig) = param_args.first() {
+                        let lowered = self.lower_value(file, arg_node);
+                        inputs.push((arg_sig.id.clone(), lowered.input));
+                    }
+                }
+                Shape::Struct(_) => {
+                    let Some(values) = self.lower_struct_expr(file, arg_node) else {
+                        self.report(file, arg_node, "expected a struct argument");
+                        for arg_sig in &param_args {
+                            inputs.push((arg_sig.id.clone(), default_scalar_input(arg_sig.ty)));
+                        }
+                        continue;
+                    };
+                    for arg_sig in &param_args {
+                        let key = arg_sig.path.join(".");
+                        let input = values
+                            .get(&key)
+                            .map(|value| value.input.clone())
+                            .unwrap_or_else(|| default_scalar_input(arg_sig.ty));
+                        inputs.push((arg_sig.id.clone(), input));
+                    }
+                }
+            }
+        }
+        inputs
+    }
+
+    fn build_procedure_call(&mut self, file: usize, call: &SyntaxNode, sig: &FnSig) -> Block {
         let ids: Vec<&str> = sig.args.iter().map(|arg| arg.id.as_str()).collect();
         let mut block = Block::new("procedures_call");
         block.mutation = Some(ir_object([
@@ -1748,9 +2554,8 @@ impl Compiler<'_> {
             ("warp", ir_text(if sig.warp { "true" } else { "false" })),
         ]));
 
-        for (arg_sig, arg_node) in sig.args.iter().zip(args.iter()) {
-            let lowered = self.lower_value(file, arg_node);
-            block.inputs.insert(arg_sig.id.clone(), lowered.input);
+        for (id, input) in self.lower_call_inputs(file, call, sig) {
+            block.inputs.insert(id, input);
         }
         block
     }
@@ -1817,35 +2622,45 @@ impl Compiler<'_> {
         };
 
         let args = call_args(call);
-        if args.len() != sig.args.len() {
+        if args.len() != sig.params.len() {
             return false;
         }
 
         let mut scope = BTreeMap::new();
-        for (arg_sig, arg_node) in sig.args.iter().zip(args.iter()) {
-            let value = self.lower_value(file, arg_node);
-            let unique = self.unique_var_name(&format!("__heddle_arg_{}", arg_sig.name));
-            let id = self.local_var_id(&unique);
-            if let Some(target) = self.targets.get_mut(self.active) {
-                target.variables.insert(
-                    id.clone(),
-                    Variable {
-                        name: unique.clone(),
-                        value: IrValue::Int(0),
-                    },
-                );
-            }
-            let info = VarInfo {
-                name: unique,
-                id,
-                ty: arg_sig.ty,
+        for (index, param) in sig.params.iter().enumerate() {
+            let Some(arg_node) = args.get(index) else {
+                return false;
             };
-            let mut set = Block::new("data_setvariableto");
-            set.fields
-                .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
-            set.inputs.insert("VALUE".to_owned(), value.input);
-            self.push(chain, set);
-            scope.insert(arg_sig.name.clone(), Binding::Var(info));
+            match &param.shape {
+                Shape::Scalar(_) => {
+                    let Some(arg_sig) = sig
+                        .args
+                        .iter()
+                        .find(|arg| arg.param == index && arg.path.is_empty())
+                    else {
+                        return false;
+                    };
+                    let value = self.lower_value(file, arg_node);
+                    let info =
+                        self.allocate_var(&format!("__heddle_arg_{}", arg_sig.name), arg_sig.ty);
+                    let mut set = Block::new("data_setvariableto");
+                    set.fields
+                        .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
+                    set.inputs.insert("VALUE".to_owned(), value.input);
+                    self.push(chain, set);
+                    scope.insert(param.name.clone(), Binding::Var(info));
+                }
+                Shape::Struct(_) => {
+                    let binding = self.allocate_struct_binding(
+                        &format!("__heddle_arg_{}", param.name),
+                        &param.shape,
+                    );
+                    if let Binding::Struct { fields } = binding.clone() {
+                        self.assign_struct_expr(file, arg_node, &fields, chain, true);
+                    }
+                    scope.insert(param.name.clone(), binding);
+                }
+            }
         }
 
         let previous_file = self.active_file;
@@ -2235,44 +3050,54 @@ impl Compiler<'_> {
         if base_node.kind() == SyntaxKind::IndexExpr {
             return self.lower_packed_field(file, expr, &base_node);
         }
-        if base_node.kind() != SyntaxKind::PathExpr {
-            self.report(file, expr, "chained field access is not lowered yet");
-            return self.error_value();
-        }
-        let Some(base) = single_ident(&base_node) else {
-            self.report(file, expr, "field access needs a simple name");
-            return self.error_value();
-        };
         let Some(field) = direct_ident(expr) else {
             self.report(file, expr, "field name is missing");
             return self.error_value();
         };
-
-        let Some(Binding::Struct { fields }) = self.lookup_binding(&base) else {
+        let Some(binding) = self.try_resolve_place_binding(file, &base_node) else {
+            let label = single_ident(&base_node).unwrap_or_else(|| "expression".to_owned());
             self.report(
                 file,
                 expr,
-                format!("`{base}` is not a struct, so it has no field `{field}`"),
-            );
-            return self.error_value();
-        };
-        let Some(info) = fields.get(&field) else {
-            self.report(
-                file,
-                expr,
-                format!("struct `{base}` has no field `{field}`"),
+                format!("`{label}` is not a struct, so it has no field `{field}`"),
             );
             return self.error_value();
         };
 
-        let mut block = Block::new("data_variable");
-        block
-            .fields
-            .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
-        let id = self.push_block(block);
-        Lowered {
-            input: info.ty.wrap(&id),
-            ty: info.ty,
+        match binding {
+            Binding::Struct { fields } => match fields.get(&field) {
+                Some(binding @ (Binding::Var(_) | Binding::Arg { .. })) => {
+                    match self.lower_scalar_binding(binding) {
+                        Some(value) => value,
+                        None => self.error_value(),
+                    }
+                }
+                Some(Binding::Struct { .. }) => {
+                    self.report(
+                        file,
+                        expr,
+                        format!("`{field}` is a struct; access one of its fields"),
+                    );
+                    self.error_value()
+                }
+                Some(Binding::List(_)) => {
+                    self.report(file, expr, format!("`{field}` is a list, not a field"));
+                    self.error_value()
+                }
+                None => {
+                    self.report(file, expr, format!("struct has no field `{field}`"));
+                    self.error_value()
+                }
+            },
+            Binding::Var(_) | Binding::Arg { .. } | Binding::List(_) => {
+                let label = single_ident(&base_node).unwrap_or_else(|| "expression".to_owned());
+                self.report(
+                    file,
+                    expr,
+                    format!("`{label}` is not a struct, so it has no field `{field}`"),
+                );
+                self.error_value()
+            }
         }
     }
 
@@ -2328,13 +3153,9 @@ impl Compiler<'_> {
             let lowered = if let Some(literal) = literal {
                 self.struct_literal_field(file, literal, &field.field)
             } else if let Some(fields) = &record {
-                fields.get(&field.field).map(|var| {
-                    let id = self.variable_block(var);
-                    Lowered {
-                        input: var.ty.wrap(&id),
-                        ty: var.ty,
-                    }
-                })
+                fields
+                    .get(&field.field)
+                    .and_then(|binding| self.lower_scalar_binding(binding))
             } else {
                 None
             };
@@ -2715,6 +3536,14 @@ impl Compiler<'_> {
         if let Some(sig) = self.fns.get(&callee).cloned() {
             let Some(ret) = sig.ret.clone() else {
                 self.report(file, call, format!("`{callee}` does not return a value"));
+                return self.error_value();
+            };
+            let Binding::Var(ret) = ret else {
+                self.report(
+                    file,
+                    call,
+                    format!("`{callee}` returns a struct; access one of its fields"),
+                );
                 return self.error_value();
             };
 
@@ -3760,48 +4589,6 @@ fn return_type(def: &SyntaxNode) -> Option<String> {
         .map(|token| token.text().to_owned())
 }
 
-fn argument_signature(def: &SyntaxNode) -> Vec<ArgSig> {
-    let Some(list) = def
-        .children()
-        .find(|child| child.kind() == SyntaxKind::ParamList)
-    else {
-        return Vec::new();
-    };
-
-    list.children()
-        .filter(|child| child.kind() == SyntaxKind::Param)
-        .enumerate()
-        .filter_map(|(index, param)| {
-            let name = direct_ident(&param)?;
-            let ty = param_type(&param);
-            Some(ArgSig {
-                id: format!("a{}", heddle_ir::ids::hash(&format!("{name}:{index}"))),
-                name,
-                ty,
-            })
-        })
-        .collect()
-}
-
-fn param_type(param: &SyntaxNode) -> ValTy {
-    let text = param
-        .children()
-        .find(|child| child.kind() == SyntaxKind::TypeRef)
-        .and_then(|type_ref| {
-            type_ref
-                .children_with_tokens()
-                .filter_map(|element| element.into_token())
-                .find(|token| token.kind() == SyntaxKind::Ident)
-        })
-        .map(|token| token.text().to_owned());
-
-    match text.as_deref() {
-        Some("str") => ValTy::Text,
-        Some("bool") => ValTy::Bool,
-        _ => ValTy::Num,
-    }
-}
-
 fn normalise_key(key: &str) -> String {
     match key {
         "left" => "left arrow".to_owned(),
@@ -3990,6 +4777,21 @@ fn integer_literal(node: &SyntaxNode) -> Option<f64> {
     match token.kind() {
         SyntaxKind::Int | SyntaxKind::Float => token.text().parse().ok(),
         _ => None,
+    }
+}
+
+fn literal_ir_value(expression: &SyntaxNode) -> Option<IrValue> {
+    // Numbers stay numbers; Scratch stores variable values untyped, but a numeric value is
+    // what the VM reads back as a number rather than a string.
+    let numeric = direct_token(expression, SyntaxKind::Int)
+        .or_else(|| direct_token(expression, SyntaxKind::Float));
+    if let Some(token) = numeric {
+        token.text().parse::<f64>().map_or_else(
+            |_| literal_element(expression),
+            |number| Some(IrValue::Float(number)),
+        )
+    } else {
+        literal_element(expression)
     }
 }
 
@@ -4498,6 +5300,89 @@ mod tests {
                 .values()
                 .any(|block| block.opcode == "motion_changexby")
         );
+    }
+
+    #[test]
+    fn sprite_struct_variables_scalarise_to_fields() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var v: Vec2 = .{ x: 1.5, y: 2.5 }\n    when flag {\n        change_x(v.x)\n        v.y = 4.0\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        let target = &out.sb3().project.targets[1];
+        let mut names: Vec<String> = target
+            .variables
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["v.x", "v.y"]);
+        let value = |name: &str| {
+            target
+                .variables
+                .values()
+                .find(|(variable, _)| variable == name)
+                .map(|(_, value)| value.clone())
+                .expect(name)
+        };
+        assert_eq!(value("v.x"), serde_json::json!(1.5));
+        assert_eq!(value("v.y"), serde_json::json!(2.5));
+    }
+
+    #[test]
+    fn chained_field_access_reads_and_writes() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nstruct Body { pos: Vec2  vel: Vec2 }\nsprite Cat {\n    when flag {\n        let b: Body = .{ pos: .{ x: 1.0, y: 2.0 }, vel: .{ x: 3.0, y: 4.0 } }\n        change_x(b.pos.x)\n        b.vel.y = 9.0\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        let names: Vec<String> = out.sb3().project.targets[1]
+            .variables
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert!(names.iter().any(|name| name == "b.pos.x"), "{names:?}");
+        assert!(names.iter().any(|name| name == "b.vel.y"), "{names:?}");
+        assert!(
+            sprite_blocks(&out)
+                .values()
+                .any(|block| block.opcode == "motion_changexby")
+        );
+    }
+
+    #[test]
+    fn struct_parameters_and_returns_scalarise() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    fn make(x: f64, y: f64) -> Vec2 {\n        .{ x, y }\n    }\n    fn add(a: Vec2, b: Vec2) -> Vec2 {\n        .{ x: a.x + b.x, y: a.y + b.y }\n    }\n    when flag {\n        let v: Vec2 = add(make(1.0, 2.0), make(3.0, 4.0))\n        say(v.x)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+
+        let blocks = sprite_blocks(&out);
+        let proccodes: Vec<String> = blocks
+            .values()
+            .filter(|block| block.opcode == "procedures_prototype")
+            .filter_map(|block| block.mutation.as_ref())
+            .filter_map(|mutation| mutation["proccode"].as_str())
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            proccodes.iter().any(|code| code == "add %s %s %s %s"),
+            "a struct parameter becomes one Scratch argument per field: {proccodes:?}"
+        );
+        let call_args = blocks
+            .values()
+            .filter(|block| block.opcode == "procedures_call")
+            .map(|block| block.inputs.len())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            call_args >= 4,
+            "a call to a struct-parameter function passes every leaf: {call_args}"
+        );
+        let names: Vec<String> = out.sb3().project.targets[1]
+            .variables
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert!(names.iter().any(|name| name == "add$ret.x"), "{names:?}");
+        assert!(names.iter().any(|name| name == "make$ret.y"), "{names:?}");
     }
 
     #[test]

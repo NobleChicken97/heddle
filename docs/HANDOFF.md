@@ -10,7 +10,8 @@ and what to do next. Keep it short enough to read first and specific enough to a
 - Repository: `https://github.com/NobleChicken97/heddle` (private), branch `main`.
 - Local checkout: `C:\Users\arpan\Desktop\projects\ide`.
 - Milestones: M0 (workspace), M1 (syntax), M2 (resolve + types), M3 (codegen) are in
-  progress. M3 covers handlers, procedures, `let` locals, struct scalarisation,
+  progress. M3 covers handlers, procedures, `let` locals, recursive struct scalarisation
+  (sprite variables, nested fields, parameters and returns),
   struct-of-arrays lists, zero-based list indexing, string joins/letter access,
   value-returning functions, `for` ranges, sensing/motion reporters, and source maps.
 - MIR is the build path: `heddle-ir` reads and writes a whole `project.json` as an
@@ -47,7 +48,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 229 tests: 42 syntax, 30 hir, 54 codegen (including the 2 IR round-trip), 27 ir,
+- 232 tests: 42 syntax, 30 hir, 57 codegen (including the 2 IR round-trip), 27 ir,
   17 opt (plus the cost-table doctest), 23 cli, 17 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -82,6 +83,20 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **Struct lowering is recursive: nested access, sprite vars, parameters and returns.**
+  `Binding::Struct` is now a tree of bindings and every struct leaf is one Scratch variable
+  (or argument/report slot) named by its dotted path. A sprite-level `var v: Vec2 = .{...}`
+  allocates `v.x`/`v.y` (and nested leaves) on its target and bakes literal initial values
+  into `project.json`; `a.b.c` reads and writes through any depth, including whole-field
+  `a.pos = make()` and whole-struct assignment (evaluated into temporaries so a swap cannot
+  overwrite a value it still needs). Function parameters of struct type flatten to one
+  Scratch argument per leaf and are copied into local variables at procedure entry (so
+  `mut`-style field writes work and inlining can bind them too); a struct return allocates
+  one `fn$ret.<path>` slot per leaf, a call copies them into per-call-site temporaries, and
+  field access on a call works in one evaluation. `tests/fixtures/pass/structs.hd` adds four
+  real-VM tests (sprite var, chained access, params/returns, nested fields and swap); codegen
+  unit tests cover the variable/argument/slot shapes; CI's expected passing-test count is 12.
 
 - **The IR owns the id space.** `heddle-codegen` hashed ids inline and the hoisting pass
   invented two schemes of its own (`h{n}` blocks, `hoist{n}` variables), so a pass-created
@@ -380,11 +395,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
    asynchronous tests become supported.
-2. **Chained field access and sprite-level struct variables.** `a.b.c`, struct
-   parameters/returns and `var v: Vec2` on a sprite are diagnosed today. Lowering them
-   needs the scalariser to look through one access into a struct-typed binding and to
-   allocate a struct's field variables per target, which is the same table the packed-list
-   planner already uses; add a VM test per shape before widening the accepted grammar.
+2. **Packed struct lists: `delete_at`, `contains`, and nested fields.** `delete_at(xs, i)`
+   on a packed list must remove the same row from every column; `contains(xs, v)` needs a
+   row-equality decision (a row matches when every field equals the value) before lowering;
+   and a `list<Struct>` whose field is itself a struct should pack as `base.field.subfield`
+   columns instead of falling back to a number column. Keep the decompiler's record
+   detection conservative and add a VM test per shape.
 
 
 ## Known gaps
@@ -413,8 +429,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   mislabel its own failure, and the run is never green on an unattributed failure. A filter
   is a plain substring of the declared name, and the JSON report counts only the selected
   tests.
-- Structs: chained field access (`a.b.c`), struct params/returns, and sprite-level
-  `var v: Vec2` bindings are diagnosed rather than lowered.
+- Structs: local and sprite-level variables, nested access (`a.b.c`), struct parameters
+  and struct returns are scalarised; struct-typed `global` declarations are not, and
+  assigning a struct to a variable inferred from a struct literal (no `: Type` in HIR) is
+  rejected by the type checker before codegen sees it.
 - Packed lists: `delete_at` and `contains` are diagnosed; nested struct fields fall back
   to numbers.
 - Module-level functions are copied into every sprite.

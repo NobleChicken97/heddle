@@ -1,0 +1,98 @@
+//! Struct lowering: sprite-level struct variables, chained field access, and struct
+//! parameters and returns all scalarise to one Scratch variable per leaf.
+
+struct Vec2 {
+    x: f64
+    y: f64
+}
+
+struct Body {
+    pos: Vec2
+    vel: Vec2
+    mass: f64
+}
+
+struct Outer {
+    inner: Vec2
+    tag: str
+    ok: bool
+}
+
+sprite Cat {
+    var hero: Body = .{ pos: .{ x: 1.0, y: 2.0 }, vel: .{ x: 3.0, y: 4.0 }, mass: 5.0 }
+    var start: Vec2 = .{ x: 2.0, y: 0.0 }
+
+    fn make(x: f64, y: f64) -> Vec2 {
+        .{ x, y }
+    }
+
+    fn add(a: Vec2, b: Vec2) -> Vec2 {
+        .{ x: a.x + b.x, y: a.y + b.y }
+    }
+
+    fn make_body(px: f64, py: f64) -> Body {
+        .{ pos: .{ x: px, y: py }, vel: .{ x: 0.0, y: 0.0 }, mass: 2.0 }
+    }
+
+    fn shift(b: Body, dx: f64) -> Body {
+        .{ pos: .{ x: b.pos.x + dx, y: b.pos.y }, vel: b.vel, mass: b.mass }
+    }
+
+    fn bump(v: Vec2) {
+        v.x += 1.0
+    }
+
+    test "sprite struct variable" {
+        assert_eq(start.x, 2.0)
+        assert_eq(start.y, 0.0)
+        start.x += 5.0
+        assert_eq(start.x, 7.0)
+    }
+
+    test "chained field access" {
+        assert_eq(hero.pos.x, 1.0)
+        assert_eq(hero.vel.y, 4.0)
+        assert_eq(hero.mass, 5.0)
+        hero.pos.x = 10.0
+        assert_eq(hero.pos.x, 10.0)
+        let copy: Body = hero
+        assert_eq(copy.pos.x, 10.0)
+        assert_eq(copy.vel.y, 4.0)
+    }
+
+    test "struct params and returns" {
+        let a: Vec2 = .{ x: 1.0, y: 2.0 }
+        let b: Vec2 = .{ x: 3.0, y: 4.0 }
+        let c: Vec2 = add(a, b)
+        assert_eq(c.x, 4.0)
+        assert_eq(c.y, 6.0)
+        assert_eq(add(a, b).y, 6.0)
+        let d: Vec2 = make(7.0, 8.0)
+        assert_eq(d.x, 7.0)
+        assert_eq(d.y, 8.0)
+        bump(a)
+        assert_eq(a.x, 1.0)
+        let moved: Body = shift(make_body(1.0, 2.0), 5.0)
+        assert_eq(moved.pos.x, 6.0)
+        assert_eq(moved.pos.y, 2.0)
+        assert_eq(moved.mass, 2.0)
+    }
+
+    test "nested struct fields and scalars" {
+        let o: Outer = .{ inner: .{ x: 1.0, y: 2.0 }, tag: "hi", ok: true }
+        assert_eq(o.inner.x, 1.0)
+        assert_eq(o.inner.y, 2.0)
+        assert_eq(o.tag, "hi")
+        assert(o.ok)
+        o.inner.x = 9.0
+        assert_eq(o.inner.x, 9.0)
+        let t: Vec2 = .{ x: 3.0, y: 4.0 }
+        let u: Vec2 = .{ x: 5.0, y: 6.0 }
+        t = u
+        assert_eq(t.x, 5.0)
+        assert_eq(t.y, 6.0)
+        t = .{ x: t.y, y: t.x }
+        assert_eq(t.x, 6.0)
+        assert_eq(t.y, 5.0)
+    }
+}

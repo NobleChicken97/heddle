@@ -117,6 +117,11 @@ Aggregate lowering is a planner, not a fixed rule:
 | `soa` | `list<Struct>` whose fields are primitive | parallel lists, shared index |
 | `boxed` | dynamic or escaping values | list of lists |
 
+Scalar lowering is recursive: nested fields become `a.b.c` variables, a sprite-level
+`var v: Vec2` allocates its leaf variables on that target, a struct parameter becomes one
+Scratch procedure argument per leaf (copied into local variables at procedure entry so it
+is assignable), and a struct return uses one return slot per leaf.
+
 Bounds checks are compiled in under `--debug` and omitted in `--release`, matching the
 VM's behaviour of returning `""` for an out-of-range list read.
 

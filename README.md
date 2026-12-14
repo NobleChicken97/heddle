@@ -15,8 +15,10 @@ and every build is byte-for-byte reproducible.
 > import plus type resolution (M2), and a working `.sb3` pipeline (M3) are in. `heddle
 > check` resolves modules, imports, declared types, and names across files; `heddle fmt`
 > rewrites source canonically; `heddle build` emits a Scratch project that runs in the
-> real VM, with procedures, `let` locals, struct literals scalarised to one variable per
-> field, struct-of-arrays lists (`list<Vec2>` becomes one Scratch list per field), lists
+> real VM, with procedures, `let` locals, structs scalarised to one Scratch variable per
+> leaf (nested `a.b.c` access, sprite-level `var v: Vec2` declarations, and struct
+> parameters, returns and arguments), struct-of-arrays lists (`list<Vec2>` becomes one
+> Scratch list per field), lists
 > with zero-based indexing, string joins and letter access, value-returning functions,
 > and a source map beside every build. The emitter also folds constants, applies algebraic
 > identities, removes constant branches, inlines small procedures and drops definitions
