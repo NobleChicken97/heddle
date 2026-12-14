@@ -6212,6 +6212,124 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_packed_contains_reconstructs_the_row_scan() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nstruct Flag { ok: bool  tag: str }\nsprite Cat {\n    var rows: list<Vec2> = []\n    var flags: list<Flag> = []\n    var hits: f64 = 0\n    when flag {\n        add_to(rows, .{ x: 1.0, y: 2.0 })\n        add_to(rows, .{ x: 3.0, y: 4.0 })\n        add_to(flags, .{ ok: true, tag: \"a\" })\n        let query: Vec2 = .{ x: 3.0, y: 4.0 }\n        if contains(rows, .{ x: 1.0, y: 2.0 }) { hits += 1.0 }\n        if contains(rows, query) { hits += 2.0 }\n        if !contains(rows, .{ x: 1.0, y: 4.0 }) { hits += 4.0 }\n        if contains(rows, .{ x: rows[0].x, y: 2.0 }) { hits += 8.0 }\n        if contains(flags, .{ ok: true, tag: \"a\" }) { hits += 16.0 }\n        say(hits)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+
+        assert!(
+            source.contains("contains(rows, .{ x: 1, y: 2 })"),
+            "flat contains must reconstruct as one call: {source}"
+        );
+        assert!(
+            source.contains("contains(rows, .{ x: query_x, y: query_y })"),
+            "a struct value must reconstruct as its field reads: {source}"
+        );
+        assert!(
+            source.contains("!(contains(rows, .{ x: 1, y: 4 }))"),
+            "a negated contains must reconstruct in expression position: {source}"
+        );
+        assert!(
+            source.contains("contains(rows, .{ x: rows[0].x, y: 2 })"),
+            "expression operands must survive: {source}"
+        );
+        assert!(
+            source.contains("contains(flags, .{ ok: true, tag: \"a\" })"),
+            "bool fields must reconstruct unquoted: {source}"
+        );
+        assert!(
+            !source.contains("__heddle_tmp_"),
+            "scan temporaries must not leak: {source}"
+        );
+        assert!(
+            !source.contains("repeat length(rows)"),
+            "the lowered scan loop must not remain: {source}"
+        );
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-packed-contains.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+        let target = &rebuilt.sb3().project.targets[1];
+        let mut names: Vec<String> = target
+            .lists
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "flags.ok".to_owned(),
+                "flags.tag".to_owned(),
+                "rows.x".to_owned(),
+                "rows.y".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_row_scan_with_a_different_shape_stays_a_loop() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var rows: list<Vec2> = []\n    when flag {\n        add_to(rows, .{ x: 1.0, y: 2.0 })\n        if contains(rows, .{ x: 1.0, y: 2.0 }) { say(1.0) }\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let mut project = out.sb3().project;
+        let mut changed = false;
+        for block in project.targets[1].blocks.values_mut() {
+            if block.opcode == "operator_and" {
+                block.opcode = "operator_or".to_owned();
+                changed = true;
+            }
+        }
+        assert!(changed, "the scan condition should contain an and");
+        let decompiled = heddle_sb3::decompile_project(&project);
+        let source = &decompiled.source;
+
+        assert!(
+            source.contains("repeat length(rows)"),
+            "a scan with a different condition shape must stay a loop: {source}"
+        );
+        assert!(
+            !source.contains("contains("),
+            "a non-codegen shape must not become contains: {source}"
+        );
+        assert!(
+            source.contains("var __heddle_tmp_1: bool = false"),
+            "an unreconstructed scan must keep its temporaries: {source}"
+        );
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+    }
+
+    #[test]
     fn decompiled_nested_packed_list_reconstructs_structs() {
         let src = "struct Point { x: f64  y: f64  ok: bool }\nstruct Entity { pos: Point  tag: str }\nsprite Cat {\n    var items: list<Entity> = []\n    when flag {\n        add_to(items, .{ pos: .{ x: 1.0, y: 2.0, ok: true }, tag: \"a\" })\n        add_to(items, .{ pos: .{ x: 3.0, y: 4.0, ok: false }, tag: \"b\" })\n        items[0].pos.x = 9.0\n        items[0].pos.ok = false\n        delete_at(items, 1)\n        say(items[0].pos.y)\n    }\n}\n";
         let out = build(src);

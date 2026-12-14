@@ -48,7 +48,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 247 tests: 42 syntax, 31 hir, 67 codegen (including the 2 IR round-trip), 27 ir,
+- 249 tests: 42 syntax, 31 hir, 69 codegen (including the 2 IR round-trip), 27 ir,
   18 opt (including the cost-table doctest), 23 cli, 21 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -65,7 +65,8 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   run), the IR build path (`heddle diff` and a VM differential between a plain and a
   pass-enabled build), the hoisting size/speed trade measured by `heddle bench --vm`,
   the source map checked against the project the VM loaded (`tools/vm-probe/check-map.js`),
-  decompile round-trip for every example and for the aggregate, rustdoc, weekly schedule).
+  decompile round-trip for every example, the aggregate, nested packed and packed
+  `contains` fixtures, rustdoc, weekly schedule).
 - Release: `.github/workflows/release.yml` on `v*` tags.
 - First run [49005316721](https://github.com/NobleChicken97/heddle/actions/runs/49005316721)
   was 7/8 green: every job passed except `test (ubuntu-latest, 1.85)`.
@@ -84,6 +85,18 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler reconstructs a packed `contains` row scan.** A lowered scan (init
+  `__heddle_tmp_N = false`, init index temp = 1, repeat over the first column's length,
+  left-deep `and` of per-column equality comparisons at the index temp, set found temp,
+  increment index temp) is now matched exactly against codegen's shape and emitted as one
+  `contains(base, .{ ... })` call; its result reads render that expression and its two
+  scan temporaries are hidden from the declarations. Any loop that does not match every
+  piece stays the loop with its temporaries intact. Covered by a codegen round-trip test
+  (`decompiled_packed_contains_reconstructs_the_row_scan`), a malformed-shape test
+  (`a_row_scan_with_a_different_shape_stays_a_loop`), and
+  `tests/fixtures/roundtrip/packed_contains.hd`, which CI builds, decompiles, checks the
+  restored `contains` calls and absence of `__heddle_tmp_`, rebuilds, and VM-diffs (40
+  steps, normalised).
 - **Decompiler boolean variables without assignments.** A variable with no
   `data_setvariableto` now falls back to a stored `true`/`false` initialiser or a read in
   a boolean context (`if`/`while` condition, `!x`, `x && y`, `x || y`), so a declared-only
@@ -444,11 +457,7 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct a `contains` row scan.** A packed `contains(xs, v)` lowers to
-   a counted row scan over the first column; the decompiler currently prints that loop
-   verbatim. Reconstruct `contains(base, .{ ... })` when the loop matches codegen's shape,
-   keeping anything else as the loop, and add a round-trip test and a VM diff.
-2. **Constant-fold non-literal variable initialisers.** Only literal initialisers are
+1. **Constant-fold non-literal variable initialisers.** Only literal initialisers are
    baked into `project.json` (`literal_ir_value` in `apply_variable_initialisers`); a
    declared `var x: f64 = 1.0 + 2.0` or `var ready: bool = 1.0 < 2.0` stays at 0 until
    assignment. Fold constant initialiser expressions when baking, keep non-constant ones at
@@ -471,8 +480,8 @@ it if asynchronous tests become supported.
   `bounce` has a variable sanitised from `step.x` to `step_x`, and `function` materialises
   call temporaries as variables, so the optimiser cannot re-inline a procedure now called
   through a temporary. The VM traces match (principle 6: the VM is the oracle).
-- Decompiler: a `contains` row scan decompiles as its lowered loop, and a group whose
-  appends are partial or reordered (or whose field path conflicts) stays flat.
+- Decompiler: a group whose appends are partial or reordered (or whose field path
+  conflicts) stays flat.
 - Hoisting: no dead-variable elimination. It was attempted and reverted: "unreferenced by a
   block" is not "dead", because a test runner or an external tool reads state from the
   trace, and a declared-but-unused variable can be intentional. Prune only when a manifest
@@ -491,8 +500,8 @@ it if asynchronous tests become supported.
   until a constant evaluator exists.
 - Packed lists: the collection starts empty. The decompiler reconstructs flat and nested
   groups (nested struct fields become nested struct declarations) when the append, clear
-  and delete runs are complete, but a `contains` row scan decompiles as its lowered loop
-  rather than one `contains` call.
+  and delete runs are complete, and fuses a codegen-shaped `contains` row scan back into
+  one `contains` call.
 - Module-level functions are copied into every sprite.
 - No LSP, no package manager, no MCP.
 - `axis()` and a few `BUILTINS` names still have no lowering.

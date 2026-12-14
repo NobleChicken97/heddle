@@ -308,6 +308,18 @@ jobs:
           grep -q "pos: BodiesPosRow" dist/rt-nested.hd
           cargo run -q -p heddle-cli -- build dist/rt-nested.hd --out dist/rt-nested-2.sb3
           node tools/vm-probe/diff.js dist/rt-nested.sb3 dist/rt-nested-2.sb3 --steps 40 --normalise
+          # A packed `contains` row scan decompiles back into one contains call (flat,
+          # nested, bool and str fields) with no scan temporaries, and behaves the same.
+          cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/packed_contains.hd --out dist/rt-contains.sb3
+          cargo run -q -p heddle-cli -- decompile dist/rt-contains.sb3 --out dist/rt-contains.hd
+          grep -q "contains(points, .{ x: 1, y: 2 })" dist/rt-contains.hd
+          grep -q "contains(bodies, .{ inner: .{ x: 1, ok: true }, mass: 5, tag: \"a\" })" dist/rt-contains.hd
+          if grep -q "__heddle_tmp_" dist/rt-contains.hd; then
+            echo "scan temporaries leaked into decompiled source"
+            exit 1
+          fi
+          cargo run -q -p heddle-cli -- build dist/rt-contains.hd --out dist/rt-contains-2.sb3
+          node tools/vm-probe/diff.js dist/rt-contains.sb3 dist/rt-contains-2.sb3 --steps 40 --normalise
 
       - name: structural diff finds the optimiser's changes
         run: |

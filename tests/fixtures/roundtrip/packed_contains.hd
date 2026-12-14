@@ -1,0 +1,77 @@
+//! Packed struct list row scans for the decompile round trip: `contains` must
+//! come back as one call for flat, nested, bool and str fields, and the rebuilt
+//! project must behave the same in the real VM.
+
+struct ScanPoint {
+    x: f64
+    y: f64
+}
+
+struct ScanInner {
+    x: f64
+    ok: bool
+}
+
+struct ScanBody {
+    inner: ScanInner
+    mass: f64
+    tag: str
+}
+
+struct ScanScore {
+    score: f64
+}
+
+sprite Cat {
+    var points: list < ScanPoint > = []
+    var bodies: list < ScanBody > = []
+    var scores: list < ScanScore > = []
+    var hits: f64 = 0.0
+
+    when flag {
+        clear_list(points)
+        clear_list(bodies)
+        clear_list(scores)
+        add_to(points, .{ x: 1.0, y: 2.0 })
+        add_to(points, .{ x: 3.0, y: 4.0 })
+        add_to(bodies, .{ inner: .{ x: 1.0, ok: true }, mass: 5.0, tag: "a" })
+        add_to(bodies, .{ inner: .{ x: 3.0, ok: false }, mass: 6.0, tag: "b" })
+        add_to(scores, .{ score: 7.0 })
+        let query: ScanPoint = .{ x: 3.0, y: 4.0 }
+        if contains(points, .{ x: 1.0, y: 2.0 }) {
+            hits += 1.0
+        }
+        if contains(points, query) {
+            hits += 2.0
+        }
+        if !contains(points, .{ x: 1.0, y: 4.0 }) {
+            hits += 4.0
+        }
+        if contains(points, .{ x: points[0].x, y: 2.0 }) {
+            hits += 8.0
+        }
+        if contains(bodies, .{ inner: .{ x: 1.0, ok: true }, mass: 5.0, tag: "a" }) {
+            hits += 16.0
+        }
+        if !contains(bodies, .{ inner: .{ x: 1.0, ok: false }, mass: 5.0, tag: "a" }) {
+            hits += 32.0
+        }
+        if contains(bodies, .{ inner: .{ x: 3.0, ok: false }, mass: 6.0, tag: "b" }) {
+            hits += 64.0
+        }
+        if contains(scores, .{ score: 7.0 }) {
+            hits += 128.0
+        }
+        if !contains(scores, .{ score: 8.0 }) {
+            hits += 256.0
+        }
+        delete_at(points, 0)
+        if contains(points, .{ x: 1.0, y: 2.0 }) {
+            hits += 512.0
+        }
+        if contains(points, .{ x: 3.0, y: 4.0 }) {
+            hits += 1024.0
+        }
+        say(hits)
+    }
+}

@@ -87,6 +87,23 @@ struct PackedGroup {
     fields: Vec<StructField>,
 }
 
+/// A lowered `contains` row scan that matches codegen's exact shape.
+#[derive(Debug, Clone)]
+struct RowScan {
+    /// First block of the scan sequence.
+    start: Id,
+    /// Statement that follows the repeat loop.
+    after: Option<Id>,
+    /// Temporary variable that holds the scan result.
+    found: String,
+    /// Temporary variable that holds the one-based row index.
+    index: String,
+    /// Packed group the scan walks.
+    group: usize,
+    /// Expected value for each column, in declaration order.
+    values: Vec<Value>,
+}
+
 /// Decompiles `.sb3` bytes.
 ///
 /// # Errors
@@ -133,6 +150,16 @@ pub fn decompile_project(project: &Project) -> Decompiled {
     }
 
     for (target, groups) in project.targets.iter().zip(per_target) {
+        let row_scans = detect_row_scans(target, &groups);
+        let scan_starts = row_scans
+            .iter()
+            .enumerate()
+            .map(|(index, scan)| (scan.start.clone(), index))
+            .collect();
+        let hidden_temps = row_scans
+            .iter()
+            .flat_map(|scan| [scan.found.clone(), scan.index.clone()])
+            .collect();
         let mut emitter = Emitter {
             target,
             out: String::new(),
@@ -141,6 +168,10 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             names: build_names(target),
             bool_vars: BTreeSet::new(),
             groups,
+            row_scans,
+            scan_starts,
+            active_scans: BTreeMap::new(),
+            hidden_temps,
             ret_var: None,
             depth: 0,
         };
@@ -166,6 +197,14 @@ struct Emitter<'a> {
     bool_vars: BTreeSet<String>,
     /// Reconstructed struct-of-arrays collections in this target.
     groups: Vec<PackedGroup>,
+    /// Lowered `contains` row scans that matched codegen's shape.
+    row_scans: Vec<RowScan>,
+    /// Start block of each reconstructed row scan.
+    scan_starts: BTreeMap<Id, usize>,
+    /// Row scans already executed in traversal order, by result variable.
+    active_scans: BTreeMap<String, usize>,
+    /// Compiler temporaries consumed by reconstructed row scans.
+    hidden_temps: BTreeSet<String>,
     ret_var: Option<String>,
     depth: usize,
 }
@@ -197,7 +236,7 @@ impl Emitter<'_> {
 
         let mut declarations = Vec::new();
         for (name, value) in self.target.variables.values() {
-            if hidden(name) {
+            if hidden(name) || self.hidden_temps.contains(name) {
                 continue;
             }
             // Hoisted locals start at 0 whatever their type, so the initial value alone
@@ -423,6 +462,16 @@ impl Emitter<'_> {
                 break;
             };
             cursor = block.next.clone();
+
+            // A lowered `contains` row scan is one init/loop sequence at statement
+            // level; hide it and let the result read render `contains(base, .{ ... })`.
+            if let Some(&scan_index) = self.scan_starts.get(&id) {
+                let found = self.row_scans[scan_index].found.clone();
+                let after = self.row_scans[scan_index].after.clone();
+                self.active_scans.insert(found, scan_index);
+                cursor = after;
+                continue;
+            }
 
             // A struct-of-arrays append is a run of one `add to list` per field, in
             // declaration order; fuse the whole run back into `add_to(base, .{ ... })`.
@@ -731,7 +780,11 @@ impl Emitter<'_> {
             ),
             Some(11) => {
                 let name = parts.get(1).and_then(Value::as_str).unwrap_or("");
-                self.name(name)
+                if let Some(&scan_index) = self.active_scans.get(name) {
+                    self.render_contains(scan_index)
+                } else {
+                    self.name(name)
+                }
             }
             _ => "0.0".to_owned(),
         }
@@ -754,7 +807,11 @@ impl Emitter<'_> {
             ),
             "data_variable" => {
                 let name = self.field(&block, "VARIABLE").unwrap_or_default();
-                self.name(&name)
+                if let Some(&scan_index) = self.active_scans.get(&name) {
+                    self.render_contains(scan_index)
+                } else {
+                    self.name(&name)
+                }
             }
             "argument_reporter_string_number" | "argument_reporter_boolean" => {
                 let name = self.field(&block, "VALUE").unwrap_or_default();
@@ -933,6 +990,26 @@ impl Emitter<'_> {
     }
 
     // ---- helpers --------------------------------------------------------------
+
+    /// Renders a matched row scan as `contains(base, .{ ... })`.
+    fn render_contains(&mut self, scan_index: usize) -> String {
+        let scan = self.row_scans[scan_index].clone();
+        let group = self.groups[scan.group].clone();
+        let base = self.name(&group.base);
+        let mut values = Vec::with_capacity(group.columns.len());
+        for (index, value) in scan.values.iter().enumerate() {
+            let ty = group.columns.get(index).map_or("f64", |column| column.ty);
+            let rendered = if ty == "bool" {
+                literal_bool(value).map_or_else(|| self.value(value), |flag| flag.to_string())
+            } else {
+                self.value(value)
+            };
+            values.push(rendered);
+        }
+        let mut prefix = Vec::new();
+        let literal = render_struct_literal(&group.fields, &group.columns, &values, &mut prefix);
+        format!("contains({base}, {literal})")
+    }
 
     /// Renders a stored item, spelling a boolean column's `"true"`/`"false"` as a bool
     /// literal so the decompiled struct field typechecks.
@@ -1135,6 +1212,179 @@ impl Emitter<'_> {
             self.warnings.push(message);
         }
     }
+}
+
+/// Finds lowered `contains` row scans that match codegen's exact shape.
+fn detect_row_scans(target: &Target, groups: &[PackedGroup]) -> Vec<RowScan> {
+    let mut scans = Vec::new();
+    for (id, block) in &target.blocks {
+        if let Some(scan) = match_row_scan(target, groups, id, block) {
+            scans.push(scan);
+        }
+    }
+    scans.sort_by(|left, right| left.start.cmp(&right.start));
+    scans
+}
+
+/// Matches one init/found, init/index, repeat sequence against `lower_packed_contains`.
+fn match_row_scan(
+    target: &Target,
+    groups: &[PackedGroup],
+    start_id: &Id,
+    start: &Block,
+) -> Option<RowScan> {
+    if start.opcode != "data_setvariableto" {
+        return None;
+    }
+    let found = field_text(start, "VARIABLE")?;
+    if !is_scan_temp(&found) {
+        return None;
+    }
+    if start.inputs.get("VALUE").and_then(literal_bool) != Some(false) {
+        return None;
+    }
+
+    let init_index_id = start.next.as_ref()?;
+    let init_index = target.blocks.get(init_index_id)?;
+    if init_index.opcode != "data_setvariableto" {
+        return None;
+    }
+    let index = field_text(init_index, "VARIABLE")?;
+    if !is_scan_temp(&index) || index == found {
+        return None;
+    }
+    if init_index.inputs.get("VALUE").and_then(literal_index) != Some(1.0) {
+        return None;
+    }
+
+    let repeat_id = init_index.next.as_ref()?;
+    let repeat = target.blocks.get(repeat_id)?;
+    if repeat.opcode != "control_repeat" {
+        return None;
+    }
+    let length_id = block_ref_id(repeat.inputs.get("TIMES")?)?;
+    let length = target.blocks.get(length_id)?;
+    if length.opcode != "data_lengthoflist" {
+        return None;
+    }
+    let first_column = field_text(length, "LIST")?;
+    let group_index = groups.iter().position(|group| {
+        group
+            .columns
+            .first()
+            .is_some_and(|column| column.scratch == first_column)
+    })?;
+    let group = &groups[group_index];
+
+    let if_id = block_ref_id(repeat.inputs.get("SUBSTACK")?)?;
+    let if_block = target.blocks.get(if_id)?;
+    if if_block.opcode != "control_if" {
+        return None;
+    }
+
+    let change_id = if_block.next.as_ref()?;
+    let change = target.blocks.get(change_id)?;
+    if change.opcode != "data_changevariableby"
+        || change.next.is_some()
+        || field_text(change, "VARIABLE").as_deref() != Some(index.as_str())
+        || change.inputs.get("VALUE").and_then(literal_index) != Some(1.0)
+    {
+        return None;
+    }
+
+    let then_id = block_ref_id(if_block.inputs.get("SUBSTACK")?)?;
+    let then_block = target.blocks.get(then_id)?;
+    if then_block.opcode != "data_setvariableto"
+        || then_block.next.is_some()
+        || field_text(then_block, "VARIABLE").as_deref() != Some(found.as_str())
+        || then_block.inputs.get("VALUE").and_then(literal_bool) != Some(true)
+    {
+        return None;
+    }
+
+    let leaves = condition_leaves(target, if_block.inputs.get("CONDITION")?)?;
+    if leaves.len() != group.columns.len() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(leaves.len());
+    for (leaf, column) in leaves.iter().zip(&group.columns) {
+        let item_id = block_ref_id(leaf.inputs.get("OPERAND1")?)?;
+        let item = target.blocks.get(item_id)?;
+        if item.opcode != "data_itemoflist"
+            || field_text(item, "LIST").as_deref() != Some(column.scratch.as_str())
+        {
+            return None;
+        }
+        let index_read_id = block_ref_id(item.inputs.get("INDEX")?)?;
+        let index_read = target.blocks.get(index_read_id)?;
+        if index_read.opcode != "data_variable"
+            || field_text(index_read, "VARIABLE").as_deref() != Some(index.as_str())
+        {
+            return None;
+        }
+        values.push(leaf.inputs.get("OPERAND2")?.clone());
+    }
+
+    Some(RowScan {
+        start: start_id.clone(),
+        after: repeat.next.clone(),
+        found,
+        index,
+        group: group_index,
+        values,
+    })
+}
+
+/// Flattens a left-deep `and` chain of equalities into declaration order.
+fn condition_leaves<'a>(target: &'a Target, value: &Value) -> Option<Vec<&'a Block>> {
+    let mut leaves = Vec::new();
+    collect_left_deep_equals(target, value, &mut leaves, 64)?;
+    (!leaves.is_empty()).then_some(leaves)
+}
+
+fn collect_left_deep_equals<'a>(
+    target: &'a Target,
+    value: &Value,
+    out: &mut Vec<&'a Block>,
+    depth: usize,
+) -> Option<()> {
+    if depth == 0 {
+        return None;
+    }
+    let id = block_ref_id(value)?;
+    let block = target.blocks.get(id)?;
+    match block.opcode.as_str() {
+        "operator_and" => {
+            collect_left_deep_equals(target, block.inputs.get("OPERAND1")?, out, depth - 1)?;
+            let right_id = block_ref_id(block.inputs.get("OPERAND2")?)?;
+            let right = target.blocks.get(right_id)?;
+            if right.opcode != "operator_equals" {
+                return None;
+            }
+            out.push(right);
+            Some(())
+        }
+        "operator_equals" => {
+            out.push(block);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn block_ref_id(value: &Value) -> Option<&str> {
+    let parts = value.as_array()?;
+    let kind = parts.first()?.as_u64()?;
+    if kind != 2 && kind != 3 {
+        return None;
+    }
+    parts.get(1)?.as_str()
+}
+
+fn is_scan_temp(name: &str) -> bool {
+    name.strip_prefix("__heddle_tmp_").is_some_and(|rest| {
+        !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit())
+    })
 }
 
 /// Groups of Scratch lists that codegen emitted for one `list<Struct>`.

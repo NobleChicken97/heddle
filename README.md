@@ -32,9 +32,11 @@ and every build is byte-for-byte reproducible.
 > decompile` turns an `.sb3` back into Heddle source, including procedures, return values and struct-of-arrays collections
 > (a flat packed `list<Struct>` comes back as a struct, not flattened columns, including
 > one-field struct lists and `bool` fields, nested struct fields become nested struct
-> declarations, and boolean variables are declared `bool` with `true`/`false` literals
-> unquoted, including declared-only ones inferred from an initialiser or boolean use;
-> partial evidence stays flat rather than being guessed), and every example, plus the
+> declarations, a packed `contains` row scan comes back as one `contains(base, .{ ... })`
+> call with its scan temporaries hidden when the loop matches codegen's shape — anything
+> else stays the loop — and boolean variables are declared `bool` with `true`/`false`
+> literals unquoted, including declared-only ones inferred from an initialiser or boolean
+> use; partial evidence stays flat rather than being guessed), and every example, plus the
 > aggregate project with all of them in one file, round-trips through build → decompile → build with a
 > differential VM check. Sprites pair with targets by position, so two `sprite Cat` blocks are two
 > distinct sprites that share a name, and a decompiled aggregate still compiles. A literal list or letter index comes back as a literal (`xs[0]`), not `xs[(1) - 1]`, so rebuilding does not re-add the boundary `operator_add` the optimiser had folded away. `heddle diff` compares two projects structurally. `heddle run`
