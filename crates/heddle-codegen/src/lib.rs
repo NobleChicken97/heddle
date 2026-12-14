@@ -6212,6 +6212,97 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_nested_packed_list_reconstructs_structs() {
+        let src = "struct Point { x: f64  y: f64  ok: bool }\nstruct Entity { pos: Point  tag: str }\nsprite Cat {\n    var items: list<Entity> = []\n    when flag {\n        add_to(items, .{ pos: .{ x: 1.0, y: 2.0, ok: true }, tag: \"a\" })\n        add_to(items, .{ pos: .{ x: 3.0, y: 4.0, ok: false }, tag: \"b\" })\n        items[0].pos.x = 9.0\n        items[0].pos.ok = false\n        delete_at(items, 1)\n        say(items[0].pos.y)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+
+        assert!(
+            source.contains("struct ItemsRow {"),
+            "nested packed list must reconstruct its row struct: {source}"
+        );
+        assert!(
+            source.contains("struct ItemsPosRow {"),
+            "nested struct must get its own declaration: {source}"
+        );
+        assert!(
+            source.contains("    pos: ItemsPosRow"),
+            "row struct must name the nested struct: {source}"
+        );
+        assert!(
+            source.contains("    ok: bool"),
+            "nested bool leaf keeps its type: {source}"
+        );
+        assert!(
+            source.contains("var items: list<ItemsRow> = []"),
+            "{source}"
+        );
+        assert!(
+            source.contains("add_to(items, .{ pos: .{ x: 1, y: 2, ok: true }, tag: \"a\" })"),
+            "nested append must rebuild as a nested literal: {source}"
+        );
+        assert!(
+            source.contains("items[0].pos.x = 9"),
+            "nested field write must keep its path: {source}"
+        );
+        assert!(
+            source.contains("items[0].pos.ok = false"),
+            "nested bool field write must decompile unquoted: {source}"
+        );
+        assert!(source.contains("delete_at(items, 1)"), "{source}");
+        assert!(source.contains("items[0].pos.y"), "{source}");
+        assert!(
+            !source.contains("items_pos_x") && !source.contains("items_inner"),
+            "nested columns must not flatten: {source}"
+        );
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-nested-packed.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+        let target = &rebuilt.sb3().project.targets[1];
+        let mut names: Vec<String> = target
+            .lists
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "items.pos.ok".to_owned(),
+                "items.pos.x".to_owned(),
+                "items.pos.y".to_owned(),
+                "items.tag".to_owned()
+            ]
+        );
+    }
+
+    #[test]
     fn decompiled_bool_variables_typecheck() {
         let src = "sprite Cat {\n    var ok: bool = false\n    var flag: bool = true\n    var count: f64 = 0\n    when flag {\n        ok = count > 0.0\n        if ok {\n            count += 1.0\n        }\n        flag = false\n        ok = true\n        if ok && !flag {\n            say(count)\n        }\n    }\n}\n";
         let out = build(src);

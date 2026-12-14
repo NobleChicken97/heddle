@@ -14,7 +14,9 @@
 //! Scratch list per field (`bullets.x`, `bullets.y`); a group of empty, index-aligned
 //! columns whose appends and clears line up becomes a `struct` plus a `list<Struct>`
 //! declaration again, with `add_to(bullets, .{ ... })` and `bullets[i].x` in place of the
-//! flattened columns. Anything that does not line up stays a set of scalar lists.
+//! flattened columns. Nested struct fields (`base.field.subfield`) reconstruct nested
+//! struct declarations by the same rules. Anything that does not line up stays a set of
+//! scalar lists.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -36,12 +38,40 @@ pub struct Decompiled {
 /// One column of a reconstructed struct-of-arrays collection.
 #[derive(Debug, Clone)]
 struct PackedColumn {
-    /// Scratch list name, for example `bullets.x`.
+    /// Scratch list name, for example `bullets.x` or `bodies.pos.x`.
     scratch: String,
-    /// Heddle field identifier.
-    field: String,
-    /// Heddle field type, `f64` or `str`.
+    /// Heddle field path, one identifier per struct level, for example `["pos", "x"]`.
+    path: Vec<String>,
+    /// Leaf type, `f64`, `str` or `bool`.
     ty: &'static str,
+}
+
+impl PackedColumn {
+    /// The dotted field path used in Heddle expressions.
+    fn field_path(&self) -> String {
+        self.path.join(".")
+    }
+}
+
+/// A field of a reconstructed struct, scalar or a nested struct.
+#[derive(Debug, Clone)]
+struct StructField {
+    /// Field identifier.
+    name: String,
+    /// Scalar type or nested struct definition.
+    ty: StructTy,
+}
+
+/// The type of one reconstructed struct field.
+#[derive(Debug, Clone)]
+enum StructTy {
+    Scalar(&'static str),
+    Struct {
+        /// Name of the nested struct definition.
+        ident: String,
+        /// Nested fields, in declaration order.
+        fields: Vec<StructField>,
+    },
 }
 
 /// A group of Scratch lists that codegen emitted for one `list<Struct>`.
@@ -53,6 +83,8 @@ struct PackedGroup {
     struct_ident: String,
     /// Columns in the order the struct declares them.
     columns: Vec<PackedColumn>,
+    /// Reconstructed row struct fields, including nested structs.
+    fields: Vec<StructField>,
 }
 
 /// Decompiles `.sb3` bytes.
@@ -82,12 +114,19 @@ pub fn decompile_project(project: &Project) -> Decompiled {
 
     let mut source = String::new();
     {
-        let mut ordered: Vec<&PackedGroup> = per_target.iter().flatten().collect();
-        ordered.sort_by(|left, right| left.struct_ident.cmp(&right.struct_ident));
-        for group in ordered {
-            source.push_str(&format!("struct {} {{\n", group.struct_ident));
-            for column in &group.columns {
-                source.push_str(&format!("    {}: {}\n", column.field, column.ty));
+        let mut ordered: Vec<(&str, &[StructField])> = Vec::new();
+        for group in per_target.iter().flatten() {
+            collect_struct_defs(&group.struct_ident, &group.fields, &mut ordered);
+        }
+        ordered.sort_by(|left, right| left.0.cmp(right.0));
+        for (ident, fields) in ordered {
+            source.push_str(&format!("struct {ident} {{\n"));
+            for field in fields {
+                let ty = match &field.ty {
+                    StructTy::Scalar(ty) => (*ty).to_owned(),
+                    StructTy::Struct { ident, .. } => ident.clone(),
+                };
+                source.push_str(&format!("    {}: {ty}\n", field.name));
             }
             source.push_str("}\n\n");
         }
@@ -521,7 +560,7 @@ impl Emitter<'_> {
                 if let Some((group, column)) = self.packed_lookup(&raw) {
                     let base = self.groups[group].base.clone();
                     let base = self.name(&base);
-                    let field = self.groups[group].columns[column].field.clone();
+                    let field = self.groups[group].columns[column].field_path();
                     let item = self.packed_column_item(group, column, block, "ITEM");
                     self.line(&format!("{base}[{index}].{field} = {item}"));
                 } else {
@@ -783,7 +822,7 @@ impl Emitter<'_> {
                 if let Some((group, column)) = self.packed_lookup(&raw) {
                     let base = self.groups[group].base.clone();
                     let base = self.name(&base);
-                    let field = self.groups[group].columns[column].field.clone();
+                    let field = self.groups[group].columns[column].field_path();
                     format!("{base}[{index}].{field}")
                 } else {
                     let list = self.name(&raw);
@@ -957,17 +996,19 @@ impl Emitter<'_> {
             chain.push(block.clone());
             next = block.next.clone();
         }
-        let mut parts = Vec::with_capacity(width);
+        let mut values = Vec::with_capacity(width);
         for (index, (block, column)) in chain.iter().zip(&columns).enumerate() {
             if field_text(block, "LIST").as_deref() != Some(column.scratch.as_str()) {
                 return None;
             }
-            let item = self.packed_column_item(group, index, block, "ITEM");
-            parts.push(format!("{}: {item}", column.field));
+            values.push(self.packed_column_item(group, index, block, "ITEM"));
         }
+        let fields = self.groups[group].fields.clone();
+        let mut prefix = Vec::new();
+        let literal = render_struct_literal(&fields, &columns, &values, &mut prefix);
         let base = self.groups[group].base.clone();
         let base = self.name(&base);
-        Some((format!("add_to({base}, .{{ {} }})", parts.join(", ")), next))
+        Some((format!("add_to({base}, {literal})"), next))
     }
 
     /// Fuses one record's run of `data_deletealloflist` over a group into
@@ -1108,31 +1149,28 @@ fn detect_packed(target: &Target) -> Vec<PackedGroup> {
         if !items.is_empty() {
             continue;
         }
-        let Some((base, field)) = name.rsplit_once('.') else {
+        let Some((base, leaf)) = name.split_once('.') else {
             continue;
         };
-        // Nested struct leaves (`base.field.subfield`) stay flat: reconstructing them
-        // would need nested type evidence, so conservatively leave them alone.
-        if base.is_empty() || field.is_empty() || base.contains('.') {
+        if base.is_empty() || leaf.is_empty() || base.contains('.') {
+            continue;
+        }
+        if leaf.split('.').any(str::is_empty) {
             continue;
         }
         by_base
             .entry(base.to_owned())
             .or_default()
-            .push((name.clone(), field.to_owned()));
+            .push((name.clone(), leaf.to_owned()));
     }
 
     let mut groups = Vec::new();
     for (base, columns) in by_base {
-        let mut fields: Vec<&str> = columns.iter().map(|(_, field)| field.as_str()).collect();
-        fields.sort_unstable();
-        fields.dedup();
-        if fields.len() != columns.len() {
-            continue; // two columns claim the same field name: ambiguous
-        }
-        let field_idents: BTreeSet<String> = fields.iter().map(|field| ident(field)).collect();
-        if field_idents.len() != columns.len() {
-            continue; // two field names sanitise to the same identifier
+        let mut leaves: Vec<&str> = columns.iter().map(|(_, leaf)| leaf.as_str()).collect();
+        leaves.sort_unstable();
+        leaves.dedup();
+        if leaves.len() != columns.len() {
+            continue; // two columns claim the same field path: ambiguous
         }
         let Some(order) = add_order(target, &columns) else {
             continue;
@@ -1145,23 +1183,111 @@ fn detect_packed(target: &Target) -> Vec<PackedGroup> {
         }
         let by_scratch: BTreeMap<&str, &str> = columns
             .iter()
-            .map(|(scratch, field)| (scratch.as_str(), field.as_str()))
+            .map(|(scratch, leaf)| (scratch.as_str(), leaf.as_str()))
             .collect();
         let columns: Vec<PackedColumn> = order
             .iter()
             .map(|scratch| PackedColumn {
                 scratch: scratch.clone(),
-                field: ident(by_scratch[scratch.as_str()]),
+                path: by_scratch[scratch.as_str()].split('.').map(ident).collect(),
                 ty: column_type(target, scratch),
             })
             .collect();
+        let Some(fields) = struct_shape(&columns) else {
+            continue; // duplicate sibling names or a field that is also a struct
+        };
         groups.push(PackedGroup {
             base,
             struct_ident: String::new(),
             columns,
+            fields,
         });
     }
     groups
+}
+
+/// Builds the nested field tree from leaf columns, preserving column order.
+///
+/// Returns `None` when a path is empty, two siblings sanitise to the same identifier,
+/// or one field is both a leaf and a nested struct.
+fn struct_shape(columns: &[PackedColumn]) -> Option<Vec<StructField>> {
+    let mut fields = Vec::new();
+    for column in columns {
+        insert_field(&mut fields, &column.path, column.ty)?;
+    }
+    Some(fields)
+}
+
+fn insert_field(fields: &mut Vec<StructField>, path: &[String], ty: &'static str) -> Option<()> {
+    let (first, rest) = path.split_first()?;
+    if rest.is_empty() {
+        if fields.iter().any(|field| field.name == *first) {
+            return None;
+        }
+        fields.push(StructField {
+            name: first.clone(),
+            ty: StructTy::Scalar(ty),
+        });
+        return Some(());
+    }
+    if let Some(index) = fields.iter().position(|field| field.name == *first) {
+        match &mut fields[index].ty {
+            StructTy::Struct {
+                fields: children, ..
+            } => insert_field(children, rest, ty)?,
+            StructTy::Scalar(_) => return None,
+        }
+    } else {
+        let mut children = Vec::new();
+        insert_field(&mut children, rest, ty)?;
+        fields.push(StructField {
+            name: first.clone(),
+            ty: StructTy::Struct {
+                ident: String::new(),
+                fields: children,
+            },
+        });
+    }
+    Some(())
+}
+
+/// Renders one `.{ ... }` literal for a packed append, nesting fields as needed.
+fn render_struct_literal(
+    fields: &[StructField],
+    columns: &[PackedColumn],
+    values: &[String],
+    prefix: &mut Vec<String>,
+) -> String {
+    let mut parts = Vec::with_capacity(fields.len());
+    for field in fields {
+        prefix.push(field.name.clone());
+        let rendered = match &field.ty {
+            StructTy::Scalar(_) => columns
+                .iter()
+                .position(|column| column.path.as_slice() == prefix.as_slice())
+                .map_or_else(|| "0".to_owned(), |index| values[index].clone()),
+            StructTy::Struct {
+                fields: children, ..
+            } => render_struct_literal(children, columns, values, prefix),
+        };
+        prefix.pop();
+        parts.push(format!("{}: {rendered}", field.name));
+    }
+    format!(".{{ {} }}", parts.join(", "))
+}
+
+/// Collects each named struct definition, including nested ones, for emission.
+fn collect_struct_defs<'a>(
+    ident: &'a str,
+    fields: &'a [StructField],
+    out: &mut Vec<(&'a str, &'a [StructField])>,
+) {
+    out.push((ident, fields));
+    for field in fields {
+        if let StructTy::Struct { ident, fields } = &field.ty {
+            collect_struct_defs(ident, fields, out);
+        }
+    }
 }
 
 /// The field order, as Scratch list names, inferred from the appends.
@@ -1565,19 +1691,40 @@ fn struct_name_taken(project: &Project) -> BTreeSet<String> {
     used
 }
 
-/// Gives each group a unique, deterministic struct name derived from its base list.
+/// Gives each group and its nested structs unique, deterministic names from the base list.
 fn assign_struct_names(groups: &mut [PackedGroup], used: &mut BTreeSet<String>) {
     for group in groups.iter_mut() {
-        let base = format!("{}Row", pascal(&group.base));
-        let mut candidate = base.clone();
-        let mut suffix = 2;
-        while used.contains(&candidate) {
-            candidate = format!("{base}_{suffix}");
-            suffix += 1;
-        }
-        used.insert(candidate.clone());
-        group.struct_ident = candidate;
+        let prefix = pascal(&group.base);
+        let row = format!("{prefix}Row");
+        group.struct_ident = unique_struct_name(&row, used);
+        assign_nested_names(&mut group.fields, &prefix, used);
     }
+}
+
+fn assign_nested_names(fields: &mut [StructField], prefix: &str, used: &mut BTreeSet<String>) {
+    for field in fields {
+        let segment = pascal(&field.name);
+        if let StructTy::Struct {
+            ident,
+            fields: children,
+        } = &mut field.ty
+        {
+            let next_prefix = format!("{prefix}{segment}");
+            *ident = unique_struct_name(&format!("{next_prefix}Row"), used);
+            assign_nested_names(children, &next_prefix, used);
+        }
+    }
+}
+
+fn unique_struct_name(base: &str, used: &mut BTreeSet<String>) -> String {
+    let mut candidate = base.to_owned();
+    let mut suffix = 2;
+    while used.contains(&candidate) {
+        candidate = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    used.insert(candidate.clone());
+    candidate
 }
 
 /// A Scratch base name as a PascalCase type name.
@@ -2068,8 +2215,7 @@ mod tests {
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
     }
 
-    #[test]
-    fn nested_packed_columns_stay_flat() {
+    fn nested_packed_project(complete: bool) -> Project {
         let mut sprite = Target::sprite("Cat", 1);
         sprite
             .lists
@@ -2077,23 +2223,90 @@ mod tests {
         sprite
             .lists
             .insert("l2".to_owned(), ("items.inner.y".to_owned(), Vec::new()));
-        let project = Project {
+        sprite
+            .lists
+            .insert("l3".to_owned(), ("items.tag".to_owned(), Vec::new()));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+
+        let mut add_x = Block::new("data_addtolist");
+        add_x
+            .fields
+            .insert("LIST".to_owned(), json!(["items.inner.x", "l1"]));
+        add_x.inputs.insert("ITEM".to_owned(), input::number(1.0));
+        add_x.parent = Some("h".to_owned());
+
+        let mut add_y = Block::new("data_addtolist");
+        add_y
+            .fields
+            .insert("LIST".to_owned(), json!(["items.inner.y", "l2"]));
+        add_y.inputs.insert("ITEM".to_owned(), input::number(2.0));
+        add_y.parent = Some("ax".to_owned());
+
+        let mut add_tag = Block::new("data_addtolist");
+        add_tag
+            .fields
+            .insert("LIST".to_owned(), json!(["items.tag", "l3"]));
+        add_tag
+            .inputs
+            .insert("ITEM".to_owned(), json!([1, [10, "a"]]));
+        add_tag.parent = Some("ay".to_owned());
+
+        hat.next = Some("ax".to_owned());
+        if complete {
+            add_x.next = Some("ay".to_owned());
+            add_y.next = Some("az".to_owned());
+        }
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("ax".to_owned(), add_x);
+        if complete {
+            sprite.blocks.insert("ay".to_owned(), add_y);
+            sprite.blocks.insert("az".to_owned(), add_tag);
+        }
+
+        Project {
             targets: vec![Target::stage(), sprite],
             ..Project::default()
-        };
-        let decompiled = decompile_project(&project);
+        }
+    }
+
+    #[test]
+    fn reconstructs_a_nested_packed_struct_list() {
+        let decompiled = decompile_project(&nested_packed_project(true));
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(source.contains("struct ItemsInnerRow {"), "{source}");
+        assert!(source.contains("    inner: ItemsInnerRow"), "{source}");
+        assert!(source.contains("    tag: str"), "{source}");
         assert!(
-            !decompiled.source.contains("struct "),
-            "nested columns must not be guessed into a flat struct: {}",
-            decompiled.source
+            source.contains("var items: list<ItemsRow> = []"),
+            "{source}"
         );
         assert!(
-            decompiled.source.contains("items_inner_x"),
-            "nested columns stay plain lists: {}",
-            decompiled.source
+            source.contains("add_to(items, .{ inner: .{ x: 1, y: 2 }, tag: \"a\" })"),
+            "{source}"
         );
-        let parsed = heddle_syntax::parse(&decompiled.source);
-        assert!(parsed.ok(), "{:?}\n{}", parsed.errors(), decompiled.source);
+        assert!(
+            !source.contains("items_inner_x"),
+            "nested columns must not flatten: {source}"
+        );
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn a_partial_nested_append_stays_flat() {
+        let decompiled = decompile_project(&nested_packed_project(false));
+        let source = &decompiled.source;
+        assert!(!source.contains("struct "), "{source}");
+        assert!(
+            source.contains("var items_inner_x: list<f64> = []"),
+            "{source}"
+        );
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
     }
 
     fn list_index_project(scratch_index: serde_json::Value) -> Project {

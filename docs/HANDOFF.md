@@ -48,8 +48,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 243 tests: 42 syntax, 31 hir, 65 codegen (including the 2 IR round-trip), 27 ir,
-  18 opt (including the cost-table doctest), 23 cli, 19 sb3, 11 vmt, 7 driver.
+- 245 tests: 42 syntax, 31 hir, 66 codegen (including the 2 IR round-trip), 27 ir,
+  18 opt (including the cost-table doctest), 23 cli, 20 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -84,6 +84,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Nested leaf columns reconstruct nested struct declarations.** A packed
+  `list<Struct>` whose struct has a struct field (`bodies.pos.x`, `bodies.pos.y`,
+  `bodies.pos.ok`, `bodies.mass`) now decompiles into `struct BodiesPosRow` plus
+  `struct BodiesRow { pos: BodiesPosRow ... }`, with nested `add_to` literals and
+  `bodies[i].pos.x` paths; partial appends or a path that is both leaf and struct still
+  leave the columns flat. `tests/fixtures/roundtrip/nested_packed.hd` proves decompile ->
+  build -> VM diff in CI; decompiler unit tests cover the nested and partial cases.
 - **Boolean variables are declared and assigned as `bool` in the decompiler.** A target
   variable that `variable_is_boolean` infers from its assignments (boolean reporters or
   literals, and no numeric `change`) now declares `var x: bool = false`/`true` instead of
@@ -431,15 +438,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: nested leaf columns.** A `list<Struct>` with a struct field packs as
-   `base.field.subfield` columns and currently decompiles flat. Reconstruct nested struct
-   declarations when the appends, clears and deletes cover every leaf and the leaf types
-   are known, keeping partial evidence flat; add a round-trip test and a VM diff.
-2. **Boolean variables with only an initialiser.** A `var ok: bool = false` that is never
+1. **Boolean variables with only an initialiser.** A `var ok: bool = false` that is never
    assigned has no `data_setvariableto` evidence, so `variable_is_boolean` still classifies
    it as `str`. Treat a stored `"true"`/`"false"` literal or use in a boolean context as
    evidence, add a round-trip test, and keep a genuine text `"true"`/`"false"` variable as
    `str` when an assignment proves it text.
+2. **Decompiler: reconstruct a `contains` row scan.** A packed `contains(xs, v)` lowers to
+   a counted row scan over the first column; the decompiler currently prints that loop
+   verbatim. Reconstruct `contains(base, .{ ... })` when the loop matches codegen's shape,
+   keeping anything else as the loop, and add a round-trip test and a VM diff.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -458,8 +465,8 @@ it if asynchronous tests become supported.
   `bounce` has a variable sanitised from `step.x` to `step_x`, and `function` materialises
   call temporaries as variables, so the optimiser cannot re-inline a procedure now called
   through a temporary. The VM traces match (principle 6: the VM is the oracle).
-- Decompiler: nested leaf columns stay flat, a `contains` row scan decompiles as its
-  lowered loop, and a group whose appends are partial or reordered stays flat.
+- Decompiler: a `contains` row scan decompiles as its lowered loop, and a group whose
+  appends are partial or reordered (or whose field path conflicts) stays flat.
 - Hoisting: no dead-variable elimination. It was attempted and reverted: "unreferenced by a
   block" is not "dead", because a test runner or an external tool reads state from the
   trace, and a declared-but-unused variable can be intentional. Prune only when a manifest
@@ -476,9 +483,10 @@ it if asynchronous tests become supported.
   parameters and struct returns are scalarised, and literal initialisers for sprite and
   global variables are baked into `project.json`; non-literal initialisers remain at zero
   until a constant evaluator exists.
-- Packed lists: the collection starts empty. The decompiler reconstructs flat groups but
-  leaves nested leaf columns flat, and a `contains` row scan decompiles as its lowered
-  loop rather than one `contains` call.
+- Packed lists: the collection starts empty. The decompiler reconstructs flat and nested
+  groups (nested struct fields become nested struct declarations) when the append, clear
+  and delete runs are complete, but a `contains` row scan decompiles as its lowered loop
+  rather than one `contains` call.
 - Module-level functions are copied into every sprite.
 - No LSP, no package manager, no MCP.
 - `axis()` and a few `BUILTINS` names still have no lowering.

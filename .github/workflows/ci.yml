@@ -299,6 +299,15 @@ jobs:
           cargo run -q -p heddle-cli -- decompile dist/hello.sb3 --out dist/rt-aggregate.hd
           cargo run -q -p heddle-cli -- build dist/rt-aggregate.hd --out dist/rt-aggregate.sb3
           node tools/vm-probe/diff.js dist/hello.sb3 dist/rt-aggregate.sb3 --steps 40 --normalise
+          # A nested packed struct list decompiles back into nested structs and the
+          # rebuilt project must behave identically in the real VM.
+          cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/nested_packed.hd --out dist/rt-nested.sb3
+          cargo run -q -p heddle-cli -- decompile dist/rt-nested.sb3 --out dist/rt-nested.hd
+          grep -q "struct BodiesRow {" dist/rt-nested.hd
+          grep -q "struct BodiesPosRow {" dist/rt-nested.hd
+          grep -q "pos: BodiesPosRow" dist/rt-nested.hd
+          cargo run -q -p heddle-cli -- build dist/rt-nested.hd --out dist/rt-nested-2.sb3
+          node tools/vm-probe/diff.js dist/rt-nested.sb3 dist/rt-nested-2.sb3 --steps 40 --normalise
 
       - name: structural diff finds the optimiser's changes
         run: |
