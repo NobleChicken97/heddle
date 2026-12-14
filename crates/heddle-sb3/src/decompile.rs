@@ -1646,12 +1646,13 @@ fn block_is_boolean(target: &Target, id: &str, depth: usize) -> bool {
     }
 }
 
-/// A variable is boolean when it has boolean assignments and no non-boolean ones.
+/// A variable is boolean when its assignments are all boolean with no numeric change, or
+/// when it has no assignments and its stored initialiser or a boolean-context read says so.
 fn variable_is_boolean(target: &Target, name: &str, depth: usize) -> bool {
     if depth == 0 {
         return false;
     }
-    let mut saw = false;
+    let mut saw_assignment = false;
     for block in target.blocks.values() {
         match block.opcode.as_str() {
             "data_setvariableto" if field_text(block, "VARIABLE").as_deref() == Some(name) => {
@@ -1661,7 +1662,7 @@ fn variable_is_boolean(target: &Target, name: &str, depth: usize) -> bool {
                 if !value_is_boolean(target, value, depth - 1) {
                     return false;
                 }
-                saw = true;
+                saw_assignment = true;
             }
             "data_changevariableby" if field_text(block, "VARIABLE").as_deref() == Some(name) => {
                 return false;
@@ -1669,7 +1670,58 @@ fn variable_is_boolean(target: &Target, name: &str, depth: usize) -> bool {
             _ => {}
         }
     }
-    saw
+    if saw_assignment {
+        return true;
+    }
+    variable_initial_is_boolean(target, name) || variable_used_in_boolean_context(target, name)
+}
+
+/// Whether a variable's stored initialiser is the literal `true` or `false`.
+fn variable_initial_is_boolean(target: &Target, name: &str) -> bool {
+    target
+        .variables
+        .values()
+        .find(|(variable, _)| variable == name)
+        .is_some_and(|(_, value)| match value {
+            Value::Bool(_) => true,
+            Value::String(text) => text == "true" || text == "false",
+            _ => false,
+        })
+}
+
+/// Whether a variable is read where only a boolean is valid: a condition, `!x`, `x && y`
+/// or `x || y`.
+fn variable_used_in_boolean_context(target: &Target, name: &str) -> bool {
+    for block in target.blocks.values() {
+        let inputs: &[&str] = match block.opcode.as_str() {
+            "control_if" | "control_if_else" | "control_repeat_until" => &["CONDITION"],
+            "operator_not" => &["OPERAND"],
+            "operator_and" | "operator_or" => &["OPERAND1", "OPERAND2"],
+            _ => continue,
+        };
+        for input in inputs {
+            let Some(value) = block.inputs.get(*input) else {
+                continue;
+            };
+            let Some(id) = value
+                .as_array()
+                .filter(|parts| matches!(parts.first().and_then(Value::as_u64), Some(2 | 3)))
+                .and_then(|parts| parts.get(1))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let Some(read) = target.blocks.get(id) else {
+                continue;
+            };
+            if read.opcode == "data_variable"
+                && field_text(read, "VARIABLE").as_deref() == Some(name)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Identifiers already taken in the generated source's type namespace.
@@ -2074,6 +2126,68 @@ mod tests {
             "a bool literal assignment must not be quoted: {source}"
         );
         assert!(source.contains("if ok {"), "{source}");
+
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn boolean_variables_from_initialiser_or_context() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("ready".to_owned(), json!("false")));
+        sprite
+            .variables
+            .insert("v2".to_owned(), ("label".to_owned(), json!("true")));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+
+        let mut set_label = Block::new("data_setvariableto");
+        set_label
+            .fields
+            .insert("VARIABLE".to_owned(), json!(["label", "v2"]));
+        set_label
+            .inputs
+            .insert("VALUE".to_owned(), json!([1, [10, "changed"]]));
+        set_label.parent = Some("h".to_owned());
+
+        let mut read = Block::new("data_variable");
+        read.fields
+            .insert("VARIABLE".to_owned(), json!(["ready", "v1"]));
+
+        let mut check = Block::new("control_if");
+        check
+            .inputs
+            .insert("CONDITION".to_owned(), json!([2, "read"]));
+        check.parent = Some("s".to_owned());
+
+        hat.next = Some("s".to_owned());
+        set_label.next = Some("i".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("s".to_owned(), set_label);
+        sprite.blocks.insert("i".to_owned(), check);
+        sprite.blocks.insert("read".to_owned(), read);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(
+            source.contains("var ready: bool = false"),
+            "a stored bool initialiser must declare as bool: {source}"
+        );
+        assert!(
+            source.contains("var label: str = \"true\""),
+            "a text assignment must keep a genuine text variable as str: {source}"
+        );
+        assert!(source.contains("label = \"changed\""), "{source}");
+        assert!(source.contains("if ready {"), "{source}");
 
         let parsed = heddle_syntax::parse(source);
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());

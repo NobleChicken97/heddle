@@ -6368,6 +6368,52 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_unassigned_bool_variables_typecheck() {
+        let src = "sprite Cat {\n    var ready: bool = 1.0 < 2.0\n    var label: str = \"true\"\n    when flag {\n        label = \"changed\"\n        if ready {\n            say(label)\n        }\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+
+        assert!(
+            source.contains("var ready: bool = false"),
+            "boolean-context use must type the variable bool: {source}"
+        );
+        assert!(
+            source.contains("var label: str = \"true\""),
+            "a text assignment must keep the variable str: {source}"
+        );
+        assert!(source.contains("if ready {"), "{source}");
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-bool-init.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
     fn decompiled_source_parses_and_recompiles() {
         let src = "sprite Cat { var n: f64 = 0 when flag { repeat 3 { n += 1.0 } if n > 2.0 { say(\"big\") } } }";
         let out = build(src);

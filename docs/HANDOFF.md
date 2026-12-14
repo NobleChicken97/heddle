@@ -48,8 +48,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 245 tests: 42 syntax, 31 hir, 66 codegen (including the 2 IR round-trip), 27 ir,
-  18 opt (including the cost-table doctest), 23 cli, 20 sb3, 11 vmt, 7 driver.
+- 247 tests: 42 syntax, 31 hir, 67 codegen (including the 2 IR round-trip), 27 ir,
+  18 opt (including the cost-table doctest), 23 cli, 21 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -84,6 +84,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler boolean variables without assignments.** A variable with no
+  `data_setvariableto` now falls back to a stored `true`/`false` initialiser or a read in
+  a boolean context (`if`/`while` condition, `!x`, `x && y`, `x || y`), so a declared-only
+  bool variable decompiles as `bool`; a text assignment still wins and keeps a genuine
+  `"true"`/`"false"` string variable `str`. Covered by a decompiler unit test and a
+  round-trip test.
 - **Nested leaf columns reconstruct nested struct declarations.** A packed
   `list<Struct>` whose struct has a struct field (`bodies.pos.x`, `bodies.pos.y`,
   `bodies.pos.ok`, `bodies.mass`) now decompiles into `struct BodiesPosRow` plus
@@ -438,15 +444,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Boolean variables with only an initialiser.** A `var ok: bool = false` that is never
-   assigned has no `data_setvariableto` evidence, so `variable_is_boolean` still classifies
-   it as `str`. Treat a stored `"true"`/`"false"` literal or use in a boolean context as
-   evidence, add a round-trip test, and keep a genuine text `"true"`/`"false"` variable as
-   `str` when an assignment proves it text.
-2. **Decompiler: reconstruct a `contains` row scan.** A packed `contains(xs, v)` lowers to
+1. **Decompiler: reconstruct a `contains` row scan.** A packed `contains(xs, v)` lowers to
    a counted row scan over the first column; the decompiler currently prints that loop
    verbatim. Reconstruct `contains(base, .{ ... })` when the loop matches codegen's shape,
    keeping anything else as the loop, and add a round-trip test and a VM diff.
+2. **Constant-fold non-literal variable initialisers.** Only literal initialisers are
+   baked into `project.json` (`literal_ir_value` in `apply_variable_initialisers`); a
+   declared `var x: f64 = 1.0 + 2.0` or `var ready: bool = 1.0 < 2.0` stays at 0 until
+   assignment. Fold constant initialiser expressions when baking, keep non-constant ones at
+   0, and add a VM test for both.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
