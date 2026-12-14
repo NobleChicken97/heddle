@@ -100,6 +100,7 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             indent: 0,
             warnings: Vec::new(),
             names: build_names(target),
+            bool_vars: BTreeSet::new(),
             groups,
             ret_var: None,
             depth: 0,
@@ -122,6 +123,8 @@ struct Emitter<'a> {
     indent: usize,
     warnings: Vec<String>,
     names: BTreeMap<String, String>,
+    /// Scratch variables inferred to be boolean, by their Scratch names.
+    bool_vars: BTreeSet<String>,
     /// Reconstructed struct-of-arrays collections in this target.
     groups: Vec<PackedGroup>,
     ret_var: Option<String>,
@@ -138,6 +141,14 @@ impl Emitter<'_> {
         self.line(&header);
         self.indent += 1;
 
+        let target = self.target;
+        self.bool_vars = target
+            .variables
+            .values()
+            .map(|(name, _)| name.clone())
+            .filter(|name| !hidden(name) && variable_is_boolean(target, name, 4))
+            .collect();
+
         for costume in &self.target.costumes {
             self.line(&format!("costume \"{}\"", escape(&costume.name)));
         }
@@ -151,11 +162,26 @@ impl Emitter<'_> {
                 continue;
             }
             // Hoisted locals start at 0 whatever their type, so the initial value alone
-            // is not enough: scan assignments for a text value.
-            let text = variable_is_text(self.target, name) || !numeric(value);
-            let ty = if text { "str" } else { "f64" };
+            // is not enough: scan assignments for a text value. Boolean evidence wins
+            // over text because a bool literal is stored as the text `true`/`false`.
+            let boolean = self.bool_vars.contains(name);
+            let text = !boolean && (variable_is_text(self.target, name) || !numeric(value));
+            let ty = if boolean {
+                "bool"
+            } else if text {
+                "str"
+            } else {
+                "f64"
+            };
             // A hoisted string local starts at 0; `0` is not a valid `str` initialiser.
-            let initial = if text && numeric(value) {
+            // A bool variable's stored literal is the text `true`/`false`; `0` is false.
+            let initial = if boolean {
+                match value {
+                    Value::Bool(flag) => flag.to_string(),
+                    Value::String(text) if text == "true" || text == "false" => text.clone(),
+                    _ => "false".to_owned(),
+                }
+            } else if text && numeric(value) {
                 "\"\"".to_owned()
             } else {
                 self.literal(value)
@@ -450,11 +476,21 @@ impl Emitter<'_> {
     fn statement(&mut self, block: &Block) {
         match block.opcode.as_str() {
             "data_setvariableto" => {
-                let Some(name) = self.field(block, "VARIABLE") else {
+                let Some(raw) = self.field(block, "VARIABLE") else {
                     return;
                 };
-                let name = self.name(&name);
-                let value = self.input(block, "VALUE");
+                let value = if self.bool_vars.contains(&raw) {
+                    // A boolean variable's literal is stored as the text `true`/`false`;
+                    // spell it back as a bool literal so the declaration typechecks.
+                    block
+                        .inputs
+                        .get("VALUE")
+                        .and_then(literal_bool)
+                        .map_or_else(|| self.input(block, "VALUE"), |flag| flag.to_string())
+                } else {
+                    self.input(block, "VALUE")
+                };
+                let name = self.name(&raw);
                 self.line(&format!("{name} = {value}"));
             }
             "data_changevariableby" => {
@@ -1836,6 +1872,64 @@ mod tests {
             "{}",
             decompiled.source
         );
+    }
+
+    #[test]
+    fn boolean_variables_get_a_bool_declaration() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("ok".to_owned(), json!("false")));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+
+        let mut set_true = Block::new("data_setvariableto");
+        set_true
+            .fields
+            .insert("VARIABLE".to_owned(), json!(["ok", "v1"]));
+        set_true
+            .inputs
+            .insert("VALUE".to_owned(), json!([1, [10, "true"]]));
+        set_true.parent = Some("h".to_owned());
+
+        let mut read = Block::new("data_variable");
+        read.fields
+            .insert("VARIABLE".to_owned(), json!(["ok", "v1"]));
+
+        let mut check = Block::new("control_if");
+        check
+            .inputs
+            .insert("CONDITION".to_owned(), json!([2, "read"]));
+        check.parent = Some("s".to_owned());
+
+        hat.next = Some("s".to_owned());
+        set_true.next = Some("i".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("s".to_owned(), set_true);
+        sprite.blocks.insert("i".to_owned(), check);
+        sprite.blocks.insert("read".to_owned(), read);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(
+            source.contains("var ok: bool = false"),
+            "a boolean variable must declare as bool: {source}"
+        );
+        assert!(
+            source.contains("ok = true"),
+            "a bool literal assignment must not be quoted: {source}"
+        );
+        assert!(source.contains("if ok {"), "{source}");
+
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
     }
 
     #[test]

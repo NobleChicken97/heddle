@@ -31,7 +31,8 @@ and every build is byte-for-byte reproducible.
 > each function's inferred effects (`pure / yield / mutate / volatile / spawn`). `heddle
 > decompile` turns an `.sb3` back into Heddle source, including procedures, return values and struct-of-arrays collections
 > (a flat packed `list<Struct>` comes back as a struct, not flattened columns, including
-> one-field struct lists and `bool` fields; nested leaf columns stay flat rather than
+> one-field struct lists and `bool` fields, and boolean variables are declared `bool`
+> with `true`/`false` literals unquoted; nested leaf columns stay flat rather than
 > being guessed), and every example, plus the
 > aggregate project with all of them in one file, round-trips through build → decompile → build with a
 > differential VM check. Sprites pair with targets by position, so two `sprite Cat` blocks are two

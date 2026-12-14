@@ -48,8 +48,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 232 tests: 42 syntax, 30 hir, 57 codegen (including the 2 IR round-trip), 27 ir,
-  17 opt (plus the cost-table doctest), 23 cli, 17 sb3, 11 vmt, 7 driver.
+- 243 tests: 42 syntax, 31 hir, 65 codegen (including the 2 IR round-trip), 27 ir,
+  18 opt (including the cost-table doctest), 23 cli, 19 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -84,6 +84,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Boolean variables are declared and assigned as `bool` in the decompiler.** A target
+  variable that `variable_is_boolean` infers from its assignments (boolean reporters or
+  literals, and no numeric `change`) now declares `var x: bool = false`/`true` instead of
+  `str`/`f64`, keeps its stored `"true"`/`"false"` literal unquoted, and emits bool
+  literal assignments unquoted, so a decompiled program using a bool variable in `if`,
+  `while` or a boolean expression parses, type-checks and rebuilds. Covered by a
+  decompiler unit test and a `decompiled_bool_variables_typecheck` round-trip test.
 - **Literal `global` initialisers are baked.** Scalar and struct `global` values now land
   in the Stage's stored variables before any sprite runs, exactly as sprite-level `var`
   initialisers do; a global read before assignment returns the declared literal, including
@@ -424,14 +431,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Boolean variables in the decompiler.** `variable_is_boolean` already infers a
-   boolean variable for packed columns, but target variable declarations still emit only
-   `str` or `f64`, so a decompiled source that uses a bool variable in a bool context can
-   fail to type-check. Use the same evidence for declarations and add a round-trip test.
-2. **Decompiler: nested leaf columns.** A `list<Struct>` with a struct field packs as
+1. **Decompiler: nested leaf columns.** A `list<Struct>` with a struct field packs as
    `base.field.subfield` columns and currently decompiles flat. Reconstruct nested struct
    declarations when the appends, clears and deletes cover every leaf and the leaf types
    are known, keeping partial evidence flat; add a round-trip test and a VM diff.
+2. **Boolean variables with only an initialiser.** A `var ok: bool = false` that is never
+   assigned has no `data_setvariableto` evidence, so `variable_is_boolean` still classifies
+   it as `str`. Treat a stored `"true"`/`"false"` literal or use in a boolean context as
+   evidence, add a round-trip test, and keep a genuine text `"true"`/`"false"` variable as
+   `str` when an assignment proves it text.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

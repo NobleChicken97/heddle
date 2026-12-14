@@ -6212,6 +6212,71 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_bool_variables_typecheck() {
+        let src = "sprite Cat {\n    var ok: bool = false\n    var flag: bool = true\n    var count: f64 = 0\n    when flag {\n        ok = count > 0.0\n        if ok {\n            count += 1.0\n        }\n        flag = false\n        ok = true\n        if ok && !flag {\n            say(count)\n        }\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+
+        assert!(
+            source.contains("var ok: bool = false"),
+            "boolean variable declaration lost: {source}"
+        );
+        assert!(
+            source.contains("var flag: bool = true"),
+            "a true initialiser must decompile as a bool literal: {source}"
+        );
+        assert!(
+            source.contains("ok = true"),
+            "a bool literal assignment must decompile unquoted: {source}"
+        );
+        assert!(
+            !source.contains("ok = \"true\""),
+            "a bool assignment must not become text: {source}"
+        );
+        assert!(
+            source.contains("flag = false"),
+            "a false literal assignment must decompile unquoted: {source}"
+        );
+        assert!(
+            source.contains("ok = (count > 0)"),
+            "a boolean reporter assignment must survive: {source}"
+        );
+        assert!(
+            !source.contains("var ok: str") && !source.contains("var ok: f64"),
+            "a boolean variable must not be typed str or f64: {source}"
+        );
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-bool-vars.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
     fn decompiled_source_parses_and_recompiles() {
         let src = "sprite Cat { var n: f64 = 0 when flag { repeat 3 { n += 1.0 } if n > 2.0 { say(\"big\") } } }";
         let out = build(src);
