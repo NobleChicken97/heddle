@@ -1,6 +1,23 @@
 # Session handoff
 
-Last updated: 2026-12-14 (Europe/London).
+> **Wrap-up 2026-12-14, 23:30 IST — read this first.**
+> - **Safe state:** `main` at `4ccaa58`, working tree clean, CI run
+>   [49353374623](https://github.com/NobleChicken97/heddle/actions/runs/49353374623) green (8/8).
+>   250 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped today:** IR-direct emission (the emitter builds `ProjectIr` and owns ids/source
+>   map), struct lowering round 2/3 (nested structs, sprite/global/param/return structs,
+>   packed rows, one-field groups, bool columns), cost-model `bench --vm/--calibrate`, literal
+>   global and constant-folded variable initialisers, decompiler fixes, and the MIT/Apache-2.0
+>   licence files (GitHub reports MIT).
+> - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
+>   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
+>   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
+> - **Resume by hand:** `git pull --ff-only`, `cargo test --workspace`, then implement the
+>   first item under "Next slice". The CI-cost audit is shelved; do not resume it.
+> - **Watch before trusting any diff:** `tools/vm-probe/diff.js` must call `vm.start()`.
+>   Without it the threads never run and comparisons pass vacuously (AGENTS.md §11).
+
+Last updated: 2026-12-14 (Asia/Kolkata).
 
 This file is the resume point. It records what is true right now, what was verified how,
 and what to do next. Keep it short enough to read first and specific enough to act on.
