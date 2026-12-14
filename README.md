@@ -17,8 +17,9 @@ and every build is byte-for-byte reproducible.
 > rewrites source canonically; `heddle build` emits a Scratch project that runs in the
 > real VM, with procedures, `let` locals, structs scalarised to one Scratch variable per
 > leaf (nested `a.b.c` access, sprite-level and `global` struct variables like `var v:
-> Vec2` and `global g: Vec2`, literal initialisers baked into `project.json`, and struct
-> parameters, returns and arguments), struct-of-arrays lists (`list<Vec2>` becomes one
+> Vec2` and `global g: Vec2`, constant initialisers folded and baked into `project.json`
+> while non-constant ones stay at zero until assignment, and struct parameters, returns
+> and arguments), struct-of-arrays lists (`list<Vec2>` becomes one
 > Scratch list per leaf field — nested struct fields pack as `base.field.subfield`
 > columns, `delete_at` removes the same row from every column, and `contains` checks
 > row equality across every field), lists

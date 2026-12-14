@@ -1,0 +1,39 @@
+//! Variable initialisers: constant expressions fold into `project.json` before any
+//! script runs, while non-constant initialisers stay at zero until assignment.
+
+struct InitPair {
+    x: f64
+    ok: bool
+}
+
+global folded_global: f64 = 2.0 * 3.0
+global global_flag: bool = 2.0 >= 2.0
+
+sprite Cat {
+    var folded_plus: f64 = 1.0 + 2.0
+    var folded_neg: f64 = -(2.0 * 3.0)
+    var folded_str: str = "a" + "b"
+    var folded_flag: bool = 1.0 < 2.0
+    var folded_logic: bool = 1.0 < 2.0 && !(3.0 > 4.0)
+    var folded_pair: InitPair = .{ x: 1.0 + 2.0, ok: 1.0 < 2.0 }
+    var seed: f64 = 8.0
+    var copy: f64 = seed
+
+    test "constant initialisers are baked before the script runs" {
+        assert_eq(folded_plus, 3.0)
+        assert_eq(folded_neg, -6.0)
+        assert_eq(folded_str, "ab")
+        assert(folded_flag)
+        assert(folded_logic)
+        assert_eq(folded_pair.x, 3.0)
+        assert(folded_pair.ok)
+        assert_eq(folded_global, 6.0)
+        assert(global_flag)
+    }
+
+    test "a non-constant initialiser stays at zero until assignment" {
+        assert_eq(copy, 0.0)
+        copy = seed
+        assert_eq(copy, 8.0)
+    }
+}

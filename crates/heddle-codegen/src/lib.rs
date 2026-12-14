@@ -1058,7 +1058,7 @@ impl Compiler<'_> {
                     }
                     continue;
                 }
-                if let Some(value) = literal_ir_value(&expression) {
+                if let Some(value) = constant_ir_value(&expression) {
                     updates.push((name, value));
                 }
             }
@@ -1107,8 +1107,8 @@ impl Compiler<'_> {
     /// Applies literal initialisers to the target's stored variable values.
     ///
     /// Scratch initialises variables from `project.json`, not from a script, so the value
-    /// belongs in the variable map rather than in an emitted block. Non-literal
-    /// initialisers are left at zero until a constant evaluator exists.
+    /// belongs in the variable map rather than in an emitted block. Constant expressions
+    /// are folded; non-constant initialisers are left at zero.
     fn apply_variable_initialisers(&mut self, node: &SyntaxNode) {
         let mut updates: Vec<(String, IrValue)> = Vec::new();
         for declaration in node
@@ -1135,7 +1135,7 @@ impl Compiler<'_> {
                 }
                 continue;
             }
-            if let Some(value) = literal_ir_value(&expression) {
+            if let Some(value) = constant_ir_value(&expression) {
                 updates.push((name, value));
             }
         }
@@ -1187,7 +1187,7 @@ impl Compiler<'_> {
             let path = format!("{base}.{name}");
             match field_shape {
                 Shape::Scalar(_) => {
-                    if let Some(value) = literal_ir_value(&expression) {
+                    if let Some(value) = constant_ir_value(&expression) {
                         out.push((path, value));
                     }
                 }
@@ -5066,19 +5066,165 @@ fn integer_literal(node: &SyntaxNode) -> Option<f64> {
     }
 }
 
-fn literal_ir_value(expression: &SyntaxNode) -> Option<IrValue> {
-    // Numbers stay numbers; Scratch stores variable values untyped, but a numeric value is
-    // what the VM reads back as a number rather than a string.
-    let numeric = direct_token(expression, SyntaxKind::Int)
-        .or_else(|| direct_token(expression, SyntaxKind::Float));
-    if let Some(token) = numeric {
-        token.text().parse::<f64>().map_or_else(
-            |_| literal_element(expression),
-            |number| Some(IrValue::Float(number)),
-        )
-    } else {
-        literal_element(expression)
+/// A constant expression value, before it is stored in `project.json`.
+#[derive(Debug, Clone, PartialEq)]
+enum Constant {
+    Number(f64),
+    Bool(bool),
+    Text(String),
+}
+
+impl Constant {
+    fn into_ir_value(self) -> IrValue {
+        match self {
+            Self::Number(number) => IrValue::Float(number),
+            Self::Bool(flag) => IrValue::Text(if flag { "true" } else { "false" }.to_owned()),
+            Self::Text(text) => IrValue::Text(text),
+        }
     }
+}
+
+/// Evaluates a constant initialiser expression to the value Scratch stores in
+/// `project.json`; returns `None` for anything that depends on runtime state.
+fn constant_ir_value(expression: &SyntaxNode) -> Option<IrValue> {
+    constant_value(expression, 64).map(Constant::into_ir_value)
+}
+
+fn constant_value(expression: &SyntaxNode, depth: usize) -> Option<Constant> {
+    if depth == 0 {
+        return None;
+    }
+    match expression.kind() {
+        SyntaxKind::LiteralExpr => constant_literal(expression),
+        SyntaxKind::ParenExpr => {
+            let inner = expression.children().next()?;
+            constant_value(&inner, depth - 1)
+        }
+        SyntaxKind::PrefixExpr => {
+            let inner = expression.children().next()?;
+            let value = constant_value(&inner, depth - 1)?;
+            if direct_token(expression, SyntaxKind::Bang).is_some() {
+                match value {
+                    Constant::Bool(flag) => Some(Constant::Bool(!flag)),
+                    _ => None,
+                }
+            } else if direct_token(expression, SyntaxKind::Minus).is_some() {
+                match value {
+                    Constant::Number(number) => Some(Constant::Number(-number)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        SyntaxKind::BinaryExpr => constant_binary(expression, depth - 1),
+        _ => None,
+    }
+}
+
+fn constant_literal(expression: &SyntaxNode) -> Option<Constant> {
+    let token = expression
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| !token.kind().is_trivia())?;
+    match token.kind() {
+        SyntaxKind::Int | SyntaxKind::Float => {
+            token.text().parse::<f64>().ok().map(Constant::Number)
+        }
+        SyntaxKind::Str => Some(Constant::Text(unquote(token.text()))),
+        SyntaxKind::True => Some(Constant::Bool(true)),
+        SyntaxKind::False => Some(Constant::Bool(false)),
+        _ => None,
+    }
+}
+
+fn constant_binary(expression: &SyntaxNode, depth: usize) -> Option<Constant> {
+    // A cast is not folded: Scratch's coercion of arbitrary values to text or bool has
+    // edge cases that a literal here would have to match exactly.
+    if direct_token(expression, SyntaxKind::As).is_some() {
+        return None;
+    }
+    let mut operands = expression.children();
+    let left = constant_value(&operands.next()?, depth)?;
+    let right = constant_value(&operands.next()?, depth)?;
+
+    if direct_token(expression, SyntaxKind::Plus).is_some() {
+        return match (left, right) {
+            (Constant::Number(a), Constant::Number(b)) => Some(Constant::Number(a + b)),
+            (Constant::Text(a), Constant::Text(b)) => Some(Constant::Text(format!("{a}{b}"))),
+            _ => None,
+        };
+    }
+    if direct_token(expression, SyntaxKind::Minus).is_some() {
+        return match (left, right) {
+            (Constant::Number(a), Constant::Number(b)) => Some(Constant::Number(a - b)),
+            _ => None,
+        };
+    }
+    if direct_token(expression, SyntaxKind::Star).is_some() {
+        return match (left, right) {
+            (Constant::Number(a), Constant::Number(b)) => Some(Constant::Number(a * b)),
+            _ => None,
+        };
+    }
+    if direct_token(expression, SyntaxKind::Slash).is_some() {
+        return match (left, right) {
+            (Constant::Number(a), Constant::Number(b)) if b != 0.0 => Some(Constant::Number(a / b)),
+            _ => None,
+        };
+    }
+    if direct_token(expression, SyntaxKind::Percent).is_some() {
+        return match (left, right) {
+            (Constant::Number(a), Constant::Number(b)) if b != 0.0 => {
+                Some(Constant::Number(a - (a / b).floor() * b))
+            }
+            _ => None,
+        };
+    }
+    if direct_token(expression, SyntaxKind::EqEq).is_some()
+        || direct_token(expression, SyntaxKind::NotEq).is_some()
+    {
+        let equal = match (&left, &right) {
+            (Constant::Number(a), Constant::Number(b)) => a == b,
+            (Constant::Bool(a), Constant::Bool(b)) => a == b,
+            _ => return None,
+        };
+        let negate = direct_token(expression, SyntaxKind::NotEq).is_some();
+        return Some(Constant::Bool(if negate { !equal } else { equal }));
+    }
+    if direct_token(expression, SyntaxKind::Lt).is_some()
+        || direct_token(expression, SyntaxKind::Le).is_some()
+        || direct_token(expression, SyntaxKind::Gt).is_some()
+        || direct_token(expression, SyntaxKind::Ge).is_some()
+    {
+        let (Constant::Number(a), Constant::Number(b)) = (left, right) else {
+            return None;
+        };
+        let result = if direct_token(expression, SyntaxKind::Lt).is_some() {
+            a < b
+        } else if direct_token(expression, SyntaxKind::Le).is_some() {
+            a <= b
+        } else if direct_token(expression, SyntaxKind::Gt).is_some() {
+            a > b
+        } else {
+            a >= b
+        };
+        return Some(Constant::Bool(result));
+    }
+    if direct_token(expression, SyntaxKind::AmpAmp).is_some()
+        || direct_token(expression, SyntaxKind::PipePipe).is_some()
+    {
+        let (Constant::Bool(a), Constant::Bool(b)) = (left, right) else {
+            return None;
+        };
+        let result = if direct_token(expression, SyntaxKind::AmpAmp).is_some() {
+            a && b
+        } else {
+            a || b
+        };
+        return Some(Constant::Bool(result));
+    }
+    None
 }
 
 fn literal_element(expr: &SyntaxNode) -> Option<IrValue> {
@@ -6212,6 +6358,43 @@ mod tests {
     }
 
     #[test]
+    fn constant_variable_initialisers_are_folded() {
+        let src = "struct Pair { x: f64  ok: bool }\nglobal g: f64 = 2.0 * 3.0\nsprite Cat {\n    var x: f64 = 1.0 + 2.0\n    var ready: bool = 1.0 < 2.0\n    var label: str = \"a\" + \"b\"\n    var neg: f64 = -(2.0 * 3.0)\n    var pair: Pair = .{ x: 1.0 + 2.0, ok: 1.0 < 2.0 }\n    var copy: f64 = x\n    when flag { say(x) }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let project = out.sb3().project;
+        let stage = &project.targets[0];
+        let global = stage
+            .variables
+            .values()
+            .find(|(name, _)| name == "g")
+            .map(|(_, value)| value.clone())
+            .expect("g");
+        assert_eq!(global, serde_json::json!(6.0));
+
+        let target = &project.targets[1];
+        let value = |name: &str| {
+            target
+                .variables
+                .values()
+                .find(|(variable, _)| variable == name)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        assert_eq!(value("x"), serde_json::json!(3.0));
+        assert_eq!(value("ready"), serde_json::json!("true"));
+        assert_eq!(value("label"), serde_json::json!("ab"));
+        assert_eq!(value("neg"), serde_json::json!(-6.0));
+        assert_eq!(value("pair.x"), serde_json::json!(3.0));
+        assert_eq!(value("pair.ok"), serde_json::json!("true"));
+        assert_eq!(
+            value("copy"),
+            serde_json::json!(0),
+            "a non-constant initialiser must stay at zero"
+        );
+    }
+
+    #[test]
     fn decompiled_packed_contains_reconstructs_the_row_scan() {
         let src = "struct Vec2 { x: f64  y: f64 }\nstruct Flag { ok: bool  tag: str }\nsprite Cat {\n    var rows: list<Vec2> = []\n    var flags: list<Flag> = []\n    var hits: f64 = 0\n    when flag {\n        add_to(rows, .{ x: 1.0, y: 2.0 })\n        add_to(rows, .{ x: 3.0, y: 4.0 })\n        add_to(flags, .{ ok: true, tag: \"a\" })\n        let query: Vec2 = .{ x: 3.0, y: 4.0 }\n        if contains(rows, .{ x: 1.0, y: 2.0 }) { hits += 1.0 }\n        if contains(rows, query) { hits += 2.0 }\n        if !contains(rows, .{ x: 1.0, y: 4.0 }) { hits += 4.0 }\n        if contains(rows, .{ x: rows[0].x, y: 2.0 }) { hits += 8.0 }\n        if contains(flags, .{ ok: true, tag: \"a\" }) { hits += 16.0 }\n        say(hits)\n    }\n}\n";
         let out = build(src);
@@ -6487,7 +6670,7 @@ mod tests {
 
     #[test]
     fn decompiled_unassigned_bool_variables_typecheck() {
-        let src = "sprite Cat {\n    var ready: bool = 1.0 < 2.0\n    var label: str = \"true\"\n    when flag {\n        label = \"changed\"\n        if ready {\n            say(label)\n        }\n    }\n}\n";
+        let src = "sprite Cat {\n    var threshold: f64 = 1.0\n    var ready: bool = threshold < 2.0\n    var label: str = \"true\"\n    when flag {\n        label = \"changed\"\n        if ready {\n            say(label)\n        }\n    }\n}\n";
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
         let bytes = out.sb3().to_bytes().expect("bytes");

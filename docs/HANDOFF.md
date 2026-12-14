@@ -48,7 +48,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 249 tests: 42 syntax, 31 hir, 69 codegen (including the 2 IR round-trip), 27 ir,
+- 250 tests: 42 syntax, 31 hir, 70 codegen (including the 2 IR round-trip), 27 ir,
   18 opt (including the cost-table doctest), 23 cli, 21 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -85,6 +85,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Constant variable initialisers fold when baked.** `apply_variable_initialisers` and
+  `apply_global_initialisers` now evaluate constant expressions (numbers, strings, bools,
+  unary `-`/`!`, arithmetic, `%`, arithmetic comparisons, `==`/`!=` on numbers/bools,
+  `&&`/`||`, string `+`, parentheses) into `project.json` for sprite vars, globals and
+  struct fields; division/modulo by zero, `as` casts, string comparisons and anything that
+  reads a variable are left non-constant and stay at zero until assignment. Covered by
+  `constant_variable_initialisers_are_folded` and `tests/fixtures/pass/initialisers.hd`
+  (2 new tests, 22 fixture tests total; CI report count updated to 22); the existing
+  decompiler unassigned-bool round-trip now uses a non-constant comparison so it still
+  exercises boolean-context inference.
 - **Decompiler reconstructs a packed `contains` row scan.** A lowered scan (init
   `__heddle_tmp_N = false`, init index temp = 1, repeat over the first column's length,
   left-deep `and` of per-column equality comparisons at the index temp, set found temp,
@@ -457,11 +467,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Constant-fold non-literal variable initialisers.** Only literal initialisers are
-   baked into `project.json` (`literal_ir_value` in `apply_variable_initialisers`); a
-   declared `var x: f64 = 1.0 + 2.0` or `var ready: bool = 1.0 < 2.0` stays at 0 until
-   assignment. Fold constant initialiser expressions when baking, keep non-constant ones at
-   0, and add a VM test for both.
+1. **Decompiler: reconstruct scalarised struct variables.** A sprite-level, global or
+   `let` struct variable lowers to one Scratch variable per leaf (`query.x`, `query.y`), and
+   the decompiler currently flattens those into separate variables (`query_x`, `query_y`).
+   Reconstruct the `struct` field declaration and `var query: Struct = .{ ... }` (plus
+   field reads/writes) when the leaf set lines up, keep anything ambiguous as separate
+   variables, and add a round-trip test and a VM diff.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -495,9 +506,9 @@ it if asynchronous tests become supported.
   is a plain substring of the declared name, and the JSON report counts only the selected
   tests.
 - Structs: local, sprite-level and `global` variables, nested access (`a.b.c`), struct
-  parameters and struct returns are scalarised, and literal initialisers for sprite and
-  global variables are baked into `project.json`; non-literal initialisers remain at zero
-  until a constant evaluator exists.
+  parameters and struct returns are scalarised, and constant initialisers for sprite,
+  global and struct variables are folded and baked into `project.json`; non-constant
+  initialisers remain at zero until assignment.
 - Packed lists: the collection starts empty. The decompiler reconstructs flat and nested
   groups (nested struct fields become nested struct declarations) when the append, clear
   and delete runs are complete, and fuses a codegen-shaped `contains` row scan back into
