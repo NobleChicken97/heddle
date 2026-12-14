@@ -41,7 +41,10 @@ and every build is byte-for-byte reproducible.
 > substrate is in place: `heddle-ir` models a whole `project.json` — blocks, typed inputs,
 > fields and script roots, with no `serde_json` in its signatures — and every example, plus
 > the aggregate, converts to it and back to an equal project, so a pass can rewrite the
-> graph without renumbering a block or invalidating a source map. The first block-graph pass
+> graph without renumbering a block or invalidating a source map, and every build now converts
+> through it — the IR is the representation `build`, `run`, `test` and `bench` optimise, so a
+> pass rewrites the graph instead of bolting another round trip onto the emitter, and an
+> empty pipeline is an exact identity. The first block-graph pass
 > is loop-invariant hoisting, and it now prices its own trade: `heddle-opt::cost` carries a
 > per-opcode weight measured in the real VM (`heddle bench --calibrate`, whose pairs the
 > profiler proves differ only by the measured block), and that says a variable read costs

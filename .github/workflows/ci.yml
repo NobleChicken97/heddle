@@ -215,6 +215,16 @@ jobs:
           cargo run -q -p heddle-cli -- build examples --out dist/raw.sb3 --no-opt
           node tools/vm-probe/diff.js dist/hello.sb3 dist/raw.sb3 --steps 60
 
+      - name: the IR is the build path
+        run: |
+          # `build` converts every project to the IR and back, even with no pass enabled.
+          # On a program no pass acts on, enabling them must not change the emitted project
+          # in any structural way, and both must run the same in the VM.
+          cargo run -q -p heddle-cli -- build examples/hello.hd --out dist/ir-plain.sb3
+          cargo run -q -p heddle-cli -- build examples/hello.hd --out dist/ir-passes.sb3 --hoist
+          cargo run -q -p heddle-cli -- diff dist/ir-plain.sb3 dist/ir-passes.sb3
+          node tools/vm-probe/diff.js dist/ir-plain.sb3 dist/ir-passes.sb3 --steps 40
+
       - name: loop-invariant hoisting preserves behaviour
         run: |
           cargo run -q -p heddle-cli -- build examples/hoist.hd --out dist/hoist.sb3 --hoist

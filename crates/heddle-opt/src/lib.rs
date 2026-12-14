@@ -26,6 +26,38 @@ pub struct HoistStats {
     pub hoisted: u64,
 }
 
+/// Which passes the pipeline runs, and therefore which rewrites a build may perform.
+///
+/// The default runs nothing, so a build that asks for no optimisation still converts to the
+/// IR and back — the pipeline is the build path, not an add-on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Passes {
+    /// Loop-invariant hoisting. Off by default: most of the corpus loops too few times to
+    /// pay for the store and the read (ADR-0009).
+    pub hoist: bool,
+}
+
+/// What one pipeline run changed, summed over every pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PassStats {
+    /// Number of expressions moved out of a loop.
+    pub hoisted: u64,
+}
+
+/// Runs every enabled pass over `project`, in a fixed order.
+///
+/// The order is part of the contract. A pass that prices a loop body runs after the passes
+/// that shrink it, so hoisting is last (and currently the only pass). Adding a pass means
+/// adding a field to [`Passes`] and one call here, rather than another `Sb3 -> IR -> Sb3`
+/// round trip at the call site.
+pub fn run(project: &mut ProjectIr, passes: Passes) -> PassStats {
+    let mut stats = PassStats::default();
+    if passes.hoist {
+        stats.hoisted = hoist(project).hoisted;
+    }
+    stats
+}
+
 /// Hoists loop-invariant arithmetic in every target.
 pub fn hoist(project: &mut ProjectIr) -> HoistStats {
     let mut stats = HoistStats::default();
@@ -392,7 +424,7 @@ mod tests {
     use heddle_sb3::{Block, Project, Target};
     use serde_json::{Value as Json, json};
 
-    use super::hoist;
+    use super::{PassStats, Passes, hoist, run};
 
     /// `repeat times { total = total + radius * 3 }`, with `radius` optionally written in
     /// the loop.
@@ -556,5 +588,45 @@ mod tests {
         let (mut ir, first) = hoisted_project(false, 12);
         assert_eq!(first, 1);
         assert_eq!(hoist(&mut ir).hoisted, 0);
+    }
+
+    #[test]
+    fn a_pipeline_with_no_passes_is_the_identity() {
+        // The build path converts through the IR even when nothing is optimised, so an
+        // empty pipeline must give back exactly the project it was handed.
+        let original = project(false, 12);
+        let mut ir = ProjectIr::from_project(&original).expect("valid project");
+        let stats = run(&mut ir, Passes::default());
+        assert_eq!(stats, PassStats::default());
+        assert_eq!(
+            ir.to_project(),
+            original,
+            "an empty pipeline rewrote the project"
+        );
+    }
+
+    #[test]
+    fn the_pipeline_hoists_only_when_asked() {
+        let mut off = ProjectIr::from_project(&project(false, 12)).expect("valid project");
+        assert_eq!(run(&mut off, Passes::default()).hoisted, 0);
+        assert!(
+            off.targets[1]
+                .blocks
+                .values()
+                .any(|block| block.opcode == "operator_multiply"),
+            "nothing may move without the flag"
+        );
+
+        let mut on = ProjectIr::from_project(&project(false, 12)).expect("valid project");
+        let stats = run(&mut on, Passes { hoist: true });
+        assert_eq!(stats.hoisted, 1);
+        assert!(on.validate().is_empty(), "{:?}", on.validate());
+    }
+
+    #[test]
+    fn the_pipeline_reports_nothing_when_no_pass_acts() {
+        let mut ir = ProjectIr::from_project(&project(false, 3)).expect("valid project");
+        assert_eq!(run(&mut ir, Passes { hoist: true }), PassStats::default());
+        assert!(ir.validate().is_empty(), "{:?}", ir.validate());
     }
 }

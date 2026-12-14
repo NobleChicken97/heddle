@@ -282,10 +282,7 @@ fn build_project(
         .collect();
 
     let mut sb3 = output.sb3;
-    let mut hoisted = 0;
-    if hoist {
-        hoisted = hoist_ir(&mut sb3.project);
-    }
+    let hoisted = optimize_ir(&mut sb3.project, heddle_opt::Passes { hoist });
     let blocks = sb3
         .project
         .targets
@@ -303,20 +300,31 @@ fn build_project(
     })
 }
 
-/// Runs IR passes over a compiled project, returning how many expressions were hoisted.
+/// Runs the IR pipeline over a compiled project and returns how many expressions were
+/// hoisted.
 ///
-/// A conversion failure means the project is not representable in the IR; the build keeps
-/// the unoptimised project rather than failing, because the emitter is still the source of
-/// truth.
-fn hoist_ir(project: &mut heddle_sb3::Project) -> u64 {
-    let Ok(mut ir) = heddle_ir::ProjectIr::from_project(project) else {
-        return 0;
-    };
-    let stats = heddle_opt::hoist(&mut ir);
-    if stats.hoisted > 0 {
-        *project = ir.to_project();
+/// Every build converts, whether or not a pass is enabled, so the IR is the representation a
+/// build optimises rather than an extra round trip bolted onto the emitter. The write side
+/// is total, so a project the IR cannot represent is emitted exactly as codegen made it, with
+/// a warning, instead of failing a build that used to succeed. No project in the corpus
+/// reaches that branch; a codegen feature that does would be an IR modelling gap, and the
+/// warning is how it surfaces.
+fn optimize_ir(project: &mut heddle_sb3::Project, passes: heddle_opt::Passes) -> u64 {
+    match heddle_ir::ProjectIr::from_project(project) {
+        Ok(mut ir) => {
+            let stats = heddle_opt::run(&mut ir, passes);
+            *project = ir.to_project();
+            stats.hoisted
+        }
+        Err(errors) => {
+            eprintln!(
+                "heddle: warning: the emitted project is not representable in the IR \
+                 ({} issue(s)); passes skipped",
+                errors.len()
+            );
+            0
+        }
     }
-    stats.hoisted
 }
 
 /// Command `run`: execute a project and report what the VM observed.
@@ -866,7 +874,10 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        let hoisted = hoist_ir(&mut optimised.sb3.project);
+        let hoisted = optimize_ir(
+            &mut optimised.sb3.project,
+            heddle_opt::Passes { hoist: true },
+        );
         let optimised_blocks: usize = optimised
             .sb3
             .project
@@ -1394,10 +1405,52 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        BenchRow, TestSpec, bench_json, interpret_tests, json_string, run_steps, select_tests,
+        BenchRow, TestSpec, bench_json, interpret_tests, json_string, optimize_ir, run_steps,
+        select_tests,
     };
+    use heddle_codegen::{Options, compile_with};
+    use heddle_hir::{Source as HirSource, analyze};
     use heddle_vmt::{TargetTrace, Trace};
     use std::collections::BTreeMap;
+
+    /// Compiles one inline module the way `build` does, stopping before the IR pipeline.
+    fn compiled(text: &str) -> heddle_sb3::Project {
+        let sources = [HirSource {
+            path: "inline.hd",
+            text,
+        }];
+        let analysis = analyze(&sources);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        let parses = [heddle_syntax::parse(text)];
+        let output = compile_with(
+            &analysis.project,
+            &parses,
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        output.sb3.project
+    }
+
+    #[test]
+    fn a_plain_build_round_trips_through_the_ir_unchanged() {
+        // `build` converts every project to the IR even when no pass is enabled. That
+        // conversion has to be an identity, or enabling no optimisation would still change
+        // the program.
+        let mut project = compiled(
+            "sprite Cat {\n    var total: f64 = 0\n\n    when flag {\n        total = 1.0\n    }\n}",
+        );
+        let before = project.clone();
+        assert_eq!(optimize_ir(&mut project, heddle_opt::Passes::default()), 0);
+        assert_eq!(project, before, "the empty pipeline changed the build");
+    }
 
     fn stage(run: &[&str], failed: &[&str]) -> Trace {
         let mut lists = BTreeMap::new();

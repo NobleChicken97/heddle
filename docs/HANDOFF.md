@@ -14,9 +14,10 @@ and what to do next. Keep it short enough to read first and specific enough to a
   struct-of-arrays lists, zero-based list indexing, string joins/letter access,
   value-returning functions, `for` ranges, sensing/motion reporters, and source maps.
 - MIR exists as of this slice: `heddle-ir` reads and writes a whole `project.json` as an
-  id-addressed block graph with typed inputs, fields and script roots (ADR-0006). It is
-  not wired into `heddle build` yet; `to_project` is total and exact, so a pass can run
-  between an `Sb3` read and a write.
+  id-addressed block graph with typed inputs, fields and script roots (ADR-0006). Every
+  build converts through it (`Sb3 -> ProjectIr -> passes -> Sb3`), so it is the
+  representation the compiler optimises, not a detour taken by one pass (ADR-0010).
+  `to_project` is total and exact, so an empty pipeline is an identity.
 - Every generated project has been executed in a real `scratch-vm` via
   `tools/vm-probe/probe.js`, not just inspected.
 - The aggregate project round-trips too: `decompile dist/hello.sb3` → `build` → VM diff,
@@ -44,8 +45,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 210 tests: 42 syntax, 30 hir, 52 codegen (including the 2 IR round-trip), 17 ir,
-  12 opt (plus the cost-table doctest), 21 cli, 17 sb3, 11 vmt, 7 driver.
+- 214 tests: 42 syntax, 30 hir, 52 codegen (including the 2 IR round-trip), 17 ir,
+  15 opt (plus the cost-table doctest), 22 cli, 17 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -58,8 +59,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Pipeline: `.github/workflows/ci.yml` (rustfmt, clippy, test matrix linux/macos/windows
   plus MSRV 1.85, e2e build + determinism + IR round-trip + real VM + `heddle test` (pass
   fixture green, fail fixture non-zero, `--json` parsed and `--filter` proven to cut the
-  run), the hoisting size/speed trade measured by `heddle bench --vm`, decompile round-trip
-  for every example and for the aggregate, rustdoc, weekly schedule).
+  run), the IR build path (`heddle diff` and a VM differential between a plain and a
+  pass-enabled build), the hoisting size/speed trade measured by `heddle bench --vm`,
+  decompile round-trip for every example and for the aggregate, rustdoc, weekly schedule).
 - Release: `.github/workflows/release.yml` on `v*` tags.
 - First run [49005316721](https://github.com/NobleChicken97/heddle/actions/runs/49005316721)
   was 7/8 green: every job passed except `test (ubuntu-latest, 1.85)`.
@@ -77,6 +79,22 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **The IR is the build path.** `heddle build` used to hand codegen's `Sb3` straight to the
+  writer, and the hoisting pass converted to `ProjectIr` and back only when it changed
+  something — so the IR was a detour, and a second pass would have bolted on its own round
+  trip. Now every compile converts `Sb3 -> ProjectIr`, runs the enabled passes, and converts
+  back: `build`, the builds behind `run` and `test`, and `bench`'s optimised side all share
+  one seam. Pass selection lives in `heddle_opt::Passes` and the fixed order in
+  `heddle_opt::run`, so adding a pass is a field and a call, not another conversion. An
+  empty pipeline is an identity, and a unit test asserts that on a real compiled project
+  (`a_plain_build_round_trips_through_the_ir_unchanged`), with three pipeline tests in
+  `heddle-opt` for identity, gating and "nothing to do". A project the IR cannot represent
+  is emitted exactly as codegen made it with a warning, not a failed build; nothing in the
+  corpus reaches that branch. CI diffs a plain build of `examples/hello.hd` against a
+  pass-enabled one (`heddle diff` plus a VM differential): no structural differences, same
+  trace. ADR-0010. The emitter still allocates block ids and the source map — moving
+  emission into the IR is the next slice.
 
 - **The operator cost table is measured, and hoisting is gated by it.** `heddle-opt::cost`
   prices an opcode in units of one `operator_add`, and `heddle bench --calibrate` is how the
@@ -313,9 +331,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Wire the IR toward the emitter.** Codegen still emits `heddle_sb3` values directly. The
-   hoisting pass only needed the `Sb3 -> IR -> Sb3` seam; moving emission into `ProjectIr`
-   proper (so ids and the source map are allocated by the IR) is a separate slice.
+1. **Move emission into the IR.** The build path now converts through `ProjectIr`, but
+   codegen still constructs `heddle_sb3` blocks itself, so block ids (`hash("heddle:{n}")`)
+   and the source map are allocated before the IR exists and a pass cannot introduce a block
+   with a known id or a mapped span. Give `ProjectIr` the id allocator and a source-map side
+   table, let a pass create blocks, and have the emitter read the graph instead of the other
+   way round.
 2. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
@@ -324,9 +345,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Known gaps
 
-- The MIR now exists (`heddle-ir`, ADR-0006) and the hoisting pass runs on it, but emission
-  still happens before it: `heddle build` does not convert through the IR, so a pass is an
-  extra round trip rather than the representation.
+- Emission still happens before the IR: `heddle build` converts `Sb3 -> IR -> Sb3`, so a
+  pass rewrites the graph but cannot allocate a block id or a source map entry, and every
+  build pays one conversion.
 - The cost table is one machine's wall clock (Windows 11, Node 26, median of 5 rounds). It
   ranks opcodes; it does not predict nanoseconds elsewhere. Re-run `heddle bench
   --calibrate` on the machine that matters, and treat a change in the arithmetic/read ratio
