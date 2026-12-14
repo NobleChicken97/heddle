@@ -162,7 +162,6 @@ pub fn compile_with(
         active_file: 0,
         map: BTreeMap::new(),
         counter: 0,
-        seed: "heddle".to_owned(),
         active: 0,
         pending: Vec::new(),
         return_slot: None,
@@ -499,7 +498,6 @@ struct Compiler<'a> {
     active_file: usize,
     map: BTreeMap<Id, SourceRef>,
     counter: u64,
-    seed: String,
     active: usize,
     pending: Vec<Id>,
     return_slot: Option<VarInfo>,
@@ -618,7 +616,7 @@ impl Compiler<'_> {
                 if matches!(var.ty, Ty::List(_)) {
                     continue;
                 }
-                let id = format!("v{}", hash_hex(&format!("{}:{}", target.name, var.name)));
+                let id = heddle_ir::ids::variable_id(&target.name, &var.name);
                 target
                     .variables
                     .insert(id, (var.name.clone(), Value::from(0)));
@@ -727,7 +725,7 @@ impl Compiler<'_> {
                 let Some(ty) = declared_scalar_type(&declaration) else {
                     continue;
                 };
-                let id = format!("v{}", hash_hex(&format!("{target_name}:{name}")));
+                let id = heddle_ir::ids::variable_id(&target_name, &name);
                 variables.insert(name.clone(), Binding::Var(VarInfo { name, id, ty }));
             }
         }
@@ -1133,7 +1131,7 @@ impl Compiler<'_> {
             .targets
             .get(self.active)
             .map_or_else(String::new, |target| target.name.clone());
-        format!("v{}", hash_hex(&format!("{target_name}:{unique}")))
+        heddle_ir::ids::variable_id(&target_name, unique)
     }
 
     fn lookup_binding(&self, name: &str) -> Option<Binding> {
@@ -2878,10 +2876,7 @@ impl Compiler<'_> {
     }
 
     fn local_list_id(&self, unique: &str) -> Id {
-        format!(
-            "l{}",
-            hash_hex(&format!("{}:{}", self.active_name(), unique))
-        )
+        heddle_ir::ids::list_id(&self.active_name(), unique)
     }
 
     fn active_name(&self) -> String {
@@ -2921,7 +2916,7 @@ impl Compiler<'_> {
                 continue;
             };
             let elements = bake_elements(&declaration);
-            let id = format!("l{}", hash_hex(&format!("{}:{name}", self.active_name())));
+            let id = heddle_ir::ids::list_id(&self.active_name(), &name);
             if let Some(target) = self.targets.get_mut(self.active) {
                 target.lists.insert(id.clone(), (name.clone(), elements));
             }
@@ -2960,7 +2955,7 @@ impl Compiler<'_> {
         }
 
         for (name, elem, elements) in scalar_found {
-            let id = format!("l{}", hash_hex(&format!("Stage:{name}")));
+            let id = heddle_ir::ids::list_id("Stage", &name);
             if let Some(stage) = self.targets.first_mut() {
                 stage.lists.insert(id.clone(), (name.clone(), elements));
             }
@@ -2980,8 +2975,8 @@ impl Compiler<'_> {
     /// test can write to them. The names avoid the `__heddle_` temporary prefix on purpose:
     /// the headless trace filters that prefix, and the runner has to read these back.
     fn install_test_harness(&mut self) {
-        let run_id = format!("l{}", hash_hex("Stage:heddle_tests_run"));
-        let failed_id = format!("l{}", hash_hex("Stage:heddle_tests_failed"));
+        let run_id = heddle_ir::ids::list_id("Stage", "heddle_tests_run");
+        let failed_id = heddle_ir::ids::list_id("Stage", "heddle_tests_failed");
         let current_id = self.variable_id("Stage", "heddle_test_current");
         if let Some(stage) = self.targets.first_mut() {
             stage
@@ -3308,7 +3303,7 @@ impl Compiler<'_> {
         let mut packed = Vec::with_capacity(fields.len());
         for (field, ty) in fields {
             let name = format!("{base}.{field}");
-            let id = format!("l{}", hash_hex(&format!("{scope}:{name}")));
+            let id = heddle_ir::ids::list_id(scope, &name);
             let target = if stage {
                 self.targets.first_mut()
             } else {
@@ -3443,14 +3438,14 @@ impl Compiler<'_> {
     }
 
     fn variable_id(&self, target: &str, name: &str) -> Id {
-        format!("v{}", hash_hex(&format!("{target}:{name}")))
+        heddle_ir::ids::variable_id(target, name)
     }
 
     fn broadcast_id(&mut self, name: &str) -> Id {
         if let Some(id) = self.broadcasts.get(name) {
             return id.clone();
         }
-        let id = format!("b{}", hash_hex(name));
+        let id = heddle_ir::ids::broadcast_id(name);
         self.broadcasts.insert(name.to_owned(), id.clone());
         if let Some(stage) = self.targets.first_mut() {
             stage.broadcasts.insert(id.clone(), name.to_owned());
@@ -3460,7 +3455,7 @@ impl Compiler<'_> {
 
     fn push_block(&mut self, block: Block) -> Id {
         self.counter += 1;
-        let id = hash_hex(&format!("{}:{}", self.seed, self.counter));
+        let id = heddle_ir::ids::block_id(self.counter);
         if let Some(target) = self.targets.get_mut(self.active) {
             target.blocks.insert(id.clone(), block);
         }
@@ -3597,7 +3592,7 @@ fn argument_signature(def: &SyntaxNode) -> Vec<ArgSig> {
             let name = direct_ident(&param)?;
             let ty = param_type(&param);
             Some(ArgSig {
-                id: format!("a{}", hash_hex(&format!("{name}:{index}"))),
+                id: format!("a{}", heddle_ir::ids::hash(&format!("{name}:{index}"))),
                 name,
                 ty,
             })
@@ -3731,16 +3726,6 @@ fn unquote(text: &str) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-/// FNV-1a, 64-bit. Deterministic, dependency-free, and good enough for block ids.
-fn hash_hex(input: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in input.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
 }
 
 /// The element type of a `list<T>` declaration, if `node` declares one.

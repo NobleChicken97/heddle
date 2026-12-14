@@ -25,6 +25,8 @@ pub use model::{
 };
 pub use validate::IrDiagnostic;
 
+pub mod ids;
+
 #[cfg(test)]
 mod tests {
     use heddle_sb3::{Block as Sb3Block, Project as Sb3Project, Sb3, Target as Sb3Target};

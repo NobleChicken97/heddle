@@ -16,7 +16,8 @@ and what to do next. Keep it short enough to read first and specific enough to a
 - MIR exists as of this slice: `heddle-ir` reads and writes a whole `project.json` as an
   id-addressed block graph with typed inputs, fields and script roots (ADR-0006). Every
   build converts through it (`Sb3 -> ProjectIr -> passes -> Sb3`), so it is the
-  representation the compiler optimises, not a detour taken by one pass (ADR-0010).
+  representation the compiler optimises, not a detour taken by one pass (ADR-0010), and it
+  owns the id formulas and the allocator a pass uses to create blocks (ADR-0011).
   `to_project` is total and exact, so an empty pipeline is an identity.
 - Every generated project has been executed in a real `scratch-vm` via
   `tools/vm-probe/probe.js`, not just inspected.
@@ -45,8 +46,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 214 tests: 42 syntax, 30 hir, 52 codegen (including the 2 IR round-trip), 17 ir,
-  15 opt (plus the cost-table doctest), 22 cli, 17 sb3, 11 vmt, 7 driver.
+- 221 tests: 42 syntax, 30 hir, 52 codegen (including the 2 IR round-trip), 22 ir,
+  17 opt (plus the cost-table doctest), 22 cli, 17 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -79,6 +80,19 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   action majors to v5 when convenient; the warning is not a failure.
 
 ## What just landed
+
+- **The IR owns the id space.** `heddle-codegen` hashed ids inline and the hoisting pass
+  invented two schemes of its own (`h{n}` blocks, `hoist{n}` variables), so a pass-created
+  block could not be told from an emitted one and a pass could not derive a variable id the
+  way the emitter does. `heddle_ir::ids` now owns every formula — `hash` (FNV-1a, pinned by
+  a golden test), `block_id(counter)` = `hash("heddle:{counter}")`, `variable_id`,
+  `list_id`, `broadcast_id` — and codegen depends on `heddle-ir` and calls them, with its
+  local hash and unused `seed` deleted. The corpus build is byte-identical before and after
+  (SHA-256 `ad7644…88f9` both times), so the refactor changed no output.
+  `ids::IdAllocator` is seeded from the project, so `heddle-opt::hoist` gets the next
+  `heddle:{n}` id that is actually free and names its temporary
+  `variable_id(target, "__heddle_hoist_{n}")`. Both are now indistinguishable from emitted
+  ids, which is what the emission slice needs. ADR-0011.
 
 - **The IR is the build path.** `heddle build` used to hand codegen's `Sb3` straight to the
   writer, and the hoisting pass converted to `ProjectIr` and back only when it changed
@@ -331,12 +345,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Move emission into the IR.** The build path now converts through `ProjectIr`, but
-   codegen still constructs `heddle_sb3` blocks itself, so block ids (`hash("heddle:{n}")`)
-   and the source map are allocated before the IR exists and a pass cannot introduce a block
-   with a known id or a mapped span. Give `ProjectIr` the id allocator and a source-map side
-   table, let a pass create blocks, and have the emitter read the graph instead of the other
-   way round.
+1. **Move emission into the IR.** The build path converts through `ProjectIr` and the IR owns
+   the id space (`ids::IdAllocator`, ADR-0011), but codegen still constructs `heddle_sb3`
+   blocks and records the source map in its own `BTreeMap<Id, SourceRef>`, both before the
+   IR exists. Give `ProjectIr` the source-map side table, have codegen build a graph instead
+   of an `Sb3`, and have the emitter read that graph, so a pass can attach a span to a block
+   it creates and `build` stops paying a conversion.
 2. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
@@ -346,8 +360,8 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ## Known gaps
 
 - Emission still happens before the IR: `heddle build` converts `Sb3 -> IR -> Sb3`, so a
-  pass rewrites the graph but cannot allocate a block id or a source map entry, and every
-  build pays one conversion.
+  pass rewrites the graph and can create blocks with emitter-shaped ids, but it cannot attach
+  a source span to one, and every build pays one conversion.
 - The cost table is one machine's wall clock (Windows 11, Node 26, median of 5 rounds). It
   ranks opcodes; it does not predict nanoseconds elsewhere. Re-run `heddle bench
   --calibrate` on the machine that matters, and treat a change in the arithmetic/read ratio

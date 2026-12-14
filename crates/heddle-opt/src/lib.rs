@@ -17,7 +17,7 @@ pub mod cost;
 
 use std::collections::BTreeSet;
 
-use heddle_ir::{Block, Field, Id, ProjectIr, TargetIr, ValueRef};
+use heddle_ir::{Block, Field, Id, ProjectIr, TargetIr, ValueRef, ids::IdAllocator};
 
 /// What a pass changed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -61,8 +61,11 @@ pub fn run(project: &mut ProjectIr, passes: Passes) -> PassStats {
 /// Hoists loop-invariant arithmetic in every target.
 pub fn hoist(project: &mut ProjectIr) -> HoistStats {
     let mut stats = HoistStats::default();
+    // Seeded from the whole project before any target is borrowed mutably, so an id the pass
+    // allocates can never collide with one the emitter made in another target.
+    let mut ids = IdAllocator::for_project(project);
     for target in &mut project.targets {
-        stats.hoisted += hoist_target(target);
+        stats.hoisted += hoist_target(target, &mut ids);
     }
     stats
 }
@@ -88,7 +91,7 @@ const OPAQUE: [&str; 8] = [
     "procedures_call",
 ];
 
-fn hoist_target(target: &mut TargetIr) -> u64 {
+fn hoist_target(target: &mut TargetIr, ids: &mut IdAllocator) -> u64 {
     let loops: Vec<Id> = target
         .blocks
         .iter()
@@ -127,11 +130,10 @@ fn hoist_target(target: &mut TargetIr) -> u64 {
             // Recompute reachability: a hoisted expression moves out of the body, and must
             // not be found again on the next round.
             let current = reachable_blocks(target, &body);
-            let Some((candidate, signature)) = first_candidate(target, &current, &assigned, trips)
-            else {
+            let Some(candidate) = first_candidate(target, &current, &assigned, trips) else {
                 break;
             };
-            if !hoist_one(target, &loop_id, &candidate, &signature) {
+            if !hoist_one(target, &loop_id, &candidate, ids) {
                 break;
             }
             count += 1;
@@ -216,7 +218,7 @@ fn first_candidate(
     reachable: &BTreeSet<Id>,
     assigned: &BTreeSet<Id>,
     trips: Option<u64>,
-) -> Option<(Id, String)> {
+) -> Option<Id> {
     for id in reachable {
         let Some(block) = target.blocks.get(id) else {
             continue;
@@ -245,19 +247,19 @@ fn first_candidate(
         if !cost::hoisting_pays(target, id, trips) {
             continue;
         }
-        let signature = format!("{}:{:?}", block.opcode, block.inputs);
-        return Some((id.clone(), signature));
+        return Some(id.clone());
     }
     None
 }
 
-fn hoist_one(target: &mut TargetIr, loop_id: &str, candidate: &str, signature: &str) -> bool {
+fn hoist_one(target: &mut TargetIr, loop_id: &str, candidate: &str, ids: &mut IdAllocator) -> bool {
     let Some(predecessor) = predecessor_of(target, loop_id) else {
         // A root loop has no stack position in front of it to insert a store into.
         return false;
     };
 
-    let (variable_id, variable_name) = fresh_variable(target);
+    let variable_name = fresh_name(target);
+    let variable_id = heddle_ir::ids::variable_id(&target.name, &variable_name);
     target.variables.insert(
         variable_id.clone(),
         heddle_ir::Variable {
@@ -266,7 +268,7 @@ fn hoist_one(target: &mut TargetIr, loop_id: &str, candidate: &str, signature: &
         },
     );
 
-    let store_id = fresh_block_id(target, signature);
+    let store_id = ids.block();
     let mut store = Block::new("data_setvariableto");
     store.fields.insert(
         "VARIABLE".to_owned(),
@@ -299,7 +301,14 @@ fn hoist_one(target: &mut TargetIr, loop_id: &str, candidate: &str, signature: &
         loop_block.parent = Some(store_id.clone());
     }
 
-    replace_uses(target, candidate, &store_id, &variable_id, &variable_name);
+    replace_uses(
+        target,
+        candidate,
+        &store_id,
+        &variable_id,
+        &variable_name,
+        ids,
+    );
     true
 }
 
@@ -352,6 +361,7 @@ fn replace_uses(
     store: &str,
     variable_id: &str,
     variable_name: &str,
+    ids: &mut IdAllocator,
 ) {
     let users: Vec<Id> = target
         .blocks
@@ -368,7 +378,7 @@ fn replace_uses(
         .collect();
 
     for user in users {
-        let read_id = fresh_block_id(target, "read");
+        let read_id = ids.block();
         let mut read = Block::new("data_variable");
         read.fields.insert(
             "VARIABLE".to_owned(),
@@ -390,29 +400,20 @@ fn replace_uses(
     }
 }
 
-fn fresh_variable(target: &TargetIr) -> (Id, String) {
+/// The first `__heddle_hoist_{n}` name this target does not already declare.
+///
+/// Only the name is chosen here; the id comes from [`heddle_ir::ids::variable_id`], the same
+/// formula the emitter uses for every variable.
+fn fresh_name(target: &TargetIr) -> String {
     let mut index = 0_u64;
     loop {
-        let id = format!("hoist{index}");
         let name = format!("__heddle_hoist_{index}");
-        let taken = target.variables.contains_key(&id)
-            || target
-                .variables
-                .values()
-                .any(|variable| variable.name == name);
+        let taken = target
+            .variables
+            .values()
+            .any(|variable| variable.name == name);
         if !taken {
-            return (id, name);
-        }
-        index += 1;
-    }
-}
-
-fn fresh_block_id(target: &TargetIr, _hint: &str) -> Id {
-    let mut index = 0_u64;
-    loop {
-        let id = format!("h{index}");
-        if !target.blocks.contains_key(&id) {
-            return id;
+            return name;
         }
         index += 1;
     }
@@ -423,6 +424,7 @@ mod tests {
     use heddle_ir::ProjectIr;
     use heddle_sb3::{Block, Project, Target};
     use serde_json::{Value as Json, json};
+    use std::collections::BTreeSet;
 
     use super::{PassStats, Passes, hoist, run};
 
@@ -581,6 +583,44 @@ mod tests {
                 .any(|block| block.opcode == "operator_multiply"),
             "the multiply must stay"
         );
+    }
+
+    #[test]
+    fn the_hoisted_temporary_is_named_and_identified_like_a_declared_variable() {
+        let (ir, _) = hoisted_project(false, 12);
+        let target = &ir.targets[1];
+        let (id, _) = target
+            .variables
+            .iter()
+            .find(|(_, variable)| variable.name == "__heddle_hoist_0")
+            .expect("the temporary is declared");
+        assert_eq!(
+            *id,
+            heddle_ir::ids::variable_id("Cat", "__heddle_hoist_0"),
+            "a pass-created variable uses the emitter's id formula"
+        );
+    }
+
+    #[test]
+    fn the_pass_allocates_block_ids_from_the_emitter_space() {
+        let mut ir = ProjectIr::from_project(&project(false, 12)).expect("valid project");
+        let before: BTreeSet<String> = ir.targets[1].blocks.keys().cloned().collect();
+
+        assert_eq!(hoist(&mut ir).hoisted, 1);
+
+        let added: Vec<String> = ir.targets[1]
+            .blocks
+            .keys()
+            .filter(|id| !before.contains(*id))
+            .cloned()
+            .collect();
+        assert_eq!(added.len(), 2, "one store and one read");
+        for id in added {
+            assert!(
+                (1..=64).any(|counter| heddle_ir::ids::block_id(counter) == id),
+                "`{id}` is not a block id"
+            );
+        }
     }
 
     #[test]
