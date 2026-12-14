@@ -75,9 +75,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49304256688](https://github.com/NobleChicken97/heddle/actions/runs/49304256688)
-  on `a3c7f26`, 8/8, including MSRV 1.85 and the new e2e step
-  `the IR is the build path`.
+- Latest green run: [49308385814](https://github.com/NobleChicken97/heddle/actions/runs/49308385814)
+  on `8710eaf`, 8/8, including MSRV 1.85 and the new e2e step
+  `the source map names blocks the project has`.
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
@@ -356,11 +356,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ## Next slice
 
 1. **Move emission into the IR, steps 2 and 3** (step 1, the side table, is done above).
-   Step 2: have the emitter read the graph instead of writing an `Sb3`, so the CLI stops
-   converting `output.sb3` and serialises the IR directly. Step 3: have codegen build a
-   `ProjectIr` rather than an `Sb3` + parallel map, so `build` stops paying a conversion at
-   all. Each step must keep the gate green and the emitted bytes identical (the determinism
-   job is the proof); after step 3 the only `Sb3` in the path is the writer's.
+   Steps 2 and 3 collapse into one refactor: the emitter cannot read a graph it has not
+   built, so codegen must construct `ProjectIr` blocks instead of `heddle_sb3` ones and the
+   emitter's `input::*` helpers must produce `ValueRef`/`Field` rather than JSON. That is
+   one edit of a 5.1k-line file; a partial adoption would leave two block representations
+   inside codegen, and the win is the round trip that disappears. Do it with the
+   determinism job as the proof: `hello.sb3` and its map must hash identically to `8710eaf`
+   before and after (that comparison is how step 1 landed). Then only the zip writer sees an
+   `Sb3`.
 2. The name in `heddle_test_current` is exact for a synchronous test (the documented
    requirement) and can mislabel a failure if a test yields before asserting. Making that
    impossible needs a per-call name argument rather than a global; only worth it if
