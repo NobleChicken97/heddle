@@ -1,5 +1,3 @@
-module app
-
 struct Span {
     lo: f64
     hi: f64
