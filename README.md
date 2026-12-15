@@ -125,8 +125,11 @@ and every build is byte-for-byte reproducible.
 > variable or list fails the build, and `heddle bench` measures the same manifest-aware
 > build. The `heddle-lsp` binary is a minimal stdio language server: Content-Length framed
 > JSON-RPC with `initialize`/`initialized`/`shutdown`/`exit` and
-> `textDocument/publishDiagnostics` on open and change (parse diagnostics from
-> `heddle-driver`; no completions, hover or symbols yet).
+> `textDocument/publishDiagnostics` on open and change; diagnostics run the whole-project
+> `heddle-driver` analysis over the workspace root from `initialize`
+> (`rootUri`/`workspaceFolders`), overlaying unsaved buffers, so module, import and type
+> errors are reported (single-file parse diagnostics without a root; no completions, hover
+> or symbols yet).
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why

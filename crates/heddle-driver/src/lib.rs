@@ -6,10 +6,12 @@
 
 pub mod line_index;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use heddle_hir::{Analysis, Source as HirSource, analyze};
 use heddle_syntax::{SyntaxError, format, parse};
 
 pub use line_index::LineIndex;
@@ -95,6 +97,81 @@ pub fn check_text(path: impl AsRef<Path>, text: &str) -> Vec<Diagnostic> {
     diagnostics(path.as_ref(), text)
 }
 
+/// Runs whole-project HIR analysis over already-loaded source files.
+#[must_use]
+pub fn analyze_files(files: &[SourceFile]) -> Analysis {
+    let sources: Vec<HirSource<'_>> = files
+        .iter()
+        .map(|file| HirSource {
+            path: file.path.to_str().unwrap_or(""),
+            text: &file.text,
+        })
+        .collect();
+    analyze(&sources)
+}
+
+/// Turns an analysis's diagnostics into file-attached diagnostics, in source order.
+#[must_use]
+pub fn diagnostics_from_analysis(files: &[SourceFile], analysis: &Analysis) -> Vec<Diagnostic> {
+    analysis
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| {
+            let file = files.get(diagnostic.file)?;
+            Some(Diagnostic {
+                path: file.path.clone(),
+                span: diagnostic.span,
+                message: diagnostic.message.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Parses and checks every `.hd` file under `root` as one project, returning
+/// diagnostics in file and source order.
+///
+/// # Errors
+///
+/// Returns the first I/O error encountered while walking or reading files.
+pub fn check_workspace(root: impl AsRef<Path>) -> io::Result<Vec<Diagnostic>> {
+    check_workspace_with(root, &BTreeMap::new())
+}
+
+/// Like [`check_workspace`], but uses `overrides` (keyed by path) instead of the
+/// contents on disk for matching files, so unsaved editor buffers participate in
+/// the whole-project analysis.
+///
+/// # Errors
+///
+/// Returns the first I/O error encountered while walking or reading files.
+pub fn check_workspace_with(
+    root: impl AsRef<Path>,
+    overrides: &BTreeMap<PathBuf, String>,
+) -> io::Result<Vec<Diagnostic>> {
+    let paths = collect_sources(root)?;
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let text = match override_text(&path, overrides) {
+            Some(text) => text.to_owned(),
+            None => fs::read_to_string(&path)?,
+        };
+        files.push(SourceFile { path, text });
+    }
+    let analysis = analyze_files(&files);
+    Ok(diagnostics_from_analysis(&files, &analysis))
+}
+
+fn override_text<'a>(path: &Path, overrides: &'a BTreeMap<PathBuf, String>) -> Option<&'a str> {
+    if let Some(text) = overrides.get(path) {
+        return Some(text);
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    overrides.iter().find_map(|(key, text)| {
+        let key_canonical = fs::canonicalize(key).ok()?;
+        (key_canonical == canonical).then_some(text.as_str())
+    })
+}
+
 /// Formats a file's contents without writing.
 #[must_use]
 pub fn formatted(text: &str) -> String {
@@ -178,5 +255,62 @@ mod tests {
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].path, PathBuf::from("unsaved.hd"));
         assert!(super::check_text("ok.hd", "module ok\nfn f() -> f64 { 1 }\n").is_empty());
+    }
+
+    #[test]
+    fn analyze_files_reports_cross_file_type_errors() {
+        let files = vec![
+            super::SourceFile {
+                path: PathBuf::from("a.hd"),
+                text: "module a\nuse b.{f}\nfn g() -> f64 {\n f(1)\n}\n".to_owned(),
+            },
+            super::SourceFile {
+                path: PathBuf::from("b.hd"),
+                text: "module b\nfn f() {}\n".to_owned(),
+            },
+        ];
+        let analysis = super::analyze_files(&files);
+        let diagnostics = super::diagnostics_from_analysis(&files, &analysis);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.path == std::path::Path::new("a.hd")
+                    && diagnostic.message.contains("takes 0 argument(s), found 1")),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn check_workspace_reports_duplicate_modules() {
+        let dir = std::env::temp_dir().join(format!("heddle-driver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("a.hd"), "module dup\nfn f() {}\n").expect("write");
+        std::fs::write(dir.join("b.hd"), "module dup\nfn g() {}\n").expect("write");
+        let diagnostics = super::check_workspace(&dir).expect("check");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("already declared")),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn check_workspace_with_uses_unsaved_override_text() {
+        use std::collections::BTreeMap;
+
+        let dir =
+            std::env::temp_dir().join(format!("heddle-driver-override-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("a.hd");
+        std::fs::write(&path, "module a\nfn f() {\n let = 1\n}\n").expect("write");
+        assert!(!super::check_workspace(&dir).expect("check").is_empty());
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert(path, "module a\nfn f() {}\n".to_owned());
+        let diagnostics = super::check_workspace_with(&dir, &overrides).expect("check");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 }

@@ -93,6 +93,7 @@ dependencies = [
 name = "heddle-driver"
 version = "0.1.0"
 dependencies = [
+ "heddle-hir",
  "heddle-syntax",
 ]
 

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-use heddle_driver::check_text;
+use heddle_driver::{Diagnostic, check_text, check_workspace_with};
 use serde_json::{Value, json};
 
 use crate::transport::{FrameReader, write_message};
@@ -25,6 +25,7 @@ pub fn serve<R: BufRead, W: Write>(reader: R, writer: W) -> io::Result<i32> {
         reader: FrameReader::new(reader),
         writer,
         documents: BTreeMap::new(),
+        workspace_root: None,
         shutdown: false,
     };
     server.run()
@@ -34,6 +35,7 @@ struct Server<R, W> {
     reader: FrameReader<R>,
     writer: W,
     documents: BTreeMap<String, String>,
+    workspace_root: Option<PathBuf>,
     shutdown: bool,
 }
 
@@ -68,6 +70,18 @@ impl<R: BufRead, W: Write> Server<R, W> {
 
         match (method, id) {
             ("initialize", Some(id)) => {
+                let root = message
+                    .pointer("/params/rootUri")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        message
+                            .pointer("/params/workspaceFolders/0/uri")
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| message.pointer("/params/rootPath").and_then(Value::as_str));
+                if let Some(root) = root {
+                    self.workspace_root = Some(uri_to_path(root));
+                }
                 let result = json!({
                     "capabilities": {
                         "textDocumentSync": 1,
@@ -123,10 +137,32 @@ impl<R: BufRead, W: Write> Server<R, W> {
     }
 
     fn publish_diagnostics(&mut self, uri: &str) -> io::Result<()> {
-        let Some(text) = self.documents.get(uri) else {
-            return Ok(());
+        let diagnostics = {
+            let Some(text) = self.documents.get(uri) else {
+                return Ok(());
+            };
+            let doc_path = uri_to_path(uri);
+            match &self.workspace_root {
+                Some(root) => {
+                    let overrides: BTreeMap<PathBuf, String> = self
+                        .documents
+                        .iter()
+                        .map(|(doc_uri, text)| (uri_to_path(doc_uri), text.clone()))
+                        .collect();
+                    match check_workspace_with(root, &overrides) {
+                        Ok(all) => {
+                            let filtered: Vec<Diagnostic> = all
+                                .into_iter()
+                                .filter(|diagnostic| same_path(&diagnostic.path, &doc_path))
+                                .collect();
+                            lsp_diagnostics(text, &filtered)
+                        }
+                        Err(_) => lsp_diagnostics(text, &check_text(&doc_path, text)),
+                    }
+                }
+                None => lsp_diagnostics(text, &check_text(&doc_path, text)),
+            }
         };
-        let diagnostics = diagnostics_for(uri, text);
         let notification = json!({
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
@@ -160,10 +196,9 @@ impl<R: BufRead, W: Write> Server<R, W> {
     }
 }
 
-/// Runs `heddle-driver` analysis on `text` and returns LSP diagnostics.
-fn diagnostics_for(uri: &str, text: &str) -> Vec<Value> {
-    let path = uri_to_path(uri);
-    check_text(&path, text)
+/// Converts `heddle-driver` diagnostics for a document into LSP diagnostics.
+fn lsp_diagnostics(text: &str, diagnostics: &[Diagnostic]) -> Vec<Value> {
+    diagnostics
         .iter()
         .map(|diagnostic| {
             json!({
@@ -177,6 +212,16 @@ fn diagnostics_for(uri: &str, text: &str) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 /// Converts a byte offset to a zero-based LSP position (`character` in UTF-16 units).
@@ -319,6 +364,57 @@ mod tests {
             .as_array()
             .expect("diagnostics");
         assert!(second.is_empty());
+    }
+
+    fn path_to_uri(path: &std::path::Path) -> String {
+        let rendered = path.to_string_lossy().replace('\\', "/");
+        if rendered.starts_with('/') {
+            format!("file://{rendered}")
+        } else {
+            format!("file:///{rendered}")
+        }
+    }
+
+    #[test]
+    fn workspace_diagnostics_include_cross_file_errors() {
+        let dir = std::env::temp_dir().join(format!("heddle-lsp-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("a.hd"), "module dup\nfn f() {}\n").expect("write");
+        std::fs::write(dir.join("b.hd"), "module dup\nfn g() {}\n").expect("write");
+        let root_uri = path_to_uri(&dir);
+        let uri = path_to_uri(&dir.join("b.hd"));
+
+        let (code, responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": root_uri}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": "module dup\nfn g() {}\n"}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(code, 0);
+        let published = responses
+            .iter()
+            .find(|message| message["method"] == "textDocument/publishDiagnostics")
+            .expect("publishDiagnostics");
+        assert_eq!(published["params"]["uri"], uri);
+        let diagnostics = published["params"]["diagnostics"]
+            .as_array()
+            .expect("diagnostics");
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("already declared"))),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]

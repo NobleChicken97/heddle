@@ -1473,15 +1473,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
         }
     }
 
-    let sources: Vec<HirSource<'_>> = sources_files
-        .iter()
-        .map(|file| HirSource {
-            path: file.path.to_str().unwrap_or(""),
-            text: &file.text,
-        })
-        .collect();
-
-    let analysis = analyze(&sources);
+    let analysis = heddle_driver::analyze_files(&sources_files);
 
     if show_effects && !analysis.project.fns.is_empty() {
         for function in &analysis.project.fns {
@@ -1495,19 +1487,16 @@ fn cmd_check(args: &[String]) -> ExitCode {
         println!();
     }
 
+    let diagnostics = heddle_driver::diagnostics_from_analysis(&sources_files, &analysis);
     let mut errors = 0_usize;
 
-    for diagnostic in &analysis.diagnostics {
-        let Some(file) = sources_files.get(diagnostic.file) else {
-            continue;
-        };
-        let index = LineIndex::new(&file.text);
-        let (line, column) = index.line_col(&file.text, diagnostic.span.start());
-        println!(
-            "{}:{line}:{column}: error: {}",
-            file.path.display(),
-            diagnostic.message
-        );
+    for diagnostic in &diagnostics {
+        let text = sources_files
+            .iter()
+            .find(|file| file.path == diagnostic.path)
+            .map(|file| file.text.as_str())
+            .unwrap_or("");
+        println!("{}", diagnostic.render(text));
         errors += 1;
     }
 
