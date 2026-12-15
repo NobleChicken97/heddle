@@ -25,7 +25,8 @@ and every build is byte-for-byte reproducible.
 > row equality across every field), lists
 > with zero-based indexing, string joins and letter access, value-returning functions,
 > motion/sensing/looks reporters including `size()` (lowered to `looks_size`) and
-> `mouse()` (lowered to `sensing_mousedown`),
+> `mouse()` (lowered to `sensing_mousedown`), sound playback through `play_sound`
+> (lowered to `sound_play` with a sound menu),
 > and a source map beside every build. The emitter also folds constants, applies algebraic
 > identities, removes constant branches, inlines small procedures and drops definitions
 > nothing calls; `heddle bench` reports the block reduction, and `heddle bench --vm` runs
@@ -33,6 +34,7 @@ and every build is byte-for-byte reproducible.
 > time, so a size-versus-speed trade is measured, not assumed. `heddle check --effects` prints
 > each function's inferred effects (`pure / yield / mutate / volatile / spawn`). `heddle
 > decompile` turns an `.sb3` back into Heddle source, including procedures, return values,
+> sound statements and their menus,
 > scalarised struct variables (sprite, global and local, with stage variables emitted as
 > `global` declarations), struct procedure parameters and returns as typed struct
 > signatures with call results rendered as one assignment or dotted field access, scalar

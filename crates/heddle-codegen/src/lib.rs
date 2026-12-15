@@ -2911,6 +2911,15 @@ impl Compiler<'_> {
                 inputs.insert("CLONE_OPTION".to_owned(), as_menu(menu.clone()));
                 "control_create_clone_of"
             }
+            "play_sound" => {
+                let name = args
+                    .first()
+                    .map(|arg| unquote(arg.text().to_string().as_str()))
+                    .unwrap_or_else(|| "pop".to_owned());
+                let menu = self.menu("sound_sounds_menu", "SOUND_MENU", &name);
+                inputs.insert("SOUND_MENU".to_owned(), as_menu(menu.clone()));
+                "sound_play"
+            }
             "add_to" => {
                 let Some(list) = args.first().and_then(|arg| self.list_ref(arg)) else {
                     self.report(file, call, "`add_to` needs a list as its first argument");
@@ -6001,6 +6010,31 @@ mod tests {
             cond,
             Some(&serde_json::json!([2, mouse_id])),
             "mouse() is a boolean reporter used as the condition"
+        );
+    }
+
+    #[test]
+    fn lowers_play_sound_statement() {
+        let out = build("sprite Cat { when flag { play_sound(\"pop\") } }");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let play = blocks
+            .values()
+            .find(|block| block.opcode == "sound_play")
+            .expect("sound_play statement");
+        assert!(
+            play.inputs.contains_key("SOUND_MENU"),
+            "play_sound takes a sound menu"
+        );
+        assert!(
+            blocks.values().any(|block| {
+                block.opcode == "sound_sounds_menu"
+                    && block
+                        .fields
+                        .get("SOUND_MENU")
+                        .is_some_and(|value| value[0] == "pop")
+            }),
+            "the sound menu names the requested sound"
         );
     }
 

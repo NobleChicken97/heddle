@@ -65,8 +65,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 273 tests: 42 syntax, 31 hir, 75 codegen (including the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 27 sb3, 11 vmt, 7 driver, 5 pkg.
+- 275 tests: 42 syntax, 31 hir, 76 codegen (including the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 28 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -124,6 +124,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Codegen: `play_sound()` lowers to `sound_play`.** The unlowered builtin now emits
+  `sound_play` with a `sound_sounds_menu` shadow on `SOUND_MENU`, defaulting to `pop` when no
+  argument is given. The decompiler now resolves `[1, menu]` inputs through their menu block
+  (which also fixes `switch_costume`, `key_pressed` and `touching` reconstruction) and renders
+  `sound_play` / `sound_playuntildone` as `play_sound("...")`. A codegen test pins the block
+  and menu, a decompiler test pins the reverse mapping, and a local build -> decompile ->
+  rebuild VM diff of a sound-and-costume sprite matched. 275 tests.
 - **CI: `mouse()` decompile round trip.** `tests/fixtures/roundtrip/mouse.hd` uses `mouse()`
   in an assignment and a condition; the decompile round-trip CI step builds it, decompiles
   it, greps for `mouse()`, rebuilds it and runs `diff.js --steps 40 --normalise` against the
@@ -631,12 +638,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Codegen: lower `play_sound()` to the `sound_play` statement.** `play_sound(name)` is in
-   `heddle_hir::BUILTINS` and the decompiler already reconstructs `sound_play` /
-   `sound_playuntildone` as `play_sound(...)`, but a build still reports `call to
-   \`play_sound\` is not lowered yet`. Lower it to `sound_play` with a `sound_sounds_menu`
-   shadow on `SOUND_MENU`, pin the block and menu shape in a codegen unit test, and add a
-   decompiler test for the reverse mapping.
+1. **CI: round-trip `play_sound()` through decompile.** Add
+   `tests/fixtures/roundtrip/sound.hd` that calls `play_sound("pop")` alongside
+   `switch_costume`, and extend the decompile round-trip CI step to build, decompile, grep for
+   `play_sound("pop")` and `switch_costume("...")`, rebuild and VM-diff against the original.
+   This also guards the menu-input resolution the sound slice fixed.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

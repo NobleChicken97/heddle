@@ -1179,7 +1179,13 @@ impl Emitter<'_> {
             return "0.0".to_owned();
         };
         match parts.first().and_then(Value::as_u64) {
-            Some(1) => self.primitive(parts.get(1)),
+            Some(1) => {
+                if let Some(id) = parts.get(1).and_then(Value::as_str) {
+                    self.block_expression(id)
+                } else {
+                    self.primitive(parts.get(1))
+                }
+            }
             Some(2 | 3) => parts
                 .get(1)
                 .and_then(Value::as_str)
@@ -1355,6 +1361,10 @@ impl Emitter<'_> {
             "looks_costume" => format!(
                 "\"{}\"",
                 escape(&self.field(&block, "COSTUME").unwrap_or_default())
+            ),
+            "sound_sounds_menu" => format!(
+                "\"{}\"",
+                escape(&self.field(&block, "SOUND_MENU").unwrap_or_default())
             ),
             "sensing_keyoptions" => format!(
                 "\"{}\"",
@@ -4087,6 +4097,41 @@ mod tests {
         assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
         assert!(
             decompiled.source.contains("say(mouse())"),
+            "{}",
+            decompiled.source
+        );
+    }
+
+    #[test]
+    fn decompiles_play_sound_with_its_menu() {
+        let mut sprite = Target::sprite("Cat", 1);
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+
+        let mut play = Block::new("sound_play");
+        play.inputs
+            .insert("SOUND_MENU".to_owned(), json!([1, "menu"]));
+        play.parent = Some("h".to_owned());
+
+        let mut menu = Block::new("sound_sounds_menu");
+        menu.shadow = true;
+        menu.fields.insert("SOUND_MENU".to_owned(), json!(["pop"]));
+
+        hat.next = Some("s".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("s".to_owned(), play);
+        sprite.blocks.insert("menu".to_owned(), menu);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(
+            decompiled.source.contains("play_sound(\"pop\")"),
             "{}",
             decompiled.source
         );
