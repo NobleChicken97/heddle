@@ -1,8 +1,8 @@
 # Session handoff
 
 > **Wrap-up 2026-12-14, 23:30 IST — read this first.**
-> - **Safe state:** `main` at `f488e63`, working tree clean, CI run
->   [49481654868](https://github.com/NobleChicken97/heddle/actions/runs/49481654868) green (8/8).
+> - **Safe state:** `main` at `46c005b`, working tree clean, CI run
+>   [49483526572](https://github.com/NobleChicken97/heddle/actions/runs/49483526572) green (8/8).
 >   257 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped today:** IR-direct emission (the emitter builds `ProjectIr` and owns ids/source
 >   map), struct lowering round 2/3 (nested structs, sprite/global/param/return structs,
@@ -94,8 +94,8 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49481654868](https://github.com/NobleChicken97/heddle/actions/runs/49481654868)
-  on `f488e63` (decompiler reconstructs struct procedure parameters and returns): 8/8,
+- Latest green run: [49483526572](https://github.com/NobleChicken97/heddle/actions/runs/49483526572)
+  on `46c005b` (decompiler infers scalar procedure parameter and return types): 8/8,
   including MSRV 1.85, macOS, Windows and the real-VM e2e job.
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
