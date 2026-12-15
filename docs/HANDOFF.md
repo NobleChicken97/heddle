@@ -1,14 +1,16 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `b2f01a4`, working tree clean, CI run
->   [49500379513](https://github.com/NobleChicken97/heddle/actions/runs/49500379513) green
->   (8/8); 273 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `tests/fixtures/roundtrip/mouse.hd` uses `mouse()` in an
->   assignment and a condition; CI builds, decompiles, greps for `mouse()`, rebuilds and
->   VM-diffs it in the real VM. The HIR effects test pins `mouse()` as volatile. Next slice
->   lowers `play_sound()` to the `sound_play` statement; remaining unlowered builtin call
->   names (`self`, `pos`, `costume`, `keys`, `axis`) stay in Known gaps.
+> - **Safe state:** code state `526966b`, working tree clean, CI run
+>   [49501646189](https://github.com/NobleChicken97/heddle/actions/runs/49501646189) green
+>   (8/8); 275 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `play_sound(name)` lowers to `sound_play` with a
+>   `sound_sounds_menu` shadow; the decompiler resolves `[1, menu]` inputs through their menu
+>   block (fixing `switch_costume`, `key_pressed` and `touching` too) and reconstructs
+>   `play_sound("...")`. Codegen and decompiler tests pin both sides; a local build ->
+>   decompile -> rebuild VM diff matched. Next slice is the `play_sound` CI round trip;
+>   remaining unlowered builtin call names (`self`, `pos`, `costume`, `keys`, `axis`) stay in
+>   Known gaps.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -94,7 +96,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49500379513](https://github.com/NobleChicken97/heddle/actions/runs/49500379513)
+- Latest green run: [49501646189](https://github.com/NobleChicken97/heddle/actions/runs/49501646189)
+  on `526966b` (`play_sound` -> `sound_play` and menu-input decompilation): 8/8, including
+  MSRV 1.85, macOS, Windows and the real-VM e2e job.
+- Earlier green run: [49500379513](https://github.com/NobleChicken97/heddle/actions/runs/49500379513)
   on `b2f01a4` (`mouse()` decompile round trip): 8/8, including MSRV 1.85, macOS, Windows
   and the real-VM e2e job.
 - Earlier green run: [49499395245](https://github.com/NobleChicken97/heddle/actions/runs/49499395245)
