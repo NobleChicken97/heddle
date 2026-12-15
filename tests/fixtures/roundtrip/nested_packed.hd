@@ -21,9 +21,10 @@ sprite Cat {
         clear_list(bodies)
         add_to(bodies, .{ pos: .{ x: 1.0, y: 2.0, ok: true }, mass: 5.0 })
         add_to(bodies, .{ pos: .{ x: 3.0, y: 4.0, ok: false }, mass: 6.0 })
+        add_to(bodies, .{ mass: 7.0, pos: .{ x: 5.0, y: 6.0, ok: true } })
         bodies[0].pos.x = 9.0
         bodies[0].pos.ok = false
-        result = bodies[0].pos.x + bodies[1].pos.y + length(bodies)
+        result = bodies[0].pos.x + bodies[1].pos.y + bodies[2].pos.x + length(bodies)
         if bodies[0].pos.ok {
             result += 100.0
         }

@@ -7087,6 +7087,118 @@ mod tests {
         assert_eq!(names, vec!["bullets.x".to_owned(), "bullets.y".to_owned()]);
     }
 
+    fn append_chain(sb3: &mut heddle_sb3::Sb3) -> Vec<String> {
+        let target = &sb3.project.targets[1];
+        let mut cursor = target
+            .blocks
+            .iter()
+            .find(|(_, block)| block.top_level && block.opcode == "event_whenflagclicked")
+            .map(|(id, _)| id.clone());
+        let mut adds = Vec::new();
+        while let Some(id) = cursor {
+            let Some(block) = target.blocks.get(&id) else {
+                break;
+            };
+            if block.opcode == "data_addtolist" {
+                adds.push(id.clone());
+            }
+            cursor = block.next.clone();
+        }
+        adds
+    }
+
+    #[test]
+    fn decompiled_packed_append_accepts_reordered_columns() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var bullets: list<Vec2> = []\n    when flag {\n        add_to(bullets, .{ x: 1.0, y: 2.0 })\n        add_to(bullets, .{ x: 3.0, y: 4.0 })\n        say(bullets[0].x + length(bullets))\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let mut sb3 = out.sb3();
+        let adds = append_chain(&mut sb3);
+        assert_eq!(adds.len(), 4, "two records of two columns");
+        let target = &mut sb3.project.targets[1];
+        let second = adds[2].clone();
+        let third = adds[3].clone();
+        let lists: Vec<_> = [&second, &third]
+            .iter()
+            .map(|id| {
+                target
+                    .blocks
+                    .get(*id)
+                    .and_then(|block| block.fields.get("LIST"))
+                    .cloned()
+                    .expect("append LIST")
+            })
+            .collect();
+        let items: Vec<_> = [&second, &third]
+            .iter()
+            .map(|id| {
+                target
+                    .blocks
+                    .get(*id)
+                    .and_then(|block| block.inputs.get("ITEM"))
+                    .cloned()
+                    .expect("append ITEM")
+            })
+            .collect();
+        for (id, (list, item)) in [second, third]
+            .into_iter()
+            .zip([(&lists[1], &items[1]), (&lists[0], &items[0])])
+        {
+            let block = target.blocks.get_mut(&id).expect("append block");
+            block.fields.insert("LIST".to_owned(), list.clone());
+            block.inputs.insert("ITEM".to_owned(), item.clone());
+        }
+        let bytes = sb3.to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(
+            source.contains("add_to(bullets, .{ x: 1, y: 2 })"),
+            "{source}"
+        );
+        assert!(
+            source.contains("add_to(bullets, .{ x: 3, y: 4 })"),
+            "{source}"
+        );
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+    }
+
+    #[test]
+    fn decompiled_packed_append_with_a_partial_run_stays_flat() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var bullets: list<Vec2> = []\n    when flag {\n        add_to(bullets, .{ x: 1.0, y: 2.0 })\n        add_to(bullets, .{ x: 3.0, y: 4.0 })\n        say(bullets[0].x + length(bullets))\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let mut sb3 = out.sb3();
+        let adds = append_chain(&mut sb3);
+        assert_eq!(adds.len(), 4, "two records of two columns");
+        let target = &mut sb3.project.targets[1];
+        let previous = adds[2].clone();
+        let removed = adds[3].clone();
+        let after = target
+            .blocks
+            .get(&removed)
+            .and_then(|block| block.next.clone());
+        if let Some(block) = target.blocks.get_mut(&previous) {
+            block.next = after;
+        }
+        target.blocks.remove(&removed);
+        let bytes = sb3.to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(!source.contains("add_to(bullets, ."), "{source}");
+        assert!(source.contains("bullets_x"), "{source}");
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+    }
+
     #[test]
     fn decompiled_struct_variables_reconstruct_types() {
         let src = "struct Vec2 { x: f64  y: f64 }\nstruct Body { pos: Vec2  ok: bool  tag: str }\nglobal hero: Vec2 = .{ x: 1.0, y: 2.0 }\nsprite Cat {\n    var query: Vec2 = .{ x: 3.0, y: 4.0 }\n    var body: Body = .{ pos: .{ x: 5.0, y: 6.0 }, ok: true, tag: \"a\" }\n    when flag {\n        let local: Vec2 = .{ x: 7.0, y: 8.0 }\n        query.x += local.x\n        hero.y = body.pos.x\n        body.ok = false\n        say(query.y + hero.x + body.pos.y + local.y)\n    }\n}\n";

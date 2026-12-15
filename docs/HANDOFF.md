@@ -1,18 +1,15 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `18fdc08`, working tree clean, CI run
->   [49548817476](https://github.com/NobleChicken97/heddle/actions/runs/49548817476) green
->   (8/8); 306 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** decompile reconstructs value-position `if` branches that run
->   statements before their tail as indented blocks (`if c { stmt; tail } else { tail }`),
->   for scalar, struct-variable-assignment, packed `add_to` and struct-call consumers,
->   including nested value-ifs inside those statements and a `;` separator when a
->   parenthesised tail would otherwise continue the last statement. A branch with no tail
->   keeps the whole construct in statement form. Codegen tests cover the reconstructed and
->   no-tail cases; `tests/fixtures/roundtrip/if_expr.hd` adds scalar, else-if and struct
->   statement branches and VM-diffs in CI. Next slice reconstructs packed struct appends
->   whose column order differs from declaration order.
+> - **Safe state:** working tree clean, 308 tests; this slice's feature commit was pushed and
+>   its CI run is recorded under "Latest green run" (the docs commit that records it follows).
+>   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** decompile reconstructs a packed struct append whose column
+>   blocks arrive in any order as one `add_to(base, .{ ... })` literal with values in
+>   declaration order; partial or duplicated runs stay flat. A codegen test covers the
+>   reordered and partial-run cases, and `tests/fixtures/roundtrip/nested_packed.hd` adds a
+>   reordered-field record through a VM diff in CI. Next slice generalises the statement
+>   separator before parenthesised tails to procedure and block tails.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -70,7 +67,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 306 tests: 42 syntax, 34 hir, 100 codegen (98 unit plus the 2 IR round-trip), 27 ir,
+- 308 tests: 42 syntax, 34 hir, 102 codegen (100 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -192,6 +189,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: packed struct appends in any column order reconstruct.** `add_order` now
+  accepts a complete append run whose columns arrive in a different order from the first
+  run (each record still needs every column exactly once, so partial or duplicated runs
+  stay flat), and `fused_add` maps each block's `fields.LIST` to its column and renders the
+  values in declaration order for both plain literals and the packed value-if consumer.
+  Codegen tests cover the reordered and partial-run cases, and
+  `tests/fixtures/roundtrip/nested_packed.hd` adds a reordered-field record through a VM
+  diff in CI (308 tests).
 - **Decompiler: value-position `if` branches with statements reconstruct as blocks.**
   Codegen's `emit_if_value_block` emits ordinary statements into a branch chain before the
   shared temporary stores. `match_value_if_branch` now walks the whole chain, takes the
@@ -850,15 +855,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct packed struct appends in a different column order.**
-   `fused_add` pairs a run of `data_addtolist` blocks with the packed group's columns in
-   declaration order, so a record whose appends arrive in a different order (same complete
-   set of columns, same row) stays as separate column appends. Accept a complete run in any
-   order: map each block's `fields.LIST` to its column, render one
-   `add_to(base, .{ ... })` literal with values in declaration order, and keep partial,
-   duplicated or conflicting runs flat (and the existing codegen-shaped `contains` scan
-   unaffected). Add a codegen decompile test for the reordered case and a partial-run
-   negative case, and extend a packed roundtrip fixture through a VM diff in CI.
+1. **Decompiler: keep a parenthesised tail from continuing the statement before it.**
+   Heddle's parser is newline-insensitive, so a statement ending in an identifier or `)`
+   followed by a line starting with `(` parses as a call on that expression. Value-if
+   branches already insert `;` before such a tail (`terminate_branch_statements`), but
+   procedure and ordinary block tails (`body(..., tail: true)`) still rely on the source
+   form. Extend the separator rule to any tail expression rendered as the last line of a
+   block: when the previous emitted statement could be continued by the tail's first token
+   (`(`, `[`, or an operator), end that statement with `;`, and keep existing output
+   unchanged when it cannot. Add a codegen decompile test whose function tail is
+   parenthesised after an assignment, and a roundtrip fixture/VM diff extension.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

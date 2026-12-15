@@ -371,6 +371,7 @@ jobs:
           grep -q "struct BodiesRow {" dist/rt-nested.hd
           grep -q "struct BodiesPosRow {" dist/rt-nested.hd
           grep -q "pos: BodiesPosRow" dist/rt-nested.hd
+          grep -qF "add_to(bodies, .{ pos: .{ x: 5, y: 6, ok: true }, mass: 7 })" dist/rt-nested.hd
           cargo run -q -p heddle-cli -- build dist/rt-nested.hd --out dist/rt-nested-2.sb3
           node tools/vm-probe/diff.js dist/rt-nested.sb3 dist/rt-nested-2.sb3 --steps 40 --normalise
           # A packed `contains` row scan decompiles back into one contains call (flat,

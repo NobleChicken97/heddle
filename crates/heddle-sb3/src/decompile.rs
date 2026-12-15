@@ -3067,16 +3067,19 @@ impl Emitter<'_> {
             if block.opcode != "data_addtolist" || self.packed_group(&block) != Some(group) {
                 return None;
             }
-            chain.push(block.clone());
             next = block.next.clone();
+            chain.push(block);
         }
-        for (block, column) in chain.iter().zip(&columns) {
-            if field_text(block, "LIST").as_deref() != Some(column.scratch.as_str()) {
-                return None;
-            }
+        // Appends may arrive in any column order; align the run to declaration order.
+        let mut ordered: Vec<&Block> = Vec::with_capacity(width);
+        for column in &columns {
+            let block = chain.iter().find(|block| {
+                field_text(block, "LIST").as_deref() == Some(column.scratch.as_str())
+            })?;
+            ordered.push(block);
         }
         let fields = self.groups[group].fields.clone();
-        let raws: Option<Vec<String>> = chain
+        let raws: Option<Vec<String>> = ordered
             .iter()
             .map(|block| {
                 block
@@ -3098,7 +3101,7 @@ impl Emitter<'_> {
             self.render_packed_value_if_branch(&value_if.branch, &ctx, level)
         } else {
             let mut values = Vec::with_capacity(width);
-            for (index, (block, _column)) in chain.iter().zip(&columns).enumerate() {
+            for (index, block) in ordered.iter().enumerate() {
                 values.push(self.packed_column_item(group, index, block, "ITEM"));
             }
             render_struct_literal(&fields, &columns, &values, &mut Vec::new())
@@ -4814,8 +4817,9 @@ fn collect_struct_defs<'a>(
 
 /// The field order, as Scratch list names, inferred from the appends.
 ///
-/// Returns `None` when the appends do not form complete, consistently ordered runs, so a
-/// group with a partial or reordered append is left flat rather than guessed at.
+/// Every record may append its columns in any order; `fused_add` maps each back by list
+/// name. Returns `None` when the appends do not form complete runs (a partial run or a
+/// record that repeats a column), so that group is left flat rather than guessed at.
 fn add_order(target: &Target, columns: &[(String, String)]) -> Option<Vec<String>> {
     let set: BTreeSet<&str> = columns
         .iter()
@@ -4874,10 +4878,8 @@ fn add_order(target: &Target, columns: &[(String, String)]) -> Option<Vec<String
             if unique.len() != width {
                 return None;
             }
-            match &order {
-                Some(first) if first.as_slice() != chunk => return None,
-                Some(_) => {}
-                None => order = Some(chunk.to_vec()),
+            if order.is_none() {
+                order = Some(chunk.to_vec());
             }
         }
         covered += run.len();

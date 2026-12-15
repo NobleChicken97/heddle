@@ -62,7 +62,9 @@ and every build is byte-for-byte reproducible.
 > statements hidden from declarations, and
 > struct-of-arrays collections
 > (a flat packed `list<Struct>` comes back as a struct, not flattened columns, including
-> one-field struct lists and `bool` fields, nested struct fields become nested struct
+> one-field struct lists and `bool` fields, a complete record whose column appends arrive
+> in another order still rebuilds as one `add_to` literal while partial or duplicated runs
+> stay flat, nested struct fields become nested struct
 > declarations, a packed `contains` row scan comes back as one `contains(base, .{ ... })`
 > call with its scan temporaries hidden when the loop matches codegen's shape — anything
 > else stays the loop — and boolean variables are declared `bool` with `true`/`false`
