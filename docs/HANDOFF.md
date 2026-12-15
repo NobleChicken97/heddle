@@ -1,17 +1,16 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `028e532`, working tree clean, CI run
->   [49497117050](https://github.com/NobleChicken97/heddle/actions/runs/49497117050) green
+> - **Safe state:** code state `b8993c8`, working tree clean, CI run
+>   [49498478398](https://github.com/NobleChicken97/heddle/actions/runs/49498478398) green
 >   (8/8); 271 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `size()` lowers to the Scratch `looks_size` reporter with a
->   numeric shadow and is volatile in HIR; `heddle-sb3` decompiles `looks_size` back to
->   `size()`. A codegen unit test pins the block/input shape, a decompiler unit test checks
->   the round-trip expression, and `tests/fixtures/pass/kit.hd` proves in the real VM that
->   `size()` starts at `100.0` (23 pass-fixture tests, CI count updated); CI also round-trips
->   `tests/fixtures/roundtrip/size.hd` through decompile -> build with a VM diff; remaining
->   unlowered builtin call names (`self`, `pos`, `mouse`, `keys`, `axis`) are recorded in
->   Known gaps.
+> - **Shipped in this slice:** `.github/workflows/ci.yml` and `release.yml` moved to the
+>   Node-24 action majors: `actions/checkout@v7`, `actions/setup-node@v7`,
+>   `actions/upload-artifact@v7`, `softprops/action-gh-release@v3`; `Swatinem/rust-cache@v2`
+>   and `dtolnay/rust-toolchain` were already current. The Node-20 warnings are gone and all
+>   8 jobs stay green. Next slice lowers `mouse()` to `sensing_mousedown`; the remaining
+>   unlowered builtin call names (`self`, `pos`, `mouse`, `keys`, `axis`) stay in Known gaps
+>   until lowered.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -97,7 +96,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49497117050](https://github.com/NobleChicken97/heddle/actions/runs/49497117050)
+- Latest green run: [49498478398](https://github.com/NobleChicken97/heddle/actions/runs/49498478398)
+  on `b8993c8` (Node-24 action majors): 8/8, including MSRV 1.85, macOS, Windows and the
+  real-VM e2e job.
+- Earlier green run: [49497117050](https://github.com/NobleChicken97/heddle/actions/runs/49497117050)
   on `028e532` (`size()` decompile round-trip fixture and CI step): 8/8, including MSRV 1.85,
   macOS, Windows and the real-VM e2e job.
 - Earlier green run: [49496691134](https://github.com/NobleChicken97/heddle/actions/runs/49496691134)
