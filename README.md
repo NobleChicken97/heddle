@@ -33,7 +33,9 @@ and every build is byte-for-byte reproducible.
 > decompile` turns an `.sb3` back into Heddle source, including procedures, return values,
 > scalarised struct variables (sprite, global and local, with stage variables emitted as
 > `global` declarations), struct procedure parameters and returns as typed struct
-> signatures with call results rendered as one assignment or dotted field access, and
+> signatures with call results rendered as one assignment or dotted field access, scalar
+> procedure parameters and returns typed `f64` / `str` / `bool` from `%b`, return-slot
+> writes, text uses and call-site literals, and
 > struct-of-arrays collections
 > (a flat packed `list<Struct>` comes back as a struct, not flattened columns, including
 > one-field struct lists and `bool` fields, nested struct fields become nested struct

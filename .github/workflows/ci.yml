@@ -344,6 +344,9 @@ jobs:
           grep -q "fn shift(v: " dist/rt-struct-fn.hd
           grep -q "f.pos = shift(.{ x: f.pos.x, y: f.pos.y }, 3)" dist/rt-struct-fn.hd
           grep -q "make(4, 5, false).pos.y" dist/rt-struct-fn.hd
+          grep -q "fn label(n: " dist/rt-struct-fn.hd
+          grep -q " -> str {" dist/rt-struct-fn.hd
+          grep -q "fn greet(name: str," dist/rt-struct-fn.hd
           if grep -q '\$ret\|v_x_9' dist/rt-struct-fn.hd; then
             echo "struct function temporaries leaked into decompiled source"
             exit 1

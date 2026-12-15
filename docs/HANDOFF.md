@@ -3,7 +3,7 @@
 > **Wrap-up 2026-12-14, 23:30 IST — read this first.**
 > - **Safe state:** `main` at `f488e63`, working tree clean, CI run
 >   [49481654868](https://github.com/NobleChicken97/heddle/actions/runs/49481654868) green (8/8).
->   256 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+>   257 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped today:** IR-direct emission (the emitter builds `ProjectIr` and owns ids/source
 >   map), struct lowering round 2/3 (nested structs, sprite/global/param/return structs,
 >   packed rows, one-field groups, bool columns), cost-model `bench --vm/--calibrate`, literal
@@ -65,7 +65,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 256 tests: 42 syntax, 31 hir, 72 codegen (including the 2 IR round-trip), 27 ir,
+- 257 tests: 42 syntax, 31 hir, 73 codegen (including the 2 IR round-trip), 27 ir,
   18 opt (including the cost-table doctest), 23 cli, 25 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -102,6 +102,18 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: infer scalar procedure parameter and return types.** Every defined
+  procedure's signature now reconstructs scalar parameter and return types as
+  `f64` / `str` / `bool` instead of hardcoding non-bool scalars to `f64`: proccode `%b`
+  remains authoritative for bool parameters, text evidence comes from text operators
+  (`join`, `letter_at`, `length`), argument reporters used in those operators, return-slot
+  assignments, stored text variables and string inputs at call sites, and string struct
+  fields on parameters and returns follow the same evidence through parameter copies.
+  `let` types on scalar returning calls use the inferred type too. Covered by
+  `decompiled_scalar_function_types_round_trip` and an extended
+  `tests/fixtures/roundtrip/struct_fn.hd` (`fn label(n) -> str`, `fn greet(name: str, ...)
+  -> str`, `struct Tagged { tag: str ... }`, `fn tag_of(t) -> str`) still VM-diffed in CI;
+  257 tests.
 - **Decompiler: reconstruct struct procedure parameters and returns.** Procedures with
   struct parameters or struct returns now rebuild typed signatures from the prototype's
   flattened argument names and `{fn}$ret.<path>` return slots. Struct parameter copies
@@ -517,16 +529,17 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: infer scalar procedure parameter and return types.** Procedure
-   signatures currently take only `%b`/`%s` from the proccode: scalar bool params are
-   `bool` and every other scalar param and every scalar return is `f64`, so a function
-   like `fn label(n: Vec2) -> str { n.tag }` decompiles as `-> f64` and fails to
-   type-check after rebuild; string struct fields on parameters need the same care. Infer
-   scalar parameter and return types (`f64` / `str` / `bool`) from the return-slot
-   assignments and uses (text operations, string literals at call sites, stored text
-   variables), keep the proccode `%b` evidence authoritative, and add a codegen
-   round-trip test plus a `struct_fn` fixture case or new roundtrip fixture VM-diffed in
-   CI.
+1. **Decompiler: hide leftover `__heddle_tmp_` compiler temporaries.** Codegen's
+   `temp_var` leaves target variables named `__heddle_tmp_N` that the decompiler still
+   declares as `var __heddle_tmp_N: ...` even when the statement sequence they belonged to
+   was fused (for example an assignment to a nested struct field such as
+   `f.pos = shift(...)` or a packed delete index); some other tmp assignments may still
+   render as plain statements. Hide them from declarations and either fold their pure
+   copies into the destination expression or render each live temporary as a hidden local
+   (name not matching `__heddle_tmp_`, e.g. `__heddle_val_N`, which the VM diff ignores),
+   keeping evaluation order and side effects identical. Add a check to the struct-function
+   round-trip test/fixture (and CI grep) that decompiled source contains no
+   `__heddle_tmp_` text, plus a VM diff.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

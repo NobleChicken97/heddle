@@ -6291,6 +6291,63 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_scalar_function_types_round_trip() {
+        let src = "struct Pair { tag: str  n: f64  ok: bool }\nsprite Cat {\n    fn label(n: Pair) -> str {\n        n.tag\n    }\n    fn flipped(n: Pair) -> bool {\n        !n.ok\n    }\n    fn greet(name: str, n: Pair) -> str {\n        name + label(n)\n    }\n    var result: f64 = 0.0\n    when flag {\n        let p: Pair = .{ tag: \"ab\", n: 1.0, ok: true }\n        result = length(greet(\"hi\", p)) + length(label(p))\n        if flipped(p) {\n            result += 100.0\n        }\n        say(label(p))\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+
+        assert!(
+            source.contains("fn label(") && source.contains(" -> str {"),
+            "a text return type must be inferred: {source}"
+        );
+        assert!(
+            source.contains("fn flipped(") && source.contains(" -> bool {"),
+            "a bool return type must be inferred: {source}"
+        );
+        assert!(
+            source.contains("fn greet(name: str,"),
+            "a scalar text parameter must be inferred: {source}"
+        );
+        assert!(
+            source.contains("tag: str"),
+            "a string struct parameter field must keep its type: {source}"
+        );
+        assert!(
+            source.contains("let call_") && source.contains("greet("),
+            "a scalar returning call stays a let: {source}"
+        );
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-struct-fn-types.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
     fn decompiled_packed_delete_stays_packed() {
         let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var bullets: list<Vec2> = []\n    when flag {\n        add_to(bullets, .{ x: 1.0, y: 2.0 })\n        add_to(bullets, .{ x: 3.0, y: 4.0 })\n        delete_at(bullets, 0)\n    }\n}\n";
         let out = build(src);

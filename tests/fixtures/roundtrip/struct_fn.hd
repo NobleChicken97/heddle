@@ -12,6 +12,11 @@ struct Flagged {
     ok: bool
 }
 
+struct Tagged {
+    tag: str
+    n: f64
+}
+
 sprite Cat {
     fn make(x: f64, y: f64, ok: bool) -> Flagged {
         .{ pos: .{ x, y }, ok }
@@ -25,13 +30,32 @@ sprite Cat {
         v.x + v.y
     }
 
+    fn label(n: Vec2) -> str {
+        if n.x > 0.0 {
+            return "pos"
+        }
+        return "neg"
+    }
+
+    fn greet(name: str, v: Vec2) -> str {
+        name + "!" + label(v)
+    }
+
+    fn tag_of(t: Tagged) -> str {
+        t.tag
+    }
+
     var result: f64 = 0.0
 
     when flag {
         let f: Flagged = make(1.0, 2.0, true)
         f.pos = shift(f.pos, 3.0)
         result = total(f.pos) + make(4.0, 5.0, false).pos.y
+        let tagged: Tagged = .{ tag: "ab", n: 2.0 }
+        result += length(tag_of(tagged)) + length(greet("hi", f.pos)) + length(label(f.pos))
         say(result)
         say(make(1.0, 1.0, true).pos.x)
+        say(greet("yo", f.pos))
+        say(tag_of(tagged))
     }
 }

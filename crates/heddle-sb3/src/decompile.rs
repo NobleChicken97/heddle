@@ -941,9 +941,24 @@ impl Emitter<'_> {
                     .and_then(|next| self.field(next, "VARIABLE"))
                     .filter(|name| name.starts_with("call$"));
                 if let Some(temp) = temp {
+                    let call_proccode = block
+                        .mutation
+                        .as_ref()
+                        .and_then(|mutation| mutation.get("proccode"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let ret_ty = self
+                        .struct_fns
+                        .iter()
+                        .find(|function| function.proccode == call_proccode)
+                        .and_then(|function| match &function.ret {
+                            Some(FnReturn::Scalar(ty)) => Some(*ty),
+                            _ => None,
+                        })
+                        .unwrap_or("f64");
                     let call = self.call_expression(&block);
                     let name = self.name(&temp);
-                    self.line(&format!("let {name}: f64 = {call}"));
+                    self.line(&format!("let {name}: {ret_ty} = {call}"));
                     cursor = cursor
                         .as_ref()
                         .and_then(|next| self.target.blocks.get(next))
@@ -2124,66 +2139,6 @@ fn detect_struct_fns(target: &Target) -> Vec<StructFn> {
             .unwrap_or_default();
         let specs: Vec<&str> = proccode.split_whitespace().skip(1).collect();
 
-        let ret_prefix = format!("{name}$ret.");
-        let mut ret_columns: Vec<PackedColumn> = Vec::new();
-        for (variable, _) in target.variables.values() {
-            let Some(rest) = variable.strip_prefix(&ret_prefix) else {
-                continue;
-            };
-            if rest.is_empty() || rest.split('.').any(str::is_empty) {
-                continue;
-            }
-            ret_columns.push(PackedColumn {
-                scratch: variable.clone(),
-                path: rest.split('.').map(ident).collect(),
-                ty: variable_type(target, variable),
-            });
-        }
-        ret_columns.sort_by(|left, right| left.path.cmp(&right.path));
-        let mut ret_error = false;
-        let mut seen_ret: BTreeSet<Vec<String>> = BTreeSet::new();
-        for column in &ret_columns {
-            if !seen_ret.insert(column.path.clone()) {
-                ret_error = true;
-            }
-        }
-        let ret_struct = if ret_columns.is_empty() || ret_error {
-            None
-        } else {
-            struct_shape(&ret_columns).map(|fields| FnReturn::Struct {
-                ident: String::new(),
-                fields,
-                leaves: ret_columns
-                    .iter()
-                    .map(|column| FnLeaf {
-                        scratch: column.scratch.clone(),
-                        path: column.path.clone(),
-                        ty: column.ty,
-                    })
-                    .collect(),
-            })
-        };
-        let has_struct_ret = ret_struct.is_some();
-        let has_struct_param = argumentnames.iter().any(|name| name.contains('.'));
-        if !has_struct_ret && !has_struct_param {
-            continue;
-        }
-        if !ret_columns.is_empty() && !has_struct_ret {
-            continue; // return-slot leaves do not form a valid struct: leave flat
-        }
-        let has_scalar_ret = ret_struct.is_none()
-            && target
-                .variables
-                .values()
-                .any(|(variable, _)| variable == &format!("{name}$ret"));
-        let ret = if let Some(ret) = ret_struct {
-            Some(ret)
-        } else if has_scalar_ret && has_struct_param {
-            Some(FnReturn::Scalar("f64"))
-        } else {
-            None
-        };
-
         let mut params: Vec<FnParam> = Vec::new();
         let mut param_error = false;
         let mut index = 0;
@@ -2248,9 +2203,16 @@ fn detect_struct_fns(target: &Target) -> Vec<StructFn> {
                     param_error = true;
                     break;
                 }
+                let ty = fn_scalar_param_type(
+                    target,
+                    raw,
+                    is_bool,
+                    &proccode,
+                    argumentids.get(index).map(String::as_str),
+                );
                 params.push(FnParam {
                     name: raw.clone(),
-                    ty: FnParamTy::Scalar(if is_bool { "bool" } else { "f64" }),
+                    ty: FnParamTy::Scalar(ty),
                 });
                 index += 1;
             }
@@ -2258,6 +2220,67 @@ fn detect_struct_fns(target: &Target) -> Vec<StructFn> {
         if param_error {
             continue;
         }
+
+        let known_text = known_param_text(target, &params);
+        let ret_prefix = format!("{name}$ret.");
+        let mut ret_columns: Vec<PackedColumn> = Vec::new();
+        for (variable, _) in target.variables.values() {
+            let Some(rest) = variable.strip_prefix(&ret_prefix) else {
+                continue;
+            };
+            if rest.is_empty() || rest.split('.').any(str::is_empty) {
+                continue;
+            }
+            ret_columns.push(PackedColumn {
+                scratch: variable.clone(),
+                path: rest.split('.').map(ident).collect(),
+                ty: return_slot_type(target, variable, &known_text),
+            });
+        }
+        ret_columns.sort_by(|left, right| left.path.cmp(&right.path));
+        let mut ret_error = false;
+        let mut seen_ret: BTreeSet<Vec<String>> = BTreeSet::new();
+        for column in &ret_columns {
+            if !seen_ret.insert(column.path.clone()) {
+                ret_error = true;
+            }
+        }
+        let ret_struct = if ret_columns.is_empty() || ret_error {
+            None
+        } else {
+            struct_shape(&ret_columns).map(|fields| FnReturn::Struct {
+                ident: String::new(),
+                fields,
+                leaves: ret_columns
+                    .iter()
+                    .map(|column| FnLeaf {
+                        scratch: column.scratch.clone(),
+                        path: column.path.clone(),
+                        ty: column.ty,
+                    })
+                    .collect(),
+            })
+        };
+        if !ret_columns.is_empty() && ret_struct.is_none() {
+            continue; // return-slot leaves do not form a valid struct: leave flat
+        }
+        let has_scalar_ret = ret_struct.is_none()
+            && target
+                .variables
+                .values()
+                .any(|(variable, _)| variable == &format!("{name}$ret"));
+        let ret = if let Some(ret) = ret_struct {
+            Some(ret)
+        } else if has_scalar_ret {
+            let ret_var = format!("{name}$ret");
+            Some(FnReturn::Scalar(return_slot_type(
+                target,
+                &ret_var,
+                &known_text,
+            )))
+        } else {
+            None
+        };
         fns.push(StructFn {
             name,
             proccode,
@@ -2280,31 +2303,95 @@ fn fn_param_type(
     if is_bool {
         return "bool";
     }
-    if variable_type(target, name) == "str" || variable_used_as_text(target, name) {
+    if variable_type(target, name) == "str"
+        || variable_used_as_text(target, name)
+        || variable_text_evidence(target, name, &BTreeSet::new(), 4)
+    {
         return "str";
     }
-    if let Some(arg_id) = arg_id {
-        for block in target.blocks.values() {
-            if block.opcode != "procedures_call" {
-                continue;
-            }
-            if block
+    if arg_id.is_some_and(|arg_id| call_input_is_text(target, proccode, arg_id)) {
+        return "str";
+    }
+    "f64"
+}
+
+fn fn_scalar_param_type(
+    target: &Target,
+    name: &str,
+    is_bool: bool,
+    proccode: &str,
+    arg_id: Option<&str>,
+) -> &'static str {
+    if is_bool {
+        return "bool";
+    }
+    if variable_type(target, name) == "str"
+        || variable_used_as_text(target, name)
+        || argument_reporter_used_as_text(target, name)
+        || variable_text_evidence(target, name, &BTreeSet::new(), 4)
+    {
+        return "str";
+    }
+    if arg_id.is_some_and(|arg_id| call_input_is_text(target, proccode, arg_id)) {
+        return "str";
+    }
+    "f64"
+}
+
+/// Whether any call to `proccode` passes a text expression for `arg_id`.
+fn call_input_is_text(target: &Target, proccode: &str, arg_id: &str) -> bool {
+    target.blocks.values().any(|block| {
+        block.opcode == "procedures_call"
+            && block
                 .mutation
                 .as_ref()
                 .and_then(|mutation| mutation.get("proccode"))
                 .and_then(Value::as_str)
-                != Some(proccode)
-            {
-                continue;
-            }
-            if block
+                == Some(proccode)
+            && block
                 .inputs
                 .get(arg_id)
-                .is_some_and(|value| value_is_text(target, value, 3))
-            {
-                return "str";
+                .is_some_and(|value| value_is_text_known(target, value, &BTreeSet::new(), 4))
+    })
+}
+
+/// The text-typed names visible in a procedure from its inferred parameters.
+fn known_param_text(target: &Target, params: &[FnParam]) -> BTreeSet<String> {
+    let mut known = BTreeSet::new();
+    for param in params {
+        match &param.ty {
+            FnParamTy::Scalar(ty) if *ty == "str" => {
+                known.insert(param.name.clone());
             }
+            FnParamTy::Struct { leaves, .. } => {
+                for leaf in leaves.iter().filter(|leaf| leaf.ty == "str") {
+                    known.insert(leaf.scratch.clone());
+                    for (variable, _) in target.variables.values() {
+                        if variable == &leaf.scratch
+                            || variable
+                                .strip_prefix(&leaf.scratch)
+                                .is_some_and(|rest| rest.starts_with('$'))
+                        {
+                            known.insert(variable.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
+    }
+    known
+}
+
+fn return_slot_type(target: &Target, name: &str, known_text: &BTreeSet<String>) -> &'static str {
+    if variable_is_boolean(target, name, 4) {
+        return "bool";
+    }
+    if variable_is_text(target, name)
+        || variable_used_as_text(target, name)
+        || variable_text_evidence(target, name, known_text, 4)
+    {
+        return "str";
     }
     "f64"
 }
@@ -2330,6 +2417,100 @@ fn variable_used_as_text(target: &Target, name: &str) -> bool {
         }
     }
     false
+}
+
+fn argument_reporter_used_as_text(target: &Target, name: &str) -> bool {
+    for block in target.blocks.values() {
+        let inputs: &[&str] = match block.opcode.as_str() {
+            "operator_join" => &["STRING1", "STRING2"],
+            "operator_letter_of" | "operator_length" => &["STRING"],
+            _ => continue,
+        };
+        for input in inputs {
+            let Some(id) = block.inputs.get(*input).and_then(block_ref_id) else {
+                continue;
+            };
+            if let Some(read) = target.blocks.get(id) {
+                if read.opcode == "argument_reporter_string_number"
+                    && field_text(read, "VALUE").as_deref() == Some(name)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn value_is_text_known(
+    target: &Target,
+    value: &Value,
+    known_text: &BTreeSet<String>,
+    depth: usize,
+) -> bool {
+    if is_text_input(value) {
+        return true;
+    }
+    block_ref_id(value).is_some_and(|id| block_is_text_known(target, id, known_text, depth))
+}
+
+fn block_is_text_known(
+    target: &Target,
+    id: &str,
+    known_text: &BTreeSet<String>,
+    depth: usize,
+) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(block) = target.blocks.get(id) else {
+        return false;
+    };
+    match block.opcode.as_str() {
+        "text" | "operator_join" | "operator_letter_of" | "sensing_answer"
+        | "looks_costumename" => true,
+        "data_variable" => {
+            let name = field_text(block, "VARIABLE").unwrap_or_default();
+            variable_text_evidence(target, &name, known_text, depth - 1)
+        }
+        "argument_reporter_string_number" => {
+            let name = field_text(block, "VALUE").unwrap_or_default();
+            known_text.contains(&name)
+        }
+        _ => false,
+    }
+}
+
+fn variable_text_evidence(
+    target: &Target,
+    name: &str,
+    known_text: &BTreeSet<String>,
+    depth: usize,
+) -> bool {
+    if known_text.contains(name) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    if variable_used_as_text(target, name) {
+        return true;
+    }
+    if target
+        .variables
+        .values()
+        .any(|(variable, value)| variable == name && !numeric(value))
+    {
+        return true;
+    }
+    target.blocks.values().any(|block| {
+        block.opcode == "data_setvariableto"
+            && field_text(block, "VARIABLE").as_deref() == Some(name)
+            && block
+                .inputs
+                .get("VALUE")
+                .is_some_and(|value| value_is_text_known(target, value, known_text, depth - 1))
+    })
 }
 
 fn assign_struct_fn_names(
