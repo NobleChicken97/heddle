@@ -1,9 +1,9 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** working tree clean, 312 tests; this slice's feature commit was pushed and
->   its CI run is recorded under "Latest green run" (the docs commit that records it follows).
->   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `40fa3e1`, working tree clean, CI run
+>   [49559798742](https://github.com/NobleChicken97/heddle/actions/runs/49559798742) green
+>   (8/8); 312 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** decompile reconstructs codegen's composed `!=`, `<=` and `>=`
 >   comparisons back to operators while leaving an `operator_not` around any other reporter
 >   as `!(...)`. A codegen test covers all three and a negated boolean read, and
@@ -96,7 +96,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49557000735](https://github.com/NobleChicken97/heddle/actions/runs/49557000735)
+- Latest green run: [49559798742](https://github.com/NobleChicken97/heddle/actions/runs/49559798742)
+  on `40fa3e1` (composed comparison decompile, fixture renamed to `comparisons.hd`): 8/8,
+  including MSRV 1.85, macOS, Windows and the real-VM e2e job. The feature commit `2578927`'s
+  run [49558524995](https://github.com/NobleChicken97/heddle/actions/runs/49558524995)
+  failed `check std examples tests/fixtures` because `tests/fixtures/roundtrip/compare.hd`
+  collided with `examples/compare.hd` (`module compare is already declared`); `1def2ca`
+  renamed it but its run
+  [49559459978](https://github.com/NobleChicken97/heddle/actions/runs/49559459978) still
+  failed because the CI/docs path updates were not staged, fixed in `40fa3e1`.
+- Earlier green run: [49557000735](https://github.com/NobleChicken97/heddle/actions/runs/49557000735)
   on `958d4c6` (scalar call temporaries inline decompile): 8/8, including MSRV 1.85,
   macOS, Windows and the real-VM e2e job.
 - Earlier green run: [49553867330](https://github.com/NobleChicken97/heddle/actions/runs/49553867330)
