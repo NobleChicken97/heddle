@@ -3785,6 +3785,7 @@ impl Compiler<'_> {
             "x" => self.reporter("motion_xposition"),
             "y" => self.reporter("motion_yposition"),
             "direction" => self.reporter("motion_direction"),
+            "size" => self.reporter("looks_size"),
             "mouse_x" => self.reporter("sensing_mousex"),
             "mouse_y" => self.reporter("sensing_mousey"),
             "timer" => self.reporter("sensing_timer"),
@@ -5952,6 +5953,26 @@ mod tests {
                 .variables
                 .values()
                 .any(|(name, _)| name == "i")
+        );
+    }
+
+    #[test]
+    fn lowers_size_reporter() {
+        let out = build("sprite Cat { when flag { if size() < 50.0 { set_x(0.0) } } }");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let (size_id, _) = blocks
+            .iter()
+            .find(|(_, block)| block.opcode == "looks_size")
+            .expect("looks_size reporter");
+        let compare = blocks
+            .values()
+            .find(|block| block.opcode == "operator_lt")
+            .expect("operator_lt");
+        assert_eq!(
+            compare.inputs.get("OPERAND1"),
+            Some(&serde_json::json!([3, size_id, [4, "0"]])),
+            "size() is a numeric-shadowed reporter"
         );
     }
 

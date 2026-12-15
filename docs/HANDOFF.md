@@ -1,19 +1,15 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `0a5db09`, working tree clean, CI run
->   [49493610599](https://github.com/NobleChicken97/heddle/actions/runs/49493610599) green (8/8);
->   this handoff edit only changes docs. 269 tests. Quick check: `cargo test --workspace`; the
->   full gate is `AGENTS.md` §4. (Feature commit `c441836`; `0a5db09` formats the new fixture
->   source for CI.)
-> - **Shipped in this slice:** `heddle.json` also accepts `private_lists` in the same
->   `{"<target>": ["<name>", ...]}` shape; `heddle-opt::PrivateLists` carries the marks and
->   `prune_private_lists` drops only marked-private lists no block, reporter literal or
->   monitor references; unmarked or referenced lists survive, a build with no manifest is
->   unchanged; `PassStats`/`heddle build`/`heddle bench` report list pruning in the total
->   `pruned`; unknown list marks fail the build with `manifest marks unknown list
->   `Target.name``; the manifest fixture and CI prove variable and list pruning with and
->   without an empty manifest; ADR-0014 updated.
+> - **Safe state:** code state TBD (feature commit for this slice), working tree clean, CI run
+>   recorded after push; 270 tests. Quick check: `cargo test --workspace`; the full gate is
+>   `AGENTS.md` §4.
+> - **Shipped in this slice:** `size()` is lowered to the Scratch `looks_size` reporter with a
+>   numeric shadow, like `x`/`y`/`direction`; `heddle-hir` marks it volatile; a codegen unit
+>   test pins the reporter block and numeric-shadowed input, and `tests/fixtures/pass/kit.hd`
+>   proves in the real VM that `size()` starts at `100.0` (22 -> 23 passing fixture tests, CI
+>   count updated); remaining unlowered builtin call names (`self`, `pos`, `mouse`, `keys`,
+>   `axis`) are recorded in Known gaps.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -70,7 +66,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 269 tests: 42 syntax, 31 hir, 73 codegen (including the 2 IR round-trip), 27 ir,
+- 270 tests: 42 syntax, 31 hir, 74 codegen (including the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 25 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -110,6 +106,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Codegen: `size()` lowers to the `looks_size` reporter.** `heddle-codegen` maps the
+  `size` builtin to `looks_size` with a numeric shadow like `x`/`y`/`direction`, and
+  `heddle-hir` includes it among the volatile builtins. A codegen unit test pins the block
+  and its numeric-shadowed `OPERAND1`, and `tests/fixtures/pass/kit.hd` asserts `size()`
+  starts at `100.0` in the real VM (23 pass-fixture tests; CI count updated). 270 tests.
 - **Manifest: private lists are pruned too.** `heddle-pkg` parses `private_lists` in the
   same shape as `private_variables`, `heddle-opt` carries the marks in `PrivateLists` (both
   `PrivateLists` and `PrivateVariables` are aliases of `PrivateMarks`) and
@@ -589,15 +590,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Codegen: lower the `size` builtin to the `looks_size` reporter.** `size()` is in
-   `heddle_hir::BUILTINS` so `heddle check` accepts it, but building a program that calls it
-   fails with `call to `size` is not lowered yet`. Add it to the reporter match in
-   `heddle-codegen` (opcode `looks_size`, numeric type like `x`/`y`/`direction`), prove the
-   emitted block shape with a codegen unit test, and prove the value in the real VM by
-   adding a `test` block in `tests/fixtures/pass/kit.hd` (or a new pass fixture) asserting
-   `size()` starts at `100.0`; update the CI expected fixture-test count. Keep every
-   existing probe, round trip and VM diff green, and note the remaining unlowered builtin
-   names in Known gaps.
+1. **Decompiler: reconstruct `looks_size` as `size()`.** `size()` now lowers to
+   `looks_size`, but `heddle-sb3`'s reporter match has no arm for it, so decompiling a
+   project that uses `size()` warns `unsupported expression looks_size` and emits `0.0`.
+   Add the `looks_size` -> `size()` arm, cover it with a decompiler unit test (and ideally a
+   round-trip test with a small fixture or the pass fixture compiled in test mode), keep all
+   existing round-trip/VM-diff checks green, and record the new test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -641,7 +639,9 @@ it if asynchronous tests become supported.
   one `contains` call.
 - Module-level functions are copied into every sprite.
 - No LSP, no package manager, no MCP.
-- `axis()` and a few `BUILTINS` names still have no lowering.
+- `axis()` and the other remaining unlowered builtin call names (`self`, `pos`, `mouse`,
+  `keys`) are still in `heddle_hir::BUILTINS` with no codegen lowering, so a build reports
+  `call to `<name>` is not lowered yet`.
 - Custom-block name collisions across modules are not handled.
 
 ## Environment traps (also in AGENTS.md)
