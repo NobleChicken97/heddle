@@ -86,9 +86,10 @@ and every build is byte-for-byte reproducible.
 > call with its scan temporaries hidden when the loop matches codegen's shape — anything
 > else stays the loop — and boolean variables are declared `bool` with `true`/`false`
 > literals unquoted, including declared-only ones inferred from an initialiser or boolean
-> use; partial evidence stays flat rather than being guessed), and every example, plus the
-> aggregate project with all of them in one file, round-trips through build → decompile → build with a
-> differential VM check. Sprites pair with targets by position, so two `sprite Cat` blocks are two
+> use; partial evidence stays flat rather than being guessed), and every example, the
+> aggregate project with all of them in one file, and every fixture under
+> `tests/fixtures/roundtrip` round-trips through build → decompile → build with a structural
+> `heddle diff` check and a differential VM check. Sprites pair with targets by position, so two `sprite Cat` blocks are two
 > distinct sprites that share a name, and a decompiled aggregate still compiles. A literal list or letter index comes back as a literal (`xs[0]`), not `xs[(1) - 1]`, so rebuilding does not re-add the boundary `operator_add` the optimiser had folded away. `heddle diff` compares two projects structurally. `heddle run`
 > executes a project headlessly through the real VM, and `heddle test` compiles `test`
 > blocks and runs their assertions there, attributing a failure raised inside a helper to

@@ -392,6 +392,7 @@ jobs:
           grep -q "pos: BodiesPosRow" dist/rt-nested.hd
           grep -qF "add_to(bodies, .{ pos: .{ x: 5, y: 6, ok: true }, mass: 7 })" dist/rt-nested.hd
           cargo run -q -p heddle-cli -- build dist/rt-nested.hd --out dist/rt-nested-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-nested.sb3 dist/rt-nested-2.sb3
           node tools/vm-probe/diff.js dist/rt-nested.sb3 dist/rt-nested-2.sb3 --steps 40 --normalise
           # A packed `contains` row scan decompiles back into one contains call (flat,
           # nested, bool and str fields) with no scan temporaries, and behaves the same.
@@ -404,6 +405,7 @@ jobs:
             exit 1
           fi
           cargo run -q -p heddle-cli -- build dist/rt-contains.hd --out dist/rt-contains-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-contains.sb3 dist/rt-contains-2.sb3
           node tools/vm-probe/diff.js dist/rt-contains.sb3 dist/rt-contains-2.sb3 --steps 40 --normalise
           # Scalarised struct variables (sprite, global and local) decompile back into
           # typed structs with field access, and the rebuilt project behaves the same.
@@ -420,6 +422,7 @@ jobs:
             exit 1
           fi
           cargo run -q -p heddle-cli -- build dist/rt-struct.hd --out dist/rt-struct-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-struct.sb3 dist/rt-struct-2.sb3
           node tools/vm-probe/diff.js dist/rt-struct.sb3 dist/rt-struct-2.sb3 --steps 40 --normalise
           # Struct procedure parameters and returns decompile back into typed struct
           # signatures with no leaked return slots or flattened copies, and behave the same.
@@ -461,12 +464,14 @@ jobs:
           cargo run -q -p heddle-cli -- decompile dist/rt-size.sb3 --out dist/rt-size.hd
           grep -q "size()" dist/rt-size.hd
           cargo run -q -p heddle-cli -- build dist/rt-size.hd --out dist/rt-size-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-size.sb3 dist/rt-size-2.sb3
           node tools/vm-probe/diff.js dist/rt-size.sb3 dist/rt-size-2.sb3 --steps 40 --normalise
           # The `mouse()` reporter decompiles back to one call and behaves the same.
           cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/mouse.hd --out dist/rt-mouse.sb3
           cargo run -q -p heddle-cli -- decompile dist/rt-mouse.sb3 --out dist/rt-mouse.hd
           grep -q "mouse()" dist/rt-mouse.hd
           cargo run -q -p heddle-cli -- build dist/rt-mouse.hd --out dist/rt-mouse-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-mouse.sb3 dist/rt-mouse-2.sb3
           node tools/vm-probe/diff.js dist/rt-mouse.sb3 dist/rt-mouse-2.sb3 --steps 40 --normalise
           # The `play_sound()` statement and costume menu round-trip and behave the same.
           cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/sound.hd --out dist/rt-sound.sb3
@@ -475,6 +480,7 @@ jobs:
           grep -q 'play_sound_and_wait("pop")' dist/rt-sound.hd
           grep -q 'switch_costume("costume1")' dist/rt-sound.hd
           cargo run -q -p heddle-cli -- build dist/rt-sound.hd --out dist/rt-sound-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-sound.sb3 dist/rt-sound-2.sb3
           node tools/vm-probe/diff.js dist/rt-sound.sb3 dist/rt-sound-2.sb3 --steps 40 --normalise
           # Key and touching menu inputs decompile as strings and behave the same.
           cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/menus.hd --out dist/rt-menus.sb3
@@ -482,6 +488,7 @@ jobs:
           grep -q 'key_pressed("space")' dist/rt-menus.hd
           grep -q 'touching("_edge_")' dist/rt-menus.hd
           cargo run -q -p heddle-cli -- build dist/rt-menus.hd --out dist/rt-menus-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-menus.sb3 dist/rt-menus-2.sb3
           node tools/vm-probe/diff.js dist/rt-menus.sb3 dist/rt-menus-2.sb3 --steps 40 --normalise
           # The `wait_until()` statement decompiles back to itself, behaves the same, and
           # blocks until another script flips its condition.
@@ -489,6 +496,7 @@ jobs:
           cargo run -q -p heddle-cli -- decompile dist/rt-wait.sb3 --out dist/rt-wait.hd
           grep -q "wait_until(ready)" dist/rt-wait.hd
           cargo run -q -p heddle-cli -- build dist/rt-wait.hd --out dist/rt-wait-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-wait.sb3 dist/rt-wait-2.sb3
           node tools/vm-probe/diff.js dist/rt-wait.sb3 dist/rt-wait-2.sb3 --steps 40 --normalise
           cargo run -q -p heddle-cli -- run dist/rt-wait.sb3 --steps 1 --json > dist/rt-wait-early.json
           node -e '
@@ -571,8 +579,10 @@ jobs:
             exit 1
           fi
           cargo run -q -p heddle-cli -- build dist/rt-for-packed-reuse.hd --out dist/rt-for-packed-reuse-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-for-packed-reuse.sb3 dist/rt-for-packed-reuse-2.sb3
           node tools/vm-probe/diff.js dist/rt-for-packed-reuse.sb3 dist/rt-for-packed-reuse-2.sb3 --steps 40 --normalise
           cargo run -q -p heddle-cli -- build dist/rt-for-packed.hd --out dist/rt-for-packed-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-for-packed.sb3 dist/rt-for-packed-2.sb3
           node tools/vm-probe/diff.js dist/rt-for-packed.sb3 dist/rt-for-packed-2.sb3 --steps 40 --normalise
           # Math intrinsics decompile back to calls and behave the same.
           cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/math.hd --out dist/rt-math.sb3
@@ -612,6 +622,7 @@ jobs:
             exit 1
           fi
           cargo run -q -p heddle-cli -- build dist/rt-if-expr.hd --out dist/rt-if-expr-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-if-expr.sb3 dist/rt-if-expr-2.sb3
           node tools/vm-probe/diff.js dist/rt-if-expr.sb3 dist/rt-if-expr-2.sb3 --steps 40 --normalise
           # Composed comparisons decompile back to !=, <= and >= and behave the same.
           cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/comparisons.hd --out dist/rt-compare.sb3
@@ -624,6 +635,7 @@ jobs:
             exit 1
           fi
           cargo run -q -p heddle-cli -- build dist/rt-compare.hd --out dist/rt-compare-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-compare.sb3 dist/rt-compare-2.sb3
           node tools/vm-probe/diff.js dist/rt-compare.sb3 dist/rt-compare-2.sb3 --steps 40 --normalise
 
       - name: structural diff finds the optimiser's changes

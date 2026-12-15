@@ -5,14 +5,12 @@
 >   [49589683474](https://github.com/NobleChicken97/heddle/actions/runs/49589683474) green
 >   (gate + build/determinism/real VM); 319 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** suffixed local struct leaves sharing a flattened parameter
->   base reconstruct as one struct variable whose first full assignment run fuses into a
->   local `let a: A = .{ x: 1, y: 2 }`, so `struct_functions.hd` rebuilds structurally
->   identical (CI `heddle diff` plus VM diff) and every roundtrip fixture is now structurally
->   identical; `decompiled_suffixed_struct_locals_rebuild_identically` covers the shape.
->   Next slice wires `heddle diff` into every remaining roundtrip fixture step in CI so the
->   structural equality of the whole corpus is enforced, not only the fixtures that had a
->   diff to fix.
+> - **Shipped in this slice:** CI now runs `heddle diff` before the VM diff for every
+>   round-trip fixture step, so all 17 fixtures under `tests/fixtures/roundtrip` enforce
+>   structural equality on top of behaviour (all report no structural differences). Next
+>   slice starts M8 with a minimal `heddle-lsp` stdio JSON-RPC server: initialize/shutdown
+>   plus `publishDiagnostics` on open/change using `heddle-driver` analysis, with a framing
+>   test and no completions yet.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -248,6 +246,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **CI: every round-trip fixture enforces structural equality.** The decompile step now runs
+  `heddle diff` before the VM diff for the remaining fixture steps (`nested_packed`,
+  `packed_contains`, `struct_vars`, `size`, `mouse`, `sound`, `menus`, `wait`, `for_packed`,
+  `for_packed_reuse`, `if_expr`, `comparisons`), joining the examples, aggregate and fixtures
+  that already had it. All 17 fixtures report no structural differences, so the M7 corpus
+  gate is enforced by CI, not just checked locally (319 tests).
 - **Decompiler: `struct_functions` rebuilds structurally identical.** Local struct leaves that
   share a flattened parameter base (`a.x$17`, `a.y$18`) now group into one reconstructed
   struct variable instead of being skipped because the argument names share the base, and a
@@ -1006,15 +1010,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **CI: assert `heddle diff` for every round-trip fixture.** Every fixture under
-   `tests/fixtures/roundtrip` now rebuilds structurally identical (all 17 were checked
-   locally), but the CI `decompile then recompile preserves behaviour` step only runs
-   `heddle diff` for the examples, the aggregate, and the fixtures that originally had a
-   diff to fix. Add `heddle-cli -- diff` before the VM diff for the remaining fixture steps
-   (`nested_packed`, `packed_contains`, `struct_vars`, `size`, `mouse`, `sound`, `menus`,
-   `wait`, `for_packed`, `for_packed_reuse`, `if_expr`, `comparisons`) so the whole corpus'
-   structural equality is enforced, and update the handoff to record that the M7 decompile
-   corpus gate is fully enforced by CI.
+1. **M8: start `heddle-lsp` with a minimal stdio JSON-RPC diagnostics server.**
+   `crates/heddle-lsp/src/lib.rs` is scaffolding only. Add Content-Length framed JSON-RPC
+   over stdio (read and write framing helpers with a unit test for partial/multiple
+   messages), handle `initialize`/`initialized`/`shutdown`/`exit`, and implement
+   `textDocument/didOpen` and `textDocument/didChange` to publish `textDocument/publishDiagnostics`
+   by running `heddle-driver` analysis on the changed document's workspace. Keep the slice
+   to diagnostics and lifecycle (no completions, hover or symbols yet), add an integration
+   test driving the server process with a sample `.hd` file, and document the command and
+   README status.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1029,9 +1033,9 @@ it if asynchronous tests become supported.
   --calibrate` on the machine that matters, and treat a change in the arithmetic/read ratio
   as a reason to re-check the hoisting break-even.
 - A decompiled aggregate is behaviourally equal and structurally identical, and every
-  example and every round-trip fixture rebuilds with no structural differences; CI asserts
-  `heddle diff` for the examples, the aggregate and the fixtures that had a diff to fix,
-  with the remaining fixture steps still to be wired (next slice).
+  example and round-trip fixture rebuilds with no structural differences; CI asserts
+  `heddle diff` before the VM diff for every example, the aggregate and all round-trip
+  fixture steps.
 - Decompiler: a group whose appends are partial or reordered (or whose field path
   conflicts) stays flat.
 - Hoisting: dead-declaration elimination (variables and lists) exists only behind a
