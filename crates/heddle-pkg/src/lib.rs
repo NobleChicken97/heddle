@@ -1,23 +1,27 @@
 //! Project manifests: the per-project `heddle.json` file.
 //!
 //! The manifest states facts about a build that the compiler cannot infer from source.
-//! Today it can mark target variables `private`: not observable from outside the project,
-//! so an unused private variable may be dropped by the optimizer. An unmarked variable is
-//! public even when no block references it, because a test runner or an external tool can
-//! read it from the trace, so the default is conservative.
+//! Today it can mark target variables and target lists `private`: not observable from
+//! outside the project, so an unused private variable or list may be dropped by the
+//! optimizer. An unmarked variable or list is public even when no block references it,
+//! because a test runner or an external tool can read it from the trace, so the default is
+//! conservative.
 //!
 //! ```json
 //! {
 //!   "private_variables": {
 //!     "Cat": ["scratch"],
 //!     "Stage": ["internal_counter"]
+//!   },
+//!   "private_lists": {
+//!     "Cat": ["scratch_queue"]
 //!   }
 //! }
 //! ```
 //!
-//! Target and variable names are the names Scratch stores in `project.json`: `Stage` for
-//! the stage, the sprite's name for a sprite, and the variable's declared name (a
-//! scalarised struct leaf is its flattened name, for example `position.x`).
+//! Target, variable and list names are the names Scratch stores in `project.json`: `Stage`
+//! for the stage, the sprite's name for a sprite, and the declared name (a scalarised
+//! struct leaf is its flattened name, for example `position.x`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -34,6 +38,40 @@ pub const MANIFEST_FILE: &str = "heddle.json";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Manifest {
     private_variables: BTreeMap<String, BTreeSet<String>>,
+    private_lists: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Parses one `{"<target>": ["<name>", ...]}` map from the manifest object.
+fn parse_marks(
+    object: &serde_json::Map<String, Json>,
+    key: &str,
+    kind: &str,
+) -> Result<BTreeMap<String, BTreeSet<String>>, ManifestError> {
+    let mut marks = BTreeMap::new();
+    let Some(entry) = object.get(key) else {
+        return Ok(marks);
+    };
+    let targets = entry.as_object().ok_or_else(|| {
+        ManifestError::Parse(format!(
+            "`{key}` must be an object mapping target names to {kind} lists"
+        ))
+    })?;
+    for (target, names) in targets {
+        let list = names.as_array().ok_or_else(|| {
+            ManifestError::Parse(format!("`{key}.{target}` must be an array of {kind} names"))
+        })?;
+        let mut set = BTreeSet::new();
+        for (index, name) in list.iter().enumerate() {
+            let name = name.as_str().ok_or_else(|| {
+                ManifestError::Parse(format!("`{key}.{target}[{index}]` must be a string"))
+            })?;
+            set.insert(name.to_owned());
+        }
+        if !set.is_empty() {
+            marks.insert(target.clone(), set);
+        }
+    }
+    Ok(marks)
 }
 
 impl Manifest {
@@ -53,42 +91,19 @@ impl Manifest {
             .as_object()
             .ok_or_else(|| ManifestError::Parse("the manifest must be a JSON object".to_owned()))?;
         for key in object.keys() {
-            if key != "private_variables" {
+            if key != "private_variables" && key != "private_lists" {
                 return Err(ManifestError::Parse(format!(
                     "unknown manifest key `{key}`"
                 )));
             }
         }
 
-        let mut private_variables = BTreeMap::new();
-        if let Some(entry) = object.get("private_variables") {
-            let targets = entry.as_object().ok_or_else(|| {
-                ManifestError::Parse(
-                    "`private_variables` must be an object mapping target names to variable lists"
-                        .to_owned(),
-                )
-            })?;
-            for (target, names) in targets {
-                let list = names.as_array().ok_or_else(|| {
-                    ManifestError::Parse(format!(
-                        "`private_variables.{target}` must be an array of variable names"
-                    ))
-                })?;
-                let mut set = BTreeSet::new();
-                for (index, name) in list.iter().enumerate() {
-                    let name = name.as_str().ok_or_else(|| {
-                        ManifestError::Parse(format!(
-                            "`private_variables.{target}[{index}]` must be a string"
-                        ))
-                    })?;
-                    set.insert(name.to_owned());
-                }
-                if !set.is_empty() {
-                    private_variables.insert(target.clone(), set);
-                }
-            }
-        }
-        Ok(Self { private_variables })
+        let private_variables = parse_marks(object, "private_variables", "variable")?;
+        let private_lists = parse_marks(object, "private_lists", "list")?;
+        Ok(Self {
+            private_variables,
+            private_lists,
+        })
     }
 
     /// Reads and parses the manifest at `path`.
@@ -144,10 +159,27 @@ impl Manifest {
             .is_some_and(|names| names.contains(variable))
     }
 
-    /// Whether the manifest marks no variable private.
+    /// Every `(target, list)` pair the manifest marks private, in deterministic order.
+    pub fn private_lists(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.private_lists.iter().flat_map(|(target, names)| {
+            names
+                .iter()
+                .map(move |name| (target.as_str(), name.as_str()))
+        })
+    }
+
+    /// Whether the manifest marks `list` on `target` private.
+    #[must_use]
+    pub fn marks_list_private(&self, target: &str, list: &str) -> bool {
+        self.private_lists
+            .get(target)
+            .is_some_and(|names| names.contains(list))
+    }
+
+    /// Whether the manifest marks no variable or list private.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.private_variables.is_empty()
+        self.private_variables.is_empty() && self.private_lists.is_empty()
     }
 }
 
@@ -200,11 +232,35 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_parses_private_lists() {
+        let manifest =
+            Manifest::parse(r#"{"private_lists":{"Cat":["queue","temp"],"Stage":["scratch"]}}"#)
+                .expect("valid manifest");
+        assert!(manifest.marks_list_private("Cat", "queue"));
+        assert!(manifest.marks_list_private("Cat", "temp"));
+        assert!(manifest.marks_list_private("Stage", "scratch"));
+        assert!(!manifest.marks_list_private("Cat", "scratch"));
+        assert!(!manifest.marks_list_private("Dog", "queue"));
+        assert!(!manifest.marks_private("Cat", "queue"));
+        assert!(!manifest.is_empty());
+        let pairs: Vec<(&str, &str)> = manifest.private_lists().collect();
+        assert_eq!(
+            pairs,
+            vec![("Cat", "queue"), ("Cat", "temp"), ("Stage", "scratch")]
+        );
+    }
+
+    #[test]
     fn an_empty_manifest_marks_nothing_private() {
-        for text in ["{}", r#"{"private_variables":{}}"#] {
+        for text in [
+            "{}",
+            r#"{"private_variables":{}}"#,
+            r#"{"private_lists":{}}"#,
+        ] {
             let manifest = Manifest::parse(text).expect("valid manifest");
             assert!(manifest.is_empty());
             assert!(!manifest.marks_private("Cat", "scratch"));
+            assert!(!manifest.marks_list_private("Cat", "queue"));
         }
     }
 
@@ -217,6 +273,9 @@ mod tests {
             r#"{"private_variables":[]}"#,
             r#"{"private_variables":{"Cat":"scratch"}}"#,
             r#"{"private_variables":{"Cat":[1]}}"#,
+            r#"{"private_lists":[]}"#,
+            r#"{"private_lists":{"Cat":"queue"}}"#,
+            r#"{"private_lists":{"Cat":[1]}}"#,
         ] {
             assert!(
                 matches!(Manifest::parse(text), Err(ManifestError::Parse(_))),

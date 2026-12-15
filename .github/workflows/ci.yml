@@ -228,25 +228,32 @@ jobs:
           cargo run -q -p heddle-cli -- diff dist/ir-plain.sb3 dist/ir-passes.sb3
           node tools/vm-probe/diff.js dist/ir-plain.sb3 dist/ir-passes.sb3 --steps 40
 
-      - name: dead variables are pruned only when a manifest marks them private
+      - name: dead variables and lists are pruned only when a manifest marks them private
         run: |
-          # The fixture's `heddle.json` marks `unused_private` and `used_private` private.
-          # The unreferenced private variable is dropped, the referenced private one and the
-          # unmarked public one survive. An empty manifest keeps every declared variable.
+          # The fixture's `heddle.json` marks `unused_private`/`used_private` and the two
+          # lists private. Unreferenced private declarations are dropped, referenced private
+          # ones and unmarked public ones survive. An empty manifest keeps every declaration.
           cargo run -q -p heddle-cli -- build tests/fixtures/manifest/private.hd \
             --out dist/private.sb3
           cargo run -q -p heddle-cli -- decompile dist/private.sb3 --out dist/private.hd
-          grep -q 'var unused_public' dist/private.hd
-          grep -q 'var used_private' dist/private.hd
-          if grep -q 'var unused_private' dist/private.hd; then
+          grep -q 'var unused_public:' dist/private.hd
+          grep -q 'var used_private:' dist/private.hd
+          if grep -q 'var unused_private:' dist/private.hd; then
             echo "a manifest-marked private variable should have been pruned"
+            exit 1
+          fi
+          grep -q 'var unused_public_list:' dist/private.hd
+          grep -q 'var used_private_list:' dist/private.hd
+          if grep -q 'var unused_private_list:' dist/private.hd; then
+            echo "a manifest-marked private list should have been pruned"
             exit 1
           fi
           cargo run -q -p heddle-cli -- build tests/fixtures/manifest/private.hd \
             --out dist/private-plain.sb3 --manifest tests/fixtures/manifest/empty.json
           cargo run -q -p heddle-cli -- decompile dist/private-plain.sb3 --out dist/private-plain.hd
-          grep -q 'var unused_private' dist/private-plain.hd
-          # A mark that names no target or variable is an error, not a silent no-op.
+          grep -q 'var unused_private:' dist/private-plain.hd
+          grep -q 'var unused_private_list:' dist/private-plain.hd
+          # A mark that names no target, variable or list is an error, not a silent no-op.
           set +e
           output=$(cargo run -q -p heddle-cli -- build tests/fixtures/manifest/private.hd \
             --out dist/unknown.sb3 --manifest tests/fixtures/manifest/unknown.json 2>&1)
@@ -254,13 +261,14 @@ jobs:
           set -e
           test "$status" -ne 0
           echo "$output" | grep -q 'manifest marks unknown variable `Cat.typo_variable`'
+          echo "$output" | grep -q 'manifest marks unknown list `Cat.typo_list`'
           echo "$output" | grep -q 'manifest marks unknown target `Ghost`'
           # `heddle bench` measures the same manifest-aware build as `heddle build`.
           cargo run -q -p heddle-cli -- bench tests/fixtures/manifest/private.hd \
             --json > dist/bench-private.json
           node -e '
             const [b] = require("./dist/bench-private.json");
-            if (b.pruned !== 1) throw new Error(JSON.stringify(b));
+            if (b.pruned !== 2) throw new Error(JSON.stringify(b));
           '
 
       - name: loop-invariant hoisting preserves behaviour

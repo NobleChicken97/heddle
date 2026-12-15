@@ -174,7 +174,7 @@ struct Built {
     stats: Stats,
     /// Expressions moved out of loops by the IR pass.
     hoisted: u64,
-    /// Private variables dropped by the IR pass.
+    /// Private variables and lists dropped by the IR pass.
     pruned: u64,
     /// The `test` blocks, in source order.
     tests: Vec<TestSpec>,
@@ -221,29 +221,44 @@ fn passes_from_manifest(manifest: &heddle_pkg::Manifest, hoist: bool) -> heddle_
     for (target, variable) in manifest.private_variables() {
         private_variables.insert(target, variable);
     }
+    let mut private_lists = heddle_opt::PrivateLists::new();
+    for (target, list) in manifest.private_lists() {
+        private_lists.insert(target, list);
+    }
     heddle_opt::Passes {
         hoist,
         private_variables,
+        private_lists,
     }
 }
 
-/// Manifest marks that name no target or variable in the compiled project.
+/// Adds `message` unless the same diagnostic was already recorded.
+fn push_unique(messages: &mut Vec<String>, message: String) {
+    if !messages.contains(&message) {
+        messages.push(message);
+    }
+}
+
+/// Manifest marks that name no target, variable or list in the compiled project.
 ///
-/// A typo in `private_variables` must not silently leave a variable public, so every mark
-/// is checked against the emitted targets and their declared variable names.
+/// A typo in `private_variables` or `private_lists` must not silently leave a declaration
+/// public, so every mark is checked against the emitted targets and their declared names.
 fn unknown_manifest_marks(
     project: &heddle_ir::ProjectIr,
-    private: &heddle_opt::PrivateVariables,
+    passes: &heddle_opt::Passes,
 ) -> Vec<String> {
     let mut messages = Vec::new();
-    for (target_name, variable_name) in private.iter() {
+    for (target_name, variable_name) in passes.private_variables.iter() {
         let matching_targets: Vec<&heddle_ir::TargetIr> = project
             .targets
             .iter()
             .filter(|target| target.name == target_name)
             .collect();
         if matching_targets.is_empty() {
-            messages.push(format!("manifest marks unknown target `{target_name}`"));
+            push_unique(
+                &mut messages,
+                format!("manifest marks unknown target `{target_name}`"),
+            );
             continue;
         }
         let declared = matching_targets.iter().any(|target| {
@@ -253,9 +268,33 @@ fn unknown_manifest_marks(
                 .any(|variable| variable.name == variable_name)
         });
         if !declared {
-            messages.push(format!(
-                "manifest marks unknown variable `{target_name}.{variable_name}`"
-            ));
+            push_unique(
+                &mut messages,
+                format!("manifest marks unknown variable `{target_name}.{variable_name}`"),
+            );
+        }
+    }
+    for (target_name, list_name) in passes.private_lists.iter() {
+        let matching_targets: Vec<&heddle_ir::TargetIr> = project
+            .targets
+            .iter()
+            .filter(|target| target.name == target_name)
+            .collect();
+        if matching_targets.is_empty() {
+            push_unique(
+                &mut messages,
+                format!("manifest marks unknown target `{target_name}`"),
+            );
+            continue;
+        }
+        let declared = matching_targets
+            .iter()
+            .any(|target| target.lists.values().any(|list| list.name == list_name));
+        if !declared {
+            push_unique(
+                &mut messages,
+                format!("manifest marks unknown list `{target_name}.{list_name}`"),
+            );
         }
     }
     messages
@@ -384,7 +423,7 @@ fn build_project(
         .collect();
 
     let mut project = output.project;
-    let unknown = unknown_manifest_marks(&project, &passes.private_variables);
+    let unknown = unknown_manifest_marks(&project, &passes);
     if !unknown.is_empty() {
         for message in &unknown {
             eprintln!("heddle: {message}");
@@ -404,7 +443,7 @@ fn build_project(
         blocks,
         stats: output.stats,
         hoisted: pass_stats.hoisted,
-        pruned: pass_stats.pruned_variables,
+        pruned: pass_stats.pruned_variables + pass_stats.pruned_lists,
         tests: select_tests(&analysis.project.tests, test_filter),
     })
 }
@@ -997,7 +1036,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             Err(code) => return code,
         };
         let passes = passes_from_manifest(&manifest, true);
-        let unknown = unknown_manifest_marks(&optimised.project, &passes.private_variables);
+        let unknown = unknown_manifest_marks(&optimised.project, &passes);
         if !unknown.is_empty() {
             for message in &unknown {
                 eprintln!("heddle: {root}: {message}");
@@ -1006,7 +1045,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         }
         let (pass_stats, _) = optimize_ir(&mut optimised.project, passes);
         let hoisted = pass_stats.hoisted;
-        let pruned = pass_stats.pruned_variables;
+        let pruned = pass_stats.pruned_variables + pass_stats.pruned_lists;
         let optimised_blocks = optimised.project.block_count();
 
         let (optimised_vm, raw_vm) = if run_vm {
@@ -1577,9 +1616,9 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_marks_its_private_variables_in_the_pass_options() {
+    fn a_manifest_marks_its_private_variables_and_lists_in_the_pass_options() {
         let manifest = heddle_pkg::Manifest::parse(
-            r#"{"private_variables":{"Cat":["scratch"],"Stage":["counter"]}}"#,
+            r#"{"private_variables":{"Cat":["scratch"],"Stage":["counter"]},"private_lists":{"Cat":["queue"],"Stage":["log"]}}"#,
         )
         .expect("valid manifest");
         let passes = passes_from_manifest(&manifest, false);
@@ -1587,33 +1626,60 @@ mod tests {
         assert!(passes.private_variables.contains("Cat", "scratch"));
         assert!(passes.private_variables.contains("Stage", "counter"));
         assert!(!passes.private_variables.contains("Cat", "counter"));
-        assert!(
-            passes_from_manifest(&heddle_pkg::Manifest::default(), false)
-                .private_variables
-                .is_empty()
-        );
+        assert!(passes.private_lists.contains("Cat", "queue"));
+        assert!(passes.private_lists.contains("Stage", "log"));
+        assert!(!passes.private_lists.contains("Cat", "scratch"));
+        let empty = passes_from_manifest(&heddle_pkg::Manifest::default(), false);
+        assert!(empty.private_variables.is_empty());
+        assert!(empty.private_lists.is_empty());
     }
 
     #[test]
-    fn a_manifest_mark_naming_no_target_or_variable_is_reported() {
+    fn a_manifest_mark_naming_no_target_variable_or_list_is_reported() {
         let project = compiled(
-            "sprite Cat {\n    var total: f64 = 0\n\n    when flag {\n        total = 1.0\n    }\n}",
+            "sprite Cat {\n    var total: f64 = 0\n    var items: list<f64> = []\n\n    when flag {\n        total = 1.0\n    }\n}",
         );
-        let mut private = heddle_opt::PrivateVariables::new();
-        private.insert("Cat", "total");
-        private.insert("Cat", "typo");
+        let mut private_variables = heddle_opt::PrivateVariables::new();
+        private_variables.insert("Cat", "total");
+        private_variables.insert("Cat", "typo");
+        let passes = heddle_opt::Passes {
+            private_variables,
+            ..heddle_opt::Passes::default()
+        };
         assert_eq!(
-            unknown_manifest_marks(&project, &private),
+            unknown_manifest_marks(&project, &passes),
             vec!["manifest marks unknown variable `Cat.typo`".to_owned()]
         );
 
-        private.insert("Cat", "missing");
-        private.insert("Dog", "total");
+        let mut private_variables = heddle_opt::PrivateVariables::new();
+        private_variables.insert("Cat", "missing");
+        private_variables.insert("Cat", "typo");
+        private_variables.insert("Dog", "total");
+        let passes = heddle_opt::Passes {
+            private_variables,
+            ..heddle_opt::Passes::default()
+        };
         assert_eq!(
-            unknown_manifest_marks(&project, &private),
+            unknown_manifest_marks(&project, &passes),
             vec![
                 "manifest marks unknown variable `Cat.missing`".to_owned(),
                 "manifest marks unknown variable `Cat.typo`".to_owned(),
+                "manifest marks unknown target `Dog`".to_owned(),
+            ]
+        );
+
+        let mut private_lists = heddle_opt::PrivateLists::new();
+        private_lists.insert("Cat", "items");
+        private_lists.insert("Cat", "typo_list");
+        private_lists.insert("Dog", "items");
+        let passes = heddle_opt::Passes {
+            private_lists,
+            ..heddle_opt::Passes::default()
+        };
+        assert_eq!(
+            unknown_manifest_marks(&project, &passes),
+            vec![
+                "manifest marks unknown list `Cat.typo_list`".to_owned(),
                 "manifest marks unknown target `Dog`".to_owned(),
             ]
         );

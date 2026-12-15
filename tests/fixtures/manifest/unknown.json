@@ -2,5 +2,9 @@
   "private_variables": {
     "Cat": ["typo_variable"],
     "Ghost": ["unused"]
+  },
+  "private_lists": {
+    "Cat": ["typo_list"],
+    "Ghost": ["unused_list"]
   }
 }

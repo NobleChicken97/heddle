@@ -76,10 +76,11 @@ and every build is byte-for-byte reproducible.
 > about 2.2 arithmetic operations while a store costs about 4. A loop whose literal count
 > cannot repay the store is left alone, which is why `--hoist` stays opt-in. A project
 > manifest (`heddle.json`, or `heddle build --manifest PATH`) can mark target variables
-> private, and the optimizer then drops only the private variables that no block or monitor
-> references; an unmarked unused variable always survives, so a build without a manifest is
-> unchanged, a mark naming an unknown target or variable fails the build, and `heddle bench`
-> measures the same manifest-aware build.
+> and lists private, and the optimizer then drops only the private declarations that no
+> block, standalone reporter or monitor references; an unmarked unused declaration always
+> survives, so a build without a manifest is unchanged, a mark naming an unknown target,
+> variable or list fails the build, and `heddle bench` measures the same manifest-aware
+> build.
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why

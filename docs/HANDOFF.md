@@ -1,16 +1,17 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** `main` at `913860e`, working tree clean, CI run
->   [49489402931](https://github.com/NobleChicken97/heddle/actions/runs/49489402931) green (8/8).
->   266 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `heddle-pkg` parses `heddle.json` manifests marking target
->   variables private; `heddle-opt` prunes only marked-private variables no block or monitor
->   references; unmarked unused variables survive and a build with no manifest is unchanged;
->   `--manifest PATH` overrides discovery in the first source root; marks naming unknown
->   targets or variables now fail `build`/`run`/`test`/`bench`; `heddle bench` measures the
->   same manifest-aware build and reports `pruned`; CI covers the fixture end to end;
->   ADR-0014.
+> - **Safe state:** `main` at this slice's commit (CI run pending when written; updated to
+>   the green run id in the follow-up handoff commit), working tree clean.
+>   269 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `heddle.json` also accepts `private_lists` in the same
+>   `{"<target>": ["<name>", ...]}` shape; `heddle-opt::PrivateLists` carries the marks and
+>   `prune_private_lists` drops only marked-private lists no block, reporter literal or
+>   monitor references; unmarked or referenced lists survive, a build with no manifest is
+>   unchanged; `PassStats`/`heddle build`/`heddle bench` report list pruning in the total
+>   `pruned`; unknown list marks fail the build with `manifest marks unknown list
+>   `Target.name``; the manifest fixture and CI prove variable and list pruning with and
+>   without an empty manifest; ADR-0014 updated.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -67,8 +68,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 266 tests: 42 syntax, 31 hir, 73 codegen (including the 2 IR round-trip), 27 ir,
-  21 opt (including the cost-table doctest), 25 cli, 25 sb3, 11 vmt, 7 driver, 4 pkg.
+- 269 tests: 42 syntax, 31 hir, 73 codegen (including the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 25 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -104,6 +105,21 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Manifest: private lists are pruned too.** `heddle-pkg` parses `private_lists` in the
+  same shape as `private_variables`, `heddle-opt` carries the marks in `PrivateLists` (both
+  `PrivateLists` and `PrivateVariables` are aliases of `PrivateMarks`) and
+  `prune_private_lists` removes a target list only when marked private, unreferenced by any
+  block field or primitive literal (including `[13, name, id]` list-contents reporters
+  across targets), and absent from every monitor's metadata. Unmarked or referenced lists
+  survive, and a build without a manifest is unchanged. `PassStats::pruned_lists` feeds the
+  CLI's total `pruned` count in `build` and `bench`; `unknown_manifest_marks` now checks
+  both mark sets and rejects a typo as `manifest marks unknown list `Target.name``
+  (deduplicating an unknown-target message shared with a variable mark). Covered by a
+  `heddle-pkg` parse test, two `heddle-opt` pruning tests (private/unmarked/referenced and
+  monitor), updated CLI option/mark tests, and the extended
+  `tests/fixtures/manifest/private.hd` + `heddle.json` + `unknown.json` with CI checking
+  decompiled declarations, empty-manifest retention, unknown-list failure and bench
+  `pruned: 2`. ADR-0014. 269 tests.
 - **Bench: `heddle bench` honours the project manifest.** `cmd_bench` now loads the
   manifest per root (root-directory discovery or `--manifest PATH`), validates marks against
   the compiled project, and passes the private marks to the optimised build's `Passes`, so
@@ -568,15 +584,18 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Manifest: allow private lists to be pruned too.** The manifest and pass currently
-   handle only target variables (`private_variables`). Add `private_lists` in the same shape
-   (`{"private_lists":{"Target":["name", ...]}}`), carry marks in `heddle-opt` (a
-   `PrivateLists` or a shared mark type), and drop only lists marked private whose id no
-   block in any target references (and that no monitor names), leaving unmarked or
-   referenced lists untouched. Reject unknown marks with the same diagnostic as variables,
-   extend `tests/fixtures/manifest/` with a private/unmarked list case for CI, and prove
-   with unit tests that an unmarked unused list survives and a private unreferenced one is
-   removed; default builds must stay conservative and all VM probes/round trips green.
+1. **Codegen: emit a module-level function only into targets that call it.** Today every
+   module-level function is copied into every sprite (Known gaps), so a project that
+   declares one function pays for its prototype and blocks in every sprite even when only
+   one sprite calls it. Compute, per target, the set of module-level functions reachable
+   from its scripts (directly or transitively through function calls), and emit the
+   prototype and body only for those functions; a target that never calls a function emits
+   neither prototype nor blocks. Stage test-runner scripts count as a caller too. Prove with
+   a codegen test that a sprite with no callable path lacks the function's blocks while a
+   caller has them, a CLI/VM fixture (`heddle test` or probe) still runs the caller's
+   function, and every decompile round-trip and VM diff stays green. The gate is unchanged:
+   the default build of an uncalled function now omits it; no manifest is involved (this is
+   a target-local fact, not an observability trade-off).
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -597,11 +616,11 @@ it if asynchronous tests become supported.
   through a temporary. The VM traces match (principle 6: the VM is the oracle).
 - Decompiler: a group whose appends are partial or reordered (or whose field path
   conflicts) stays flat.
-- Hoisting: dead-variable elimination exists only behind a manifest opt-in. "Unreferenced
-  by a block" is still not "dead" by default, because a test runner or external tool reads
-  state from the trace; `heddle.json` must mark a target variable private before
-  `prune_private_variables` may drop it when unreferenced. Manifest marks naming unknown
-  targets/variables are not diagnosed yet (next slice).
+- Hoisting: dead-declaration elimination (variables and lists) exists only behind a
+  manifest opt-in. "Unreferenced by a block" is still not "dead" by default, because a test
+  runner or external tool reads state from the trace; `heddle.json` must mark a target
+  variable or list private before the pruning pass may drop it when unreferenced. Unknown
+  target, variable and list marks are diagnosed and fail the build.
 - `heddle test`: tests live inside a sprite/stage and run one after another in declared
   order. A budget is a share of the run, not a hard per-test cap: the VM exposes one step
   counter for the whole project, so a test that overruns its share can use the steps the
