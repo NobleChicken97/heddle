@@ -123,7 +123,10 @@ and every build is byte-for-byte reproducible.
 > block, standalone reporter or monitor references; an unmarked unused declaration always
 > survives, so a build without a manifest is unchanged, a mark naming an unknown target,
 > variable or list fails the build, and `heddle bench` measures the same manifest-aware
-> build.
+> build. The `heddle-lsp` binary is a minimal stdio language server: Content-Length framed
+> JSON-RPC with `initialize`/`initialized`/`shutdown`/`exit` and
+> `textDocument/publishDiagnostics` on open and change (parse diagnostics from
+> `heddle-driver`; no completions, hover or symbols yet).
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why

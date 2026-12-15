@@ -117,6 +117,9 @@ jobs:
       - name: the IR round-trips every example and the aggregate
         run: cargo test -p heddle-codegen --test ir_round_trip
 
+      - name: the LSP server runs over stdio, publishes diagnostics and shuts down
+        run: cargo test -p heddle-lsp --test stdio
+
       - name: install the VM harness
         run: npm ci
         working-directory: tools/vm-probe

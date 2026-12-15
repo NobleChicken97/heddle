@@ -114,6 +114,10 @@ dependencies = [
 [[package]]
 name = "heddle-lsp"
 version = "0.1.0"
+dependencies = [
+ "heddle-driver",
+ "serde_json",
+]
 
 [[package]]
 name = "heddle-mcp"

@@ -71,10 +71,12 @@ heddle bench --calibrate --check          # prove each calibration pair differs 
                                           # the measured opcode (no clock, CI-safe)
 heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
+heddle-lsp                                # stdio JSON-RPC: lifecycle + diagnostics
 ```
 
-- 319 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 7 driver, 5 pkg.
+- 332 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 8 driver, 5 pkg,
+  12 lsp (10 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -1013,15 +1015,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **M8: start `heddle-lsp` with a minimal stdio JSON-RPC diagnostics server.**
-   `crates/heddle-lsp/src/lib.rs` is scaffolding only. Add Content-Length framed JSON-RPC
-   over stdio (read and write framing helpers with a unit test for partial/multiple
-   messages), handle `initialize`/`initialized`/`shutdown`/`exit`, and implement
-   `textDocument/didOpen` and `textDocument/didChange` to publish `textDocument/publishDiagnostics`
-   by running `heddle-driver` analysis on the changed document's workspace. Keep the slice
-   to diagnostics and lifecycle (no completions, hover or symbols yet), add an integration
-   test driving the server process with a sample `.hd` file, and document the command and
-   README status.
+1. **M8: workspace analysis in `heddle-driver` feeding LSP diagnostics.** Move the
+   multi-file check (`heddle-cli`'s collect + `heddle_hir::analyze` path) into a
+   `heddle-driver` function that analyses every `.hd` file under a workspace root, then
+   have `heddle-lsp` call it with the opened document's workspace root (captured from
+   `initialize`'s `rootUri`/`workspaceFolders`) so `publishDiagnostics` reports module,
+   import and type errors, not just parse errors. Keep single-file `check_text` for
+   unsaved buffers, add a driver unit test for a cross-file type error and an LSP unit test
+   that a duplicate module / unresolved import is published, and keep the existing stdio
+   process test green. Note the current LSP slice in "What just landed" below and update
+   the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1063,7 +1066,9 @@ it if asynchronous tests become supported.
   and delete runs are complete, and fuses a codegen-shaped `contains` row scan back into
   one `contains` call.
 - Module-level functions are copied into every sprite.
-- No LSP, no package manager, no MCP.
+- The LSP is minimal: stdio framing, lifecycle, and parse diagnostics per opened buffer;
+  no workspace analysis, salsa database, completions, hover or symbols yet.
+- No package manager, no MCP.
 
 ## Environment traps (also in AGENTS.md)
 

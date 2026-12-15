@@ -86,6 +86,15 @@ pub fn check_file(path: impl AsRef<Path>) -> io::Result<Vec<Diagnostic>> {
     Ok(diagnostics(&file.path, &file.text))
 }
 
+/// Parses and checks in-memory source as if it were the file at `path`,
+/// returning diagnostics in source order.
+///
+/// Editors use this on unsaved document contents, so it never touches the filesystem.
+#[must_use]
+pub fn check_text(path: impl AsRef<Path>, text: &str) -> Vec<Diagnostic> {
+    diagnostics(path.as_ref(), text)
+}
+
 /// Formats a file's contents without writing.
 #[must_use]
 pub fn formatted(text: &str) -> String {
@@ -161,5 +170,13 @@ mod tests {
         let text = "a\nbc\nd";
         let index = LineIndex::new(text);
         assert_eq!(index.line_col(text, 2), (2, 1));
+    }
+
+    #[test]
+    fn check_text_reports_parse_errors_without_touching_disk() {
+        let diagnostics = super::check_text("unsaved.hd", "module demo\nfn f() {\n  let = 1\n}\n");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].path, PathBuf::from("unsaved.hd"));
+        assert!(super::check_text("ok.hd", "module ok\nfn f() -> f64 { 1 }\n").is_empty());
     }
 }
