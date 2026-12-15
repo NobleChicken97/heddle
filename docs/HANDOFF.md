@@ -1,15 +1,14 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `7452b27`, working tree clean, CI run
->   [49598516594](https://github.com/NobleChicken97/heddle/actions/runs/49598516594) green
->   (gate + build/determinism/real VM); 336 tests. Quick check: `cargo test --workspace`; the
+> - **Safe state:** code state `5dd6e9d`, working tree clean, CI run
+>   [49600181479](https://github.com/NobleChicken97/heddle/actions/runs/49600181479) green
+>   (gate + build/determinism/real VM); 338 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `heddle-driver` owns the multi-file analysis
->   (`analyze_files`, `check_workspace_with` with unsaved-buffer overrides) shared by
->   `heddle-cli check` and `heddle-lsp`, which now publishes whole-project diagnostics for
->   the opened document using the workspace root from `initialize`. Next slice publishes
->   changed diagnostics for every affected file and clears them on `didClose`.
+> - **Shipped in this slice:** `heddle-lsp` now publishes changed diagnostics for every
+>   affected workspace file (clearing a fixed cross-file error elsewhere) and clears
+>   diagnostics on `didClose`, backed by `heddle-driver::check_workspace_files_with`.
+>   Next slice measures diagnostics latency against the M8 gate (< 100 ms on 5k lines).
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
