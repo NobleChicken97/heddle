@@ -1077,6 +1077,10 @@ impl Emitter<'_> {
                 let duration = self.input(block, "DURATION");
                 self.line(&format!("wait({duration})"));
             }
+            "control_wait_until" => {
+                let condition = self.input(block, "CONDITION");
+                self.line(&format!("wait_until({condition})"));
+            }
             "control_stop" => self.stop(block),
             "control_create_clone_of" => {
                 let option = self.input(block, "CLONE_OPTION");
@@ -3620,7 +3624,9 @@ fn variable_initial_is_boolean(target: &Target, name: &str) -> bool {
 fn variable_used_in_boolean_context(target: &Target, name: &str) -> bool {
     for block in target.blocks.values() {
         let inputs: &[&str] = match block.opcode.as_str() {
-            "control_if" | "control_if_else" | "control_repeat_until" => &["CONDITION"],
+            "control_if" | "control_if_else" | "control_repeat_until" | "control_wait_until" => {
+                &["CONDITION"]
+            }
             "operator_not" => &["OPERAND"],
             "operator_and" | "operator_or" => &["OPERAND1", "OPERAND2"],
             _ => continue,
@@ -4353,6 +4359,48 @@ mod tests {
         );
         assert!(source.contains("label = \"changed\""), "{source}");
         assert!(source.contains("if ready {"), "{source}");
+
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn decompiles_wait_until_and_its_boolean_condition() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("ready".to_owned(), json!(0)));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+        hat.next = Some("w".to_owned());
+
+        let mut wait = Block::new("control_wait_until");
+        wait.inputs
+            .insert("CONDITION".to_owned(), json!([2, "read"]));
+        wait.parent = Some("h".to_owned());
+
+        let mut read = Block::new("data_variable");
+        read.fields
+            .insert("VARIABLE".to_owned(), json!(["ready", "v1"]));
+        read.parent = Some("w".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("w".to_owned(), wait);
+        sprite.blocks.insert("read".to_owned(), read);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(
+            source.contains("var ready: bool = false"),
+            "a condition read must declare the variable bool: {source}"
+        );
+        assert!(source.contains("wait_until(ready)"), "{source}");
 
         let parsed = heddle_syntax::parse(source);
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());

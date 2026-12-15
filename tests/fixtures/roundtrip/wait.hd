@@ -1,0 +1,21 @@
+//! The `wait_until()` statement for the decompile round trip: `control_wait_until`
+//! must come back as `wait_until(...)`, and the rebuilt project must behave the same
+//! in the real VM. Cat waits for Driver to set `ready` on the next frame.
+
+global ready: bool = false
+
+sprite Cat {
+    var done: f64 = 0.0
+
+    when flag {
+        wait_until(ready)
+        done = 1.0
+    }
+}
+
+sprite Driver {
+    when flag {
+        wait(0.0)
+        ready = true
+    }
+}

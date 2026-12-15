@@ -64,8 +64,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 280 tests: 42 syntax, 33 hir, 77 codegen (including the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 30 sb3, 11 vmt, 7 driver, 5 pkg.
+- 282 tests: 42 syntax, 33 hir, 78 codegen (including the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 31 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -138,6 +138,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Builtins: `wait_until(condition)` lowers to `control_wait_until`.** The statement is in
+  `BUILTINS`, emits the condition in `CONDITION` (with a span diagnostic when missing),
+  yields and mutates in HIR, and decompiles back to `wait_until(...)`; a boolean variable
+  read only in a `wait_until` condition is now decompiled as `bool`. Codegen, decompiler
+  and HIR effects tests pin it, and `tests/fixtures/roundtrip/wait.hd` round-trips and
+  proves in the real VM that Cat waits until Driver sets `ready` on the next frame. 282
+  tests.
 - **Builtins: `check` rejects names with no codegen lowering.** Removed `self`, `pos`,
   `costume`, `keys` and `axis` from `heddle_hir::BUILTINS` (none has a Scratch block:
   `x`/`y` and `costume_number`/`costume_name` already cover the real mappings, `costume` is
@@ -681,12 +688,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Builtins: lower `wait_until(condition)`.** `heddle_hir::builtin_effects` already treats
-   `wait_until` as `yield + mutate` and `heddle-opt` lists `control_wait_until` as a barrier,
-   but no codegen arm emits it and it is not in `BUILTINS`. Add `wait_until` to `BUILTINS`,
-   lower the statement to `control_wait_until` with the condition in `CONDITION`, decompile
-   `control_wait_until` back to `wait_until(...)`, and cover it with codegen/decompiler tests
-   plus a real-VM test where another script flips the condition.
+1. **Builtins: make `std/math.hd` and `std/vec2.hd` buildable through `intrinsic::`.**
+   `std` calls `intrinsic::sqrt`/`sin`/`cos`/`atan2`/`round`/`floor`/`ceil`/`modulo`,
+   while codegen only accepts bare single-identifier callees and `check` accepts any
+   qualified call. Accept `intrinsic::<name>` for the math intrinsics that map to
+   `operator_mathop` (same lowering as the bare names) and `intrinsic::modulo(a, b)` ->
+   `operator_mod`, reject unknown or unsupported `intrinsic::` names with a span in `check`
+   and codegen, rewrite `atan2` in `std/math.hd` without an unsupported intrinsic (Scratch
+   has no atan2 block), and add a CI build/VM run of a std helper. Keep `intrinsic::atan2`
+   rejected rather than silently mislowered.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

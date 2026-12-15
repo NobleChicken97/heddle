@@ -436,6 +436,23 @@ jobs:
           grep -q 'touching("_edge_")' dist/rt-menus.hd
           cargo run -q -p heddle-cli -- build dist/rt-menus.hd --out dist/rt-menus-2.sb3
           node tools/vm-probe/diff.js dist/rt-menus.sb3 dist/rt-menus-2.sb3 --steps 40 --normalise
+          # The `wait_until()` statement decompiles back to itself, behaves the same, and
+          # blocks until another script flips its condition.
+          cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/wait.hd --out dist/rt-wait.sb3
+          cargo run -q -p heddle-cli -- decompile dist/rt-wait.sb3 --out dist/rt-wait.hd
+          grep -q "wait_until(ready)" dist/rt-wait.hd
+          cargo run -q -p heddle-cli -- build dist/rt-wait.hd --out dist/rt-wait-2.sb3
+          node tools/vm-probe/diff.js dist/rt-wait.sb3 dist/rt-wait-2.sb3 --steps 40 --normalise
+          cargo run -q -p heddle-cli -- run dist/rt-wait.sb3 --steps 1 --json > dist/rt-wait-early.json
+          node -e '
+            const d = require("./dist/rt-wait-early.json");
+            if (d.targets.Cat.variables.done !== "0") throw new Error(JSON.stringify(d));
+          '
+          cargo run -q -p heddle-cli -- run dist/rt-wait.sb3 --steps 20 --json > dist/rt-wait-late.json
+          node -e '
+            const d = require("./dist/rt-wait-late.json");
+            if (d.targets.Cat.variables.done !== "1") throw new Error(JSON.stringify(d));
+          '
 
       - name: structural diff finds the optimiser's changes
         run: |

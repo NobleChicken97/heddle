@@ -2839,6 +2839,17 @@ impl Compiler<'_> {
                 inputs.insert("DURATION".to_owned(), self.arg(file, args.first(), 1.0));
                 "control_wait"
             }
+            "wait_until" => {
+                let Some(condition) = args.first() else {
+                    self.report(file, call, "`wait_until` needs a condition");
+                    return;
+                };
+                inputs.insert(
+                    "CONDITION".to_owned(),
+                    self.lower_value(file, condition).input,
+                );
+                "control_wait_until"
+            }
             "move" => {
                 inputs.insert("STEPS".to_owned(), self.arg(file, args.first(), 10.0));
                 "motion_movesteps"
@@ -6064,6 +6075,45 @@ mod tests {
                         .is_some_and(|value| value[0] == "pop")
             }),
             "the sound menu names the requested sound"
+        );
+    }
+
+    #[test]
+    fn lowers_wait_until_statement() {
+        let out = build("sprite Cat { var ready: bool = false  when flag { wait_until(ready) } }");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let wait = blocks
+            .values()
+            .find(|block| block.opcode == "control_wait_until")
+            .expect("control_wait_until statement");
+        let condition = wait
+            .inputs
+            .get("CONDITION")
+            .expect("wait_until takes a condition");
+        let id = condition
+            .as_array()
+            .and_then(|parts| parts.get(1))
+            .and_then(|value| value.as_str())
+            .expect("condition points at a block");
+        let read = blocks.get(id).expect("condition block exists");
+        assert_eq!(read.opcode, "data_variable");
+        assert_eq!(
+            read.fields
+                .get("VARIABLE")
+                .and_then(|value| value.get(0))
+                .and_then(serde_json::Value::as_str),
+            Some("ready")
+        );
+
+        let missing = build("sprite Cat { when flag { wait_until() } }");
+        assert!(!missing.ok(), "wait_until needs a condition");
+        assert!(
+            missing.diagnostics.iter().any(|diagnostic| diagnostic
+                .message
+                .contains("`wait_until` needs a condition")),
+            "{:?}",
+            missing.diagnostics
         );
     }
 

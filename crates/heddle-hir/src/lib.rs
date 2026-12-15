@@ -319,6 +319,7 @@ pub const BUILTINS: &[&str] = &[
     "touching",
     "random",
     "wait",
+    "wait_until",
     "broadcast",
     "broadcast_and_wait",
     "play_sound",
@@ -1603,7 +1604,7 @@ mod tests {
     fn infers_effects_and_propagates_them() {
         let analysis = analyze(&[Source {
             path: "effects.hd",
-            text: "fn pure_add(a: f64, b: f64) -> f64 { a + b }\nfn mover() { change_x(1.0) }\nfn waiter() { wait(0.1) }\nfn caller() { mover() waiter() }\nfn reader() -> f64 { x() }\nfn mouse_reader() -> bool { mouse() }\nfn sound_waiter() { play_sound_and_wait(\"pop\") }\n",
+            text: "fn pure_add(a: f64, b: f64) -> f64 { a + b }\nfn mover() { change_x(1.0) }\nfn waiter() { wait(0.1) }\nfn caller() { mover() waiter() }\nfn reader() -> f64 { x() }\nfn mouse_reader() -> bool { mouse() }\nfn sound_waiter() { play_sound_and_wait(\"pop\") }\nfn until_waiter() { wait_until(true) }\n",
         }]);
         assert!(
             analysis.diagnostics.is_empty(),
@@ -1628,6 +1629,7 @@ mod tests {
         assert!(find("reader").volatile && !find("reader").mutates);
         assert!(find("mouse_reader").volatile && !find("mouse_reader").mutates);
         assert!(find("sound_waiter").yields && find("sound_waiter").mutates);
+        assert!(find("until_waiter").yields && find("until_waiter").mutates);
     }
 
     #[test]
