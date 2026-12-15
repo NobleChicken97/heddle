@@ -26,7 +26,8 @@ and every build is byte-for-byte reproducible.
 > with zero-based indexing, string joins and letter access, value-returning functions,
 > motion/sensing/looks reporters including `size()` (lowered to `looks_size`) and
 > `mouse()` (lowered to `sensing_mousedown`), sound playback through `play_sound`
-> (lowered to `sound_play` with a sound menu),
+> and blocking `play_sound_and_wait` (lowered to `sound_play` /
+> `sound_playuntildone` with a sound menu),
 > and a source map beside every build. The emitter also folds constants, applies algebraic
 > identities, removes constant branches, inlines small procedures and drops definitions
 > nothing calls; `heddle bench` reports the block reduction, and `heddle bench --vm` runs

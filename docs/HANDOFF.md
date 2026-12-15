@@ -65,8 +65,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 276 tests: 42 syntax, 31 hir, 76 codegen (including the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 29 sb3, 11 vmt, 7 driver, 5 pkg.
+- 278 tests: 42 syntax, 31 hir, 77 codegen (including the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 30 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -130,6 +130,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Sound: `play_sound_and_wait()` is distinct from `play_sound()`.** The new builtin
+  lowers to blocking `sound_playuntildone` (with the same `sound_sounds_menu` shadow) and is
+  `yield + mutate` in HIR, so the decompiler no longer rewrites a waiting sound as a
+  non-blocking one. Codegen and decompiler tests pin both block shapes, the HIR effects test
+  pins the yield, and a local build -> decompile -> rebuild VM diff of the blocking form
+  matched. 278 tests.
 - **CI: menu-input decompile round trip.** `tests/fixtures/roundtrip/menus.hd` uses
   `key_pressed("space")` and `touching("edge")`; the decompile round-trip CI step builds,
   decompiles, greps for `key_pressed("space")` and `touching("_edge_")`, rebuilds and
@@ -654,13 +660,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Sound: distinguish `play_sound_and_wait()` from `play_sound()`.** The decompiler maps
-   both `sound_play` and `sound_playuntildone` to `play_sound`, so a project using
-   `sound_playuntildone` rebuilds as non-blocking `sound_play` and changes behaviour. Add a
-   `play_sound_and_wait()` builtin (matching `broadcast_and_wait`) that lowers to
-   `sound_playuntildone`, mark it mutating in HIR, decompile `sound_playuntildone` to
-   `play_sound_and_wait()`, and cover both block shapes and mappings with codegen and
-   decompiler tests.
+1. **CI: round-trip blocking `play_sound_and_wait()` through decompile.** Add the blocking
+   call to `tests/fixtures/roundtrip/sound.hd` (or a new fixture), extend the decompile
+   round-trip CI step to grep for `play_sound_and_wait("pop")`, rebuild and VM-diff against
+   the original, and prove both `sound_play` and `sound_playuntildone` survive.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

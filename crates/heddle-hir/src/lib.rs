@@ -327,6 +327,7 @@ pub const BUILTINS: &[&str] = &[
     "broadcast",
     "broadcast_and_wait",
     "play_sound",
+    "play_sound_and_wait",
     "goto",
     "move",
     "turn",
@@ -605,7 +606,7 @@ fn called_name(call: &SyntaxNode) -> Option<String> {
 fn builtin_effects(name: &str) -> Effects {
     let mut effects = Effects::default();
     match name {
-        "wait" | "broadcast_and_wait" | "wait_until" => {
+        "wait" | "broadcast_and_wait" | "wait_until" | "play_sound_and_wait" => {
             effects.yields = true;
             effects.mutates = true;
         }
@@ -1565,7 +1566,7 @@ mod tests {
     fn infers_effects_and_propagates_them() {
         let analysis = analyze(&[Source {
             path: "effects.hd",
-            text: "fn pure_add(a: f64, b: f64) -> f64 { a + b }\nfn mover() { change_x(1.0) }\nfn waiter() { wait(0.1) }\nfn caller() { mover() waiter() }\nfn reader() -> f64 { x() }\nfn mouse_reader() -> bool { mouse() }\n",
+            text: "fn pure_add(a: f64, b: f64) -> f64 { a + b }\nfn mover() { change_x(1.0) }\nfn waiter() { wait(0.1) }\nfn caller() { mover() waiter() }\nfn reader() -> f64 { x() }\nfn mouse_reader() -> bool { mouse() }\nfn sound_waiter() { play_sound_and_wait(\"pop\") }\n",
         }]);
         assert!(
             analysis.diagnostics.is_empty(),
@@ -1589,6 +1590,7 @@ mod tests {
         assert!(find("caller").yields && find("caller").mutates);
         assert!(find("reader").volatile && !find("reader").mutates);
         assert!(find("mouse_reader").volatile && !find("mouse_reader").mutates);
+        assert!(find("sound_waiter").yields && find("sound_waiter").mutates);
     }
 
     #[test]

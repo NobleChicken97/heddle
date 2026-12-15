@@ -2911,14 +2911,18 @@ impl Compiler<'_> {
                 inputs.insert("CLONE_OPTION".to_owned(), as_menu(menu.clone()));
                 "control_create_clone_of"
             }
-            "play_sound" => {
+            "play_sound" | "play_sound_and_wait" => {
                 let name = args
                     .first()
                     .map(|arg| unquote(arg.text().to_string().as_str()))
                     .unwrap_or_else(|| "pop".to_owned());
                 let menu = self.menu("sound_sounds_menu", "SOUND_MENU", &name);
                 inputs.insert("SOUND_MENU".to_owned(), as_menu(menu.clone()));
-                "sound_play"
+                if callee == "play_sound" {
+                    "sound_play"
+                } else {
+                    "sound_playuntildone"
+                }
             }
             "add_to" => {
                 let Some(list) = args.first().and_then(|arg| self.list_ref(arg)) else {
@@ -6025,6 +6029,31 @@ mod tests {
         assert!(
             play.inputs.contains_key("SOUND_MENU"),
             "play_sound takes a sound menu"
+        );
+        assert!(
+            blocks.values().any(|block| {
+                block.opcode == "sound_sounds_menu"
+                    && block
+                        .fields
+                        .get("SOUND_MENU")
+                        .is_some_and(|value| value[0] == "pop")
+            }),
+            "the sound menu names the requested sound"
+        );
+    }
+
+    #[test]
+    fn lowers_play_sound_and_wait_statement() {
+        let out = build("sprite Cat { when flag { play_sound_and_wait(\"pop\") } }");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let play = blocks
+            .values()
+            .find(|block| block.opcode == "sound_playuntildone")
+            .expect("sound_playuntildone statement");
+        assert!(
+            play.inputs.contains_key("SOUND_MENU"),
+            "play_sound_and_wait takes a sound menu"
         );
         assert!(
             blocks.values().any(|block| {

@@ -1117,8 +1117,9 @@ impl Emitter<'_> {
                 let costume = self.input(block, "COSTUME");
                 self.line(&format!("switch_costume({costume})"));
             }
-            "sound_play" | "sound_playuntildone" => {
-                self.call_statement(block, "play_sound", "SOUND_MENU")
+            "sound_play" => self.call_statement(block, "play_sound", "SOUND_MENU"),
+            "sound_playuntildone" => {
+                self.call_statement(block, "play_sound_and_wait", "SOUND_MENU")
             }
             other => {
                 self.warn(format!("unsupported statement `{other}`"));
@@ -4132,6 +4133,41 @@ mod tests {
         assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
         assert!(
             decompiled.source.contains("play_sound(\"pop\")"),
+            "{}",
+            decompiled.source
+        );
+    }
+
+    #[test]
+    fn decompiles_play_sound_and_wait() {
+        let mut sprite = Target::sprite("Cat", 1);
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+
+        let mut play = Block::new("sound_playuntildone");
+        play.inputs
+            .insert("SOUND_MENU".to_owned(), json!([1, "menu"]));
+        play.parent = Some("h".to_owned());
+
+        let mut menu = Block::new("sound_sounds_menu");
+        menu.shadow = true;
+        menu.fields.insert("SOUND_MENU".to_owned(), json!(["pop"]));
+
+        hat.next = Some("s".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("s".to_owned(), play);
+        sprite.blocks.insert("menu".to_owned(), menu);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(
+            decompiled.source.contains("play_sound_and_wait(\"pop\")"),
             "{}",
             decompiled.source
         );
