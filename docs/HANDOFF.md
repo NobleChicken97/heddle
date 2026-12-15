@@ -1,13 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `15a0b83`, working tree clean, CI run
->   [49523971070](https://github.com/NobleChicken97/heddle/actions/runs/49523971070) green
->   (8/8); 298 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `for` range loop variables are loop-local: the range path
->   allocates a fresh variable in a pushed loop scope, so an outer `i` survives;
->   `tests/fixtures/pass/kit.hd` VM-verifies it in CI (25 fixture tests). Next slice
->   reconstructs `for` range loops in the decompiler.
+> - **Safe state:** code state `c011558`, working tree clean, CI run
+>   [49526776422](https://github.com/NobleChicken97/heddle/actions/runs/49526776422) green
+>   (8/8); 300 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** decompile reconstructs codegen's lowered range loop
+>   (`set`/`repeat`/`change`) as `for i in a..b`, hiding the loop variable declaration
+>   (nested and shadowed names stay distinct); `tests/fixtures/roundtrip/for_range.hd`
+>   round-trips through a VM diff in CI. Next slice reconstructs `for x in xs` list loops.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -94,7 +94,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49523971070](https://github.com/NobleChicken97/heddle/actions/runs/49523971070)
+- Latest green run: [49526776422](https://github.com/NobleChicken97/heddle/actions/runs/49526776422)
+  on `c011558` (range loop decompile): 8/8, including MSRV 1.85, macOS, Windows and
+  the real-VM e2e job.
+- Earlier green run: [49523971070](https://github.com/NobleChicken97/heddle/actions/runs/49523971070)
   on `15a0b83` (loop-local range variables): 8/8, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
 - Earlier green run: [49520905952](https://github.com/NobleChicken97/heddle/actions/runs/49520905952)
