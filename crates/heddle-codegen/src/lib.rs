@@ -8153,14 +8153,18 @@ mod tests {
 
     #[test]
     fn decompiled_list_loop_reconstructs_for_head() {
-        let src = "sprite Cat {\n    var total: f64 = 0\n    when flag {\n        let xs: list<f64> = [1, 2, 3]\n        for x in xs {\n            total += x\n        }\n        let ys: list<f64> = [4, 5]\n        for y in ys {\n            total += y * 2.0\n        }\n    }\n}\n";
+        let src = "sprite Cat {\n    var total: f64 = 0\n    when flag {\n        let xs: list<f64> = [1, 2, 3]\n        for x in xs {\n            total += x\n        }\n        let ys: list<f64> = [4, 5]\n        for y in ys {\n            total += y * 2.0\n        }\n        for x in xs {\n            total += x * 10.0\n        }\n    }\n}\n";
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
         let bytes = out.sb3().to_bytes().expect("bytes");
         let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
         let source = &decompiled.source;
-        assert!(source.contains("for x in xs {"), "{source}");
+        assert!(source.contains("let xs: list<f64> = [1, 2, 3]"), "{source}");
+        assert!(source.contains("let ys: list<f64> = [4, 5]"), "{source}");
+        assert_eq!(source.matches("for x in xs {").count(), 2, "{source}");
         assert!(source.contains("for y in ys {"), "{source}");
+        assert!(!source.contains("var xs:"), "{source}");
+        assert!(!source.contains("var ys:"), "{source}");
         assert!(!source.contains("var x:"), "{source}");
         assert!(!source.contains("var y:"), "{source}");
         assert!(!source.contains("__heddle_tmp_"), "{source}");
@@ -8190,6 +8194,24 @@ mod tests {
             },
         );
         assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+        assert!(
+            heddle_sb3::diff_projects(&out.sb3().project, &rebuilt.sb3().project).is_empty(),
+            "a local list literal loop must rebuild structurally identical: {source}"
+        );
+    }
+
+    #[test]
+    fn list_used_by_two_scripts_stays_a_sprite_declaration() {
+        let src = "sprite Cat {\n    var xs: list<f64> = []\n    when flag {\n        clear_list(xs)\n        add_to(xs, 1)\n        say(length(xs))\n    }\n    when key(\"space\") {\n        say(length(xs))\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(source.contains("var xs: list<f64> = []"), "{source}");
+        assert!(source.contains("clear_list(xs)"), "{source}");
+        assert!(source.contains("add_to(xs, 1)"), "{source}");
+        assert!(!source.contains("let xs:"), "{source}");
     }
 
     #[test]

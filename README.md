@@ -51,8 +51,10 @@ and every build is byte-for-byte reproducible.
 > blocks, with a branch that has no tail left in statement form, and a tail expression
 > that would otherwise continue the statement before it separated with `;`), `for` loops over
 > ranges, scalar lists and packed struct lists (including a loop variable
-> name reused by a second loop and a nested range loop keeping the shadowed outer
-> loop's name; lowered heads fuse back with the loop variable or its leaf
+> name reused by a second loop, a nested range loop keeping the shadowed outer loop's
+> name, and a single-script local list initialiser rebuilt as `let xs: list<T> = [...]`
+> instead of a sprite declaration plus clear and add statements; lowered heads fuse back
+> with the loop variable or its leaf
 > variables and the index temporary hidden, and struct definitions used only by hidden
 > loop variables are dropped),
 > sound statements and their menus, math intrinsics (`sqrt`, `floor`, `round`,

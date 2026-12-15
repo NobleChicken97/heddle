@@ -418,6 +418,7 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             inline_values: BTreeMap::new(),
             struct_value_ifs: Vec::new(),
             hidden_temps,
+            hidden_lists: BTreeSet::new(),
             ret_var: None,
             ret_struct: None,
             depth: 0,
@@ -533,6 +534,8 @@ struct Emitter<'a> {
     struct_value_ifs: Vec<ValueIf>,
     /// Compiler temporaries consumed by reconstructed row scans.
     hidden_temps: BTreeSet<String>,
+    /// Lists reconstructed as a local `let` literal instead of a sprite declaration.
+    hidden_lists: BTreeSet<String>,
     ret_var: Option<String>,
     ret_struct: Option<FnReturn>,
     depth: usize,
@@ -667,7 +670,7 @@ impl Emitter<'_> {
         }
         for (name, items) in target.lists.values() {
             // A struct-of-arrays column is reconstructed as one field of its collection.
-            if self.packed_lookup(name).is_some() {
+            if self.packed_lookup(name).is_some() || self.hidden_lists.contains(name) {
                 continue;
             }
             let text = list_is_text(target, name) || items.iter().any(|value| !numeric(value));
@@ -1104,6 +1107,11 @@ impl Emitter<'_> {
                         cursor = after;
                         continue;
                     }
+                }
+                if let Some((line, after)) = self.fused_list_literal(&id, &block) {
+                    self.line(&line);
+                    cursor = after;
+                    continue;
                 }
             }
             // And a `delete_at` on a packed collection removes the same row from every
@@ -1781,6 +1789,66 @@ impl Emitter<'_> {
         })
     }
 
+    /// Fuses a scalar list's `clear_list(xs)` plus `add_to(xs, ...)` initialisation run into
+    /// one local `let xs: list<T> = [ ... ]` when only this script references the list and
+    /// nothing earlier in it reads the list. This restores the source declaration position,
+    /// including codegen's local allocation order behind the `$N` variable names.
+    fn fused_list_literal(
+        &mut self,
+        clear_id: &str,
+        clear: &Block,
+    ) -> Option<(String, Option<Id>)> {
+        let raw = self.field(clear, "LIST")?;
+        if self.packed_lookup(&raw).is_some() {
+            return None;
+        }
+        let items = self
+            .target
+            .lists
+            .values()
+            .find(|(name, _)| name == &raw)
+            .map(|(_, items)| items.clone())?;
+        if !items.is_empty() {
+            return None;
+        }
+        let root = script_root_of(self.target, clear_id)?;
+        for (id, block) in &self.target.blocks {
+            if id != &root && block.top_level && script_references_list(self.target, id, &raw) {
+                return None;
+            }
+        }
+        match script_list_used_before(self.target, &root, &raw, clear_id, 64) {
+            Some(false) => {}
+            _ => return None,
+        }
+        let mut adds = Vec::new();
+        let mut cursor = clear.next.clone();
+        while let Some(id) = cursor.clone() {
+            let Some(block) = self.target.blocks.get(&id).cloned() else {
+                cursor = None;
+                break;
+            };
+            if block.opcode != "data_addtolist"
+                || self.field(&block, "LIST").as_deref() != Some(raw.as_str())
+            {
+                break;
+            }
+            let next = block.next.clone();
+            adds.push(block);
+            cursor = next;
+        }
+        let elem = if list_is_text(self.target, &raw) {
+            "str"
+        } else {
+            "f64"
+        };
+        let values: Vec<String> = adds.iter().map(|block| self.input(block, "ITEM")).collect();
+        let name = self.name(&raw);
+        self.hidden_lists.insert(raw);
+        let line = format!("let {name}: list<{elem}> = [{}]", values.join(", "));
+        Some((line, cursor))
+    }
+
     /// Recovers a nested loop's original variable name from codegen's `name$N` suffix when
     /// the base name belongs to another hidden loop variable. The rebuilt loop then shadows
     /// the outer loop the way the source did, and codegen allocates the same `name$N`
@@ -1880,7 +1948,11 @@ impl Emitter<'_> {
             }
         }
 
-        let name = self.name(&loop_var);
+        let name = if let Some(name) = self.shadowed_loop_base_name(&loop_var) {
+            name
+        } else {
+            self.name(&loop_var)
+        };
         let list = self.name(&list_raw);
         self.hidden_vars.insert(loop_var);
         self.hidden_vars.insert(temp);
@@ -5820,6 +5892,126 @@ fn strip_copy_suffix(text: &str) -> &str {
         }
     }
     text
+}
+
+fn script_root_of(target: &Target, id: &str) -> Option<Id> {
+    let mut cursor = id.to_owned();
+    for _ in 0..4096 {
+        let block = target.blocks.get(&cursor)?;
+        if block.top_level {
+            return Some(cursor);
+        }
+        cursor = block.parent.clone()?;
+    }
+    None
+}
+
+/// Whether a block's fields or reporter inputs name a Scratch list.
+fn block_uses_list(target: &Target, block: &Block, raw: &str, depth: usize) -> bool {
+    if field_text(block, "LIST").as_deref() == Some(raw) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    block
+        .inputs
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "SUBSTACK" | "SUBSTACK2"))
+        .any(|(_, value)| value_uses_list(target, value, raw, depth - 1))
+}
+
+fn value_uses_list(target: &Target, value: &Value, raw: &str, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(parts) = value.as_array() else {
+        return false;
+    };
+    if parts.first().and_then(Value::as_u64) == Some(13)
+        && parts.get(1).and_then(Value::as_str) == Some(raw)
+    {
+        return true;
+    }
+    if matches!(parts.first().and_then(Value::as_u64), Some(1..=3)) {
+        if let Some(id) = parts.get(1).and_then(Value::as_str) {
+            if let Some(block) = target.blocks.get(id) {
+                if block_uses_list(target, block, raw, depth - 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    parts
+        .iter()
+        .any(|part| part.is_array() && value_uses_list(target, part, raw, depth - 1))
+}
+
+/// Whether a top-level script references a Scratch list anywhere in its chains or inputs.
+fn script_references_list(target: &Target, root: &str, raw: &str) -> bool {
+    fn walk(target: &Target, start: Option<&str>, raw: &str, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let mut cursor = start.map(str::to_owned);
+        for _ in 0..4096 {
+            let Some(id) = cursor else {
+                return false;
+            };
+            let Some(block) = target.blocks.get(&id) else {
+                return false;
+            };
+            if block_uses_list(target, block, raw, 16) {
+                return true;
+            }
+            for key in ["SUBSTACK", "SUBSTACK2"] {
+                if let Some(child) = block.inputs.get(key).and_then(value_block_id) {
+                    if walk(target, Some(&child), raw, depth - 1) {
+                        return true;
+                    }
+                }
+            }
+            cursor = block.next.clone();
+        }
+        false
+    }
+    walk(target, Some(root), raw, 64)
+}
+
+/// Reports whether the script references `raw` before reaching `stop`.
+/// `Some(true)` means a reference comes first, `Some(false)` means `stop` did, and `None`
+/// means `stop` is not on this script.
+fn script_list_used_before(
+    target: &Target,
+    start: &str,
+    raw: &str,
+    stop: &str,
+    depth: usize,
+) -> Option<bool> {
+    if depth == 0 {
+        return None;
+    }
+    let mut cursor = Some(start.to_owned());
+    for _ in 0..4096 {
+        let id = cursor?;
+        if id == stop {
+            return Some(false);
+        }
+        let block = target.blocks.get(&id)?;
+        if block_uses_list(target, block, raw, 16) {
+            return Some(true);
+        }
+        for key in ["SUBSTACK", "SUBSTACK2"] {
+            if let Some(child) = block.inputs.get(key).and_then(value_block_id) {
+                if let Some(result) = script_list_used_before(target, &child, raw, stop, depth - 1)
+                {
+                    return Some(result);
+                }
+            }
+        }
+        cursor = block.next.clone();
+    }
+    None
 }
 
 fn value_block_id(value: &Value) -> Option<Id> {
