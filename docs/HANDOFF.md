@@ -134,6 +134,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **CI: blocking sound decompile round trip.** `tests/fixtures/roundtrip/sound.hd` now calls
+  both `play_sound("pop")` and `play_sound_and_wait("pop")`; CI greps for both and for the
+  costume name, rebuilds and VM-diffs the fixture. 278 tests.
 - **Sound: `play_sound_and_wait()` is distinct from `play_sound()`.** The new builtin
   lowers to blocking `sound_playuntildone` (with the same `sound_sounds_menu` shadow) and is
   `yield + mutate` in HIR, so the decompiler no longer rewrites a waiting sound as a
@@ -664,10 +667,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **CI: round-trip blocking `play_sound_and_wait()` through decompile.** Add the blocking
-   call to `tests/fixtures/roundtrip/sound.hd` (or a new fixture), extend the decompile
-   round-trip CI step to grep for `play_sound_and_wait("pop")`, rebuild and VM-diff against
-   the original, and prove both `sound_play` and `sound_playuntildone` survive.
+1. **CI: run the VM harness on Node 24 instead of the EOL Node 20.** The e2e job still sets
+   `node-version: 20` for `tools/vm-probe`, although the actions themselves now run on
+   Node 24. Bump it to `24`, confirm `npm ci`, `probe.js`, `diff.js` and `check-map.js` stay
+   green (the local harness already runs on Node 26), and update the handoff.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
