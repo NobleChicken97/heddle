@@ -7880,7 +7880,7 @@ mod tests {
             "a non-codegen shape must not become contains: {source}"
         );
         assert!(
-            source.contains("var __heddle_tmp_1: bool = false"),
+            source.contains("var __heddle_tmp_1: bool\n"),
             "an unreconstructed scan must keep its temporaries: {source}"
         );
         let parsed = parse(source);
@@ -8057,7 +8057,7 @@ mod tests {
         let source = &decompiled.source;
 
         assert!(
-            source.contains("var ready: bool = false"),
+            source.contains("var ready: bool\n"),
             "boolean-context use must type the variable bool: {source}"
         );
         assert!(
@@ -8457,7 +8457,7 @@ mod tests {
         let bytes = out.sb3().to_bytes().expect("bytes");
         let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
         let source = &decompiled.source;
-        assert!(source.contains("var i: f64 = 0"), "{source}");
+        assert!(source.contains("var i: f64\n"), "{source}");
         assert!(source.contains("i = 7"), "{source}");
         assert!(source.contains("for i_2 in 0..3 {"), "{source}");
         assert!(!source.contains("var i_2:"), "{source}");

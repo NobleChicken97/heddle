@@ -5,11 +5,12 @@
 >   [49568372504](https://github.com/NobleChicken97/heddle/actions/runs/49568372504) green
 >   (gate + build/determinism/real VM); 315 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** decompile declares a reconstructed struct variable whose
->   leaves are all the stored integer zero without an initialiser, so `bounce` rebuilds with
->   no structural differences and keeps default `0`; decompile and codegen tests cover it.
->   Next slice does the same for scalar variables (`var n: f64 = 0`, `var label: str = ""`)
->   so `hello`, `compare` and `optimize` also rebuild with no structural differences.
+> - **Shipped in this slice:** decompile declares a scalar variable whose stored value is
+>   the integer zero without an initialiser, so `hello`, `compare` and `optimize` keep their
+>   default integer zero; every example and the aggregate now rebuild with no structural
+>   differences, and CI asserts `heddle diff` before each VM diff. Next slice decompiles
+>   `operator_mod` as `intrinsic::modulo(a, b)` so `math.hd` rebuilds structurally identical
+>   instead of folding `7 % 4`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -72,8 +73,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 315 tests: 42 syntax, 34 hir, 106 codegen (104 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 35 sb3, 11 vmt, 7 driver, 5 pkg.
+- 316 tests: 42 syntax, 34 hir, 106 codegen (104 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 36 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -222,6 +223,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: default scalar variables omit their initialiser.** A scalar Scratch variable
+  whose stored value is the integer zero (a default or hoisted-local variable) is declared
+  without `= 0`, `= ""` or `= false`, so rebuilding keeps the default integer zero instead of
+  folding `0.0`/`""`; a decompile unit test covers `f64`/`str`/`bool` defaults and the
+  affected decompile/codegen assertions expect the bare declaration. CI now runs
+  `heddle diff` for every example round trip and the aggregate before the VM diff; all eight
+  examples and the aggregate report no structural differences (316 tests).
 - **Decompiler: all-default struct variables omit their initialiser.** A reconstructed struct
   variable whose leaves are all the stored integer zero is declared as `var step: Step`
   without `= .{ x: 0, y: 0 }`, so rebuilding keeps the default integer zero that the original
@@ -930,15 +938,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: omit default initialisers for scalar variables too.** A scalar Scratch
-   variable whose stored value is the integer zero comes from a default/uninitialised
-   declaration, but the decompiler writes `var n: f64 = 0`, `var label: str = ""` or
-   `var ok: bool = false`, which codegen then folds as a float `0.0` or text value, so
-   `hello` (`__heddle_arg_steps`), `compare` (`n`) and `optimize` (`total`, `label`, `scaled`)
-   still differ structurally (`0 -> 0.0` / `0 -> ""`). Declare such a scalar variable without
-   an initialiser when its stored value is the integer zero (keeping explicit types), update
-   the affected decompile/codegen/CI expectations, and prove `heddle diff` reports no
-   structural differences for all eight examples while the VM traces still match.
+1. **Decompiler: reconstruct `operator_mod` as `intrinsic::modulo`.** `math.hd` compiles
+   `intrinsic::modulo(7.0, 4.0)` to `operator_mod`, but the decompiler renders `operator_mod`
+   as `(7 % 4)`, which rebuild folds to `3`, so the `math` fixture still differs structurally
+   (`operator_mod: 1 -> 0`). Render `operator_mod` as `intrinsic::modulo(a, b)` (matching the
+   source form and preserving the opcode), add/update a decompile unit test, and assert
+   `heddle diff` reports no structural differences for `math.hd` in CI while the VM trace
+   still matches.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -952,10 +958,10 @@ it if asynchronous tests become supported.
   ranks opcodes; it does not predict nanoseconds elsewhere. Re-run `heddle bench
   --calibrate` on the machine that matters, and treat a change in the arithmetic/read ratio
   as a reason to re-check the hoisting break-even.
-- A decompiled aggregate is behaviourally equal; `bounce`, `inventory`, `particles`,
-  `strings` and `function` rebuild structurally identical. `hello`, `compare` and `optimize`
-  still differ only in scalar default initialiser formatting (`0` vs `0.0` / `0` vs `""`).
-  The VM traces match (principle 6: the VM is the oracle).
+- A decompiled aggregate is behaviourally equal and structurally identical, and every
+  example rebuilds with no structural differences (`heddle diff` asserts this in CI). The
+  `struct_fn` round-trip fixture still differs structurally (an extra `call_N` temporary and
+  `control_stop` block); its VM trace matches (principle 6: the VM is the oracle).
 - Decompiler: a group whose appends are partial or reordered (or whose field path
   conflicts) stays flat.
 - Hoisting: dead-declaration elimination (variables and lists) exists only behind a

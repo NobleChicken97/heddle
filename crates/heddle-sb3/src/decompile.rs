@@ -648,7 +648,10 @@ impl Emitter<'_> {
                 continue;
             }
             let (ty, initial) = self.variable_parts(name, value);
-            declarations.push(format!("{keyword} {}: {ty} = {initial}", self.name(name)));
+            declarations.push(match initial {
+                Some(initial) => format!("{keyword} {}: {ty} = {initial}", self.name(name)),
+                None => format!("{keyword} {}: {ty}", self.name(name)),
+            });
         }
         for index in 0..self.struct_vars.len() {
             if self.struct_vars[index]
@@ -689,7 +692,11 @@ impl Emitter<'_> {
     }
 
     /// The declared type and rendered initial value of one scalar Scratch variable.
-    fn variable_parts(&mut self, name: &str, value: &Value) -> (&'static str, String) {
+    ///
+    /// A stored integer zero is a default (or hoisted-local) variable, so no initialiser
+    /// is emitted: rebuilding keeps the default integer zero instead of folding `0.0` or
+    /// `""`, which would change the stored project shape.
+    fn variable_parts(&mut self, name: &str, value: &Value) -> (&'static str, Option<String>) {
         // Hoisted locals start at 0 whatever their type, so the initial value alone
         // is not enough: scan assignments for a text value. Boolean evidence wins
         // over text because a bool literal is stored as the text `true`/`false`.
@@ -702,7 +709,9 @@ impl Emitter<'_> {
         } else {
             "f64"
         };
-        // A hoisted string local starts at 0; `0` is not a valid `str` initialiser.
+        if value.as_i64() == Some(0) {
+            return (ty, None);
+        }
         // A bool variable's stored literal is the text `true`/`false`; `0` is false.
         let initial = if boolean {
             match value {
@@ -715,7 +724,7 @@ impl Emitter<'_> {
         } else {
             self.literal(value)
         };
-        (ty, initial)
+        (ty, Some(initial))
     }
 
     fn struct_var_declaration(&mut self, keyword: &str, index: usize) -> String {
@@ -6014,7 +6023,7 @@ mod tests {
             decompiled.source
         );
         assert!(
-            decompiled.source.contains("var n: f64 = 0"),
+            decompiled.source.contains("var n: f64\n"),
             "{}",
             decompiled.source
         );
@@ -6457,7 +6466,7 @@ mod tests {
         let source = &decompiled.source;
         assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
         assert!(
-            source.contains("var ready: bool = false"),
+            source.contains("var ready: bool\n"),
             "a condition read must declare the variable bool: {source}"
         );
         assert!(source.contains("wait_until(ready)"), "{source}");
@@ -6972,6 +6981,60 @@ mod tests {
     }
 
     #[test]
+    fn default_scalar_variables_omit_their_initialiser() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("n".to_owned(), Value::from(0)));
+        sprite
+            .variables
+            .insert("v2".to_owned(), ("label".to_owned(), Value::from(0)));
+        sprite
+            .variables
+            .insert("v3".to_owned(), ("ready".to_owned(), Value::from(0)));
+        sprite
+            .variables
+            .insert("v4".to_owned(), ("radius".to_owned(), Value::from(2.0)));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+        let mut set = Block::new("data_setvariableto");
+        set.fields
+            .insert("VARIABLE".to_owned(), json!(["label", "v2"]));
+        set.inputs.insert("VALUE".to_owned(), input::text("stub"));
+        set.parent = Some("h".to_owned());
+        let mut check = Block::new("control_if");
+        check
+            .inputs
+            .insert("CONDITION".to_owned(), json!([2, "read"]));
+        check.parent = Some("s".to_owned());
+        let mut read = Block::new("data_variable");
+        read.fields
+            .insert("VARIABLE".to_owned(), json!(["ready", "v3"]));
+        read.parent = Some("i".to_owned());
+        hat.next = Some("s".to_owned());
+        set.next = Some("i".to_owned());
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("s".to_owned(), set);
+        sprite.blocks.insert("i".to_owned(), check);
+        sprite.blocks.insert("read".to_owned(), read);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(source.contains("var n: f64\n"), "{source}");
+        assert!(source.contains("var label: str\n"), "{source}");
+        assert!(source.contains("var ready: bool\n"), "{source}");
+        assert!(source.contains("var radius: f64 = 2.0"), "{source}");
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
     fn reconstructs_a_stage_struct_variable_as_global() {
         let mut stage = Target::stage();
         stage
@@ -7126,8 +7189,8 @@ mod tests {
         let decompiled = decompile_project(&project);
         let source = &decompiled.source;
         assert!(!source.contains("struct A"), "{source}");
-        assert!(source.contains("var a_x: f64 = 0"), "{source}");
-        assert!(source.contains("var a_y: f64 = 0"), "{source}");
+        assert!(source.contains("var a_x: f64\n"), "{source}");
+        assert!(source.contains("var a_y: f64\n"), "{source}");
         let parsed = heddle_syntax::parse(source);
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
     }

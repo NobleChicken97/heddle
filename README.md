@@ -65,7 +65,8 @@ and every build is byte-for-byte reproducible.
 > signatures with call results rendered as one assignment or dotted field access, scalar
 > call temporaries inlined into the expression that reads them once while multi-use
 > temporaries keep their `let`, scalar procedure parameters and returns typed `f64` /
-> `str` / `bool` from `%b`, return-slot
+> `str` / `bool` from `%b`, defaulted scalar variables declared without an initialiser so
+> rebuilding keeps their stored integer zero, return-slot
 > writes, text uses and call-site literals, compiler temporaries consumed by fused
 > statements hidden from declarations, and
 > struct-of-arrays collections

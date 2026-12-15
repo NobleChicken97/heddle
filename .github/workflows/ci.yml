@@ -373,6 +373,7 @@ jobs:
             cargo run -q -p heddle-cli -- build "examples/$name.hd" --out "dist/rt-$name.sb3"
             cargo run -q -p heddle-cli -- decompile "dist/rt-$name.sb3" --out "dist/rt-$name.hd"
             cargo run -q -p heddle-cli -- build "dist/rt-$name.hd" --out "dist/rt-$name-2.sb3"
+            cargo run -q -p heddle-cli -- diff "dist/rt-$name.sb3" "dist/rt-$name-2.sb3"
             node tools/vm-probe/diff.js "dist/rt-$name.sb3" "dist/rt-$name-2.sb3" --steps 40 --normalise
           done
           # The aggregate build holds every example in one project, so it carries several
@@ -380,6 +381,7 @@ jobs:
           # compiles, and the rebuilt project must behave the same.
           cargo run -q -p heddle-cli -- decompile dist/hello.sb3 --out dist/rt-aggregate.hd
           cargo run -q -p heddle-cli -- build dist/rt-aggregate.hd --out dist/rt-aggregate.sb3
+          cargo run -q -p heddle-cli -- diff dist/hello.sb3 dist/rt-aggregate.sb3
           node tools/vm-probe/diff.js dist/hello.sb3 dist/rt-aggregate.sb3 --steps 40 --normalise
           # A nested packed struct list decompiles back into nested structs and the
           # rebuilt project must behave identically in the real VM.
