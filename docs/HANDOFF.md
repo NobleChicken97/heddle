@@ -182,6 +182,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: struct-valued `if` assigned to a struct variable reconstructs inline.**
+  After a matched struct-valued value-if, `assign_struct_expr` emits one copy temporary per
+  leaf (`__heddle_tmp_M = leaf_temp`) and one destination leaf store per field
+  (`var.field = __heddle_tmp_M`). Decompile now matches that exact copy-then-store sequence,
+  maps every leaf temporary through the copy to its destination struct variable's leaf path,
+  renders one `var = if c { .{ ... } } else { .{ ... } }` assignment, and hides both the
+  branch temporaries and the copy temporaries; `tests/fixtures/roundtrip/if_expr.hd` and the
+  codegen round-trip test now include a struct-variable assignment and still VM-diff in CI
+  (305 tests).
 - **Decompiler: value-position `if` expressions reconstruct inline.** A matched
   `control_if_else` chain whose branches store one shared `__heddle_tmp_N` and whose next
   statement reads it once becomes an inline `if c { a } else { b }` expression (`else if`
@@ -819,17 +828,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct a struct-valued `if` assigned to a struct variable.** A
-   matched struct-valued value-if whose leaves feed `let w: Vec2 = if c { .{...} } else
-   { .{...} }` is lowered by `assign_struct_expr` into leaf temporaries, then
-   `__heddle_tmp_M = __heddle_tmp_N` copies per leaf in field order, then one store per
-   destination leaf (`w.x = __heddle_tmp_M`, `w.y = ...`); the current slice handles only
-   direct struct-literal consumers (packed `add_to` and struct call arguments), so this
-   shape stays flat with temporaries declared. Recognize the exact copy-then-field-store
-   sequence after a matched struct-valued value-if when every leaf temporary is consumed
-   once and the destination paths line up with the branch literal fields, fuse it into one
-   `w = if c { .{ ... } } else { .{ ... } }` assignment, hide the copy temporaries, add a
-   codegen test, and round-trip a fixture through a VM diff in CI.
+1. **Decompiler: reconstruct value-position `if` branches that contain statements.** A
+   value `if` branch may run statements before its tail expression (`emit_if_value_block`
+   emits them into the branch chain before the shared temporary store); the current matcher
+   accepts only branches whose chain is exactly the temporary stores, so any branch with a
+   leading statement leaves the whole `if` statement plus temporary flat. Recognize a branch
+   chain that starts with ordinary statements and ends with the shared store(s), render the
+   inline expression with a block body (`if c { stmt; tail } else { tail }`, preserving
+   indentation and any nested value-if already reconstructed inside those statements), or
+   keep the statement form when a branch has no tail; add codegen tests for the reconstructed
+   and no-tail cases and extend `tests/fixtures/roundtrip/if_expr.hd` through a VM diff in CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

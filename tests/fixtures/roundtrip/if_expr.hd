@@ -8,6 +8,7 @@ sprite Cat {
     var r: f64 = 0.0
     var b: bool = false
     var s: str = ""
+    var region: Span = .{ lo: 0.0, hi: 0.0 }
     var spans: list < Span > = []
 
     fn widen(n: f64) -> f64 {
@@ -53,6 +54,12 @@ sprite Cat {
             5.0
         }
         r = r + fallback
+        region = if n < 0.0 {
+            .{ lo: n, hi: 0.0 }
+        } else {
+            .{ lo: 0.0, hi: n }
+        }
+        r = r + region.hi - region.lo
         add_to(spans, if n < 0.0 {
             .{ lo: n, hi: 0.0 }
         } else {

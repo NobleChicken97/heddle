@@ -211,6 +211,20 @@ enum ValueIfBranch {
     },
 }
 
+/// The copy-then-field-store sequence `assign_struct_expr` emits for a struct-valued
+/// expression assigned to a reconstructed struct variable.
+#[derive(Debug, Clone)]
+struct StructAssign {
+    /// Index of the destination struct variable in the emitter's reconstructed set.
+    var_index: usize,
+    /// Destination leaf path, type, and the branch temporary that supplies it.
+    entries: Vec<(Vec<String>, &'static str, String)>,
+    /// Copy temporaries created between the expression and the destination leaves.
+    hidden: Vec<String>,
+    /// Statement following the last destination leaf store.
+    after: Option<Id>,
+}
+
 /// A lowered `contains` row scan that matches codegen's exact shape.
 #[derive(Debug, Clone)]
 struct RowScan {
@@ -988,6 +1002,25 @@ impl Emitter<'_> {
                     self.inline_values.insert(temp.clone(), expression);
                     self.hidden_temps.insert(temp);
                     cursor = value_if.after.clone();
+                    continue;
+                }
+                if let Some(assign) = self.struct_assign_consumer(&value_if) {
+                    for temp in &value_if.temps {
+                        self.hidden_temps.insert(temp.clone());
+                    }
+                    for temp in &assign.hidden {
+                        self.hidden_temps.insert(temp.clone());
+                    }
+                    let fields = self.struct_vars[assign.var_index].fields.clone();
+                    let base = self.struct_vars[assign.var_index].base.clone();
+                    let base = self.name(&base);
+                    let expression = self.render_struct_value_if_branch(
+                        &value_if.branch,
+                        &fields,
+                        &assign.entries,
+                    );
+                    self.line(&format!("{base} = {expression}"));
+                    cursor = assign.after;
                     continue;
                 }
                 if self.struct_value_if_consumer_supported(&value_if) {
@@ -1938,6 +1971,83 @@ impl Emitter<'_> {
                 }
             }
         }
+    }
+
+    /// Matches the copy-then-field-store sequence a struct-valued `if` becomes when it is
+    /// assigned to a reconstructed struct variable: `tmp_copy = leaf_temp` for every leaf,
+    /// then `var.field = tmp_copy` for every destination leaf, in sorted path order.
+    fn struct_assign_consumer(&self, value_if: &ValueIf) -> Option<StructAssign> {
+        let count = value_if.temps.len();
+        if count == 0 {
+            return None;
+        }
+        let after = value_if.after.as_deref()?;
+        let mut cursor = Some(after.to_owned());
+        let mut copies: Vec<(String, String)> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = cursor.clone()?;
+            let block = self.target.blocks.get(&id)?;
+            if block.opcode != "data_setvariableto" {
+                return None;
+            }
+            let copy_var = field_text(block, "VARIABLE")?;
+            if !copy_var.starts_with("__heddle_tmp_") || value_if.temps.contains(&copy_var) {
+                return None;
+            }
+            let leaf_temp = value_variable_name(self.target, block.inputs.get("VALUE")?)?;
+            if !value_if.temps.contains(&leaf_temp) || copies.iter().any(|(_, t)| *t == leaf_temp) {
+                return None;
+            }
+            copies.push((copy_var, leaf_temp));
+            cursor = block.next.clone();
+        }
+        let mut dests: Vec<(String, String)> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = cursor.clone()?;
+            let block = self.target.blocks.get(&id)?;
+            if block.opcode != "data_setvariableto" {
+                return None;
+            }
+            let dest = field_text(block, "VARIABLE")?;
+            let copy_temp = value_variable_name(self.target, block.inputs.get("VALUE")?)?;
+            if copies.iter().any(|(copy, _)| *copy == copy_temp)
+                && !dests.iter().any(|(_, seen)| *seen == copy_temp)
+            {
+                dests.push((dest, copy_temp));
+            } else {
+                return None;
+            }
+            cursor = block.next.clone();
+        }
+        if copies.len() != count || dests.len() != count {
+            return None;
+        }
+        let var_index = self.struct_vars.iter().position(|var| {
+            var.leaves.len() == count
+                && var
+                    .leaves
+                    .iter()
+                    .all(|leaf| dests.iter().any(|(dest, _)| *dest == leaf.scratch))
+        })?;
+        let var = &self.struct_vars[var_index];
+        let mut entries = Vec::with_capacity(count);
+        for leaf in &var.leaves {
+            let copy_temp = dests
+                .iter()
+                .find(|(dest, _)| *dest == leaf.scratch)
+                .map(|(_, copy)| copy.clone())?;
+            let leaf_temp = copies
+                .iter()
+                .find(|(copy, _)| *copy == copy_temp)
+                .map(|(_, temp)| temp.clone())?;
+            entries.push((leaf.path.clone(), leaf.ty, leaf_temp));
+        }
+        Some(StructAssign {
+            var_index,
+            entries,
+            hidden: copies.into_iter().map(|(copy, _)| copy).collect(),
+            after: cursor,
+        })
     }
 
     /// Whether the statement after a struct-valued `if` consumes every leaf temporary in

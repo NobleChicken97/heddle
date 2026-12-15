@@ -8004,7 +8004,7 @@ mod tests {
 
     #[test]
     fn decompiled_if_expressions_reconstruct_inline() {
-        let src = "module app\nstruct Span {\n    lo: f64\n    hi: f64\n}\nsprite Cat {\n    var n: f64 = 0.0\n    var r: f64 = 0.0\n    var b: bool = false\n    var s: str = \"\"\n    var spans: list<Span> = []\n    fn widen(n: f64) -> f64 {\n        if n < 0.0 { -n } else { n }\n    }\n    fn width(span: Span) -> f64 {\n        span.hi - span.lo\n    }\n    when flag {\n        n = -3.0\n        let abs_n: f64 = if n < 0.0 { -n } else { n }\n        r = abs_n\n        r = r + if n < 0.0 { 10.0 } else if n > 0.0 { 20.0 } else { 30.0 }\n        let flag_now: bool = if r > 0.0 { true } else { false }\n        b = flag_now\n        let label: str = if b { \"pos\" } else { \"neg\" }\n        s = label\n        let fallback: f64 = if n > 0.0 { 5.0 }\n        r = r + fallback\n        add_to(spans, if n < 0.0 { .{ lo: n, hi: 0.0 } } else { .{ lo: 0.0, hi: n } })\n        r = r + width(if b { .{ lo: 1.0, hi: 2.0 } } else { .{ lo: 3.0, hi: 4.0 } })\n        r = r + widen(n)\n        say(s)\n    }\n}\n";
+        let src = "module app\nstruct Span {\n    lo: f64\n    hi: f64\n}\nsprite Cat {\n    var n: f64 = 0.0\n    var r: f64 = 0.0\n    var b: bool = false\n    var s: str = \"\"\n    var region: Span = .{ lo: 0.0, hi: 0.0 }\n    var spans: list<Span> = []\n    fn widen(n: f64) -> f64 {\n        if n < 0.0 { -n } else { n }\n    }\n    fn width(span: Span) -> f64 {\n        span.hi - span.lo\n    }\n    when flag {\n        n = -3.0\n        let abs_n: f64 = if n < 0.0 { -n } else { n }\n        r = abs_n\n        r = r + if n < 0.0 { 10.0 } else if n > 0.0 { 20.0 } else { 30.0 }\n        let flag_now: bool = if r > 0.0 { true } else { false }\n        b = flag_now\n        let label: str = if b { \"pos\" } else { \"neg\" }\n        s = label\n        let fallback: f64 = if n > 0.0 { 5.0 }\n        r = r + fallback\n        region = if n < 0.0 { .{ lo: n, hi: 0.0 } } else { .{ lo: 0.0, hi: n } }\n        r = r + region.hi - region.lo\n        add_to(spans, if n < 0.0 { .{ lo: n, hi: 0.0 } } else { .{ lo: 0.0, hi: n } })\n        r = r + width(if b { .{ lo: 1.0, hi: 2.0 } } else { .{ lo: 3.0, hi: 4.0 } })\n        r = r + widen(n)\n        say(s)\n    }\n}\n";
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
         let bytes = out.sb3().to_bytes().expect("bytes");
@@ -8033,6 +8033,10 @@ mod tests {
         );
         assert!(
             source.contains("if (n < 0) { (0 - n) } else { n }"),
+            "{source}"
+        );
+        assert!(
+            source.contains("region = if (n < 0) { .{ hi: 0, lo: n } } else { .{ hi: n, lo: 0 } }"),
             "{source}"
         );
         assert!(
