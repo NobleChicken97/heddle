@@ -134,6 +134,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **CI: the VM harness runs on Node 24.** The e2e job's `actions/setup-node` version moved
+  from the end-of-life Node 20 to Node 24; the local harness already runs on Node 26, so the
+  probe, diff and map checks are unchanged. 278 tests.
 - **CI: blocking sound decompile round trip.** `tests/fixtures/roundtrip/sound.hd` now calls
   both `play_sound("pop")` and `play_sound_and_wait("pop")`; CI greps for both and for the
   costume name, rebuilds and VM-diffs the fixture. 278 tests.
@@ -667,10 +670,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **CI: run the VM harness on Node 24 instead of the EOL Node 20.** The e2e job still sets
-   `node-version: 20` for `tools/vm-probe`, although the actions themselves now run on
-   Node 24. Bump it to `24`, confirm `npm ci`, `probe.js`, `diff.js` and `check-map.js` stay
-   green (the local harness already runs on Node 26), and update the handoff.
+1. **Builtins: decide the remaining unlowered names.** `self`, `pos`, `costume`, `keys` and
+   `axis` are accepted by `heddle check` but no build can lower them. Determine whether each
+   has a Scratch block (and a defensible Heddle spelling); implement the ones that do, and
+   remove the rest from `heddle_hir::BUILTINS` with a diagnostic test so `check` rejects them
+   instead of letting a build fail later. Record the decision in HANDOFF and PLAN.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
