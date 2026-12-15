@@ -428,6 +428,13 @@ jobs:
           grep -q 'switch_costume("costume1")' dist/rt-sound.hd
           cargo run -q -p heddle-cli -- build dist/rt-sound.hd --out dist/rt-sound-2.sb3
           node tools/vm-probe/diff.js dist/rt-sound.sb3 dist/rt-sound-2.sb3 --steps 40 --normalise
+          # Key and touching menu inputs decompile as strings and behave the same.
+          cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/menus.hd --out dist/rt-menus.sb3
+          cargo run -q -p heddle-cli -- decompile dist/rt-menus.sb3 --out dist/rt-menus.hd
+          grep -q 'key_pressed("space")' dist/rt-menus.hd
+          grep -q 'touching("_edge_")' dist/rt-menus.hd
+          cargo run -q -p heddle-cli -- build dist/rt-menus.hd --out dist/rt-menus-2.sb3
+          node tools/vm-probe/diff.js dist/rt-menus.sb3 dist/rt-menus-2.sb3 --steps 40 --normalise
 
       - name: structural diff finds the optimiser's changes
         run: |

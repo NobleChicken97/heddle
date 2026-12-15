@@ -4138,6 +4138,71 @@ mod tests {
     }
 
     #[test]
+    fn decompiles_key_and_touching_menu_inputs() {
+        let mut sprite = Target::sprite("Cat", 1);
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+        hat.next = Some("say_key".to_owned());
+
+        let mut say_key = Block::new("looks_say");
+        say_key
+            .inputs
+            .insert("MESSAGE".to_owned(), json!([3, "kp", [10, ""]]));
+        say_key.parent = Some("h".to_owned());
+        say_key.next = Some("say_touch".to_owned());
+
+        let mut kp = Block::new("sensing_keypressed");
+        kp.inputs.insert("KEY_OPTION".to_owned(), json!([1, "km"]));
+        kp.parent = Some("say_key".to_owned());
+
+        let mut km = Block::new("sensing_keyoptions");
+        km.shadow = true;
+        km.fields.insert("KEY_OPTION".to_owned(), json!(["space"]));
+
+        let mut say_touch = Block::new("looks_say");
+        say_touch
+            .inputs
+            .insert("MESSAGE".to_owned(), json!([3, "tp", [10, ""]]));
+        say_touch.parent = Some("say_key".to_owned());
+
+        let mut tp = Block::new("sensing_touchingobject");
+        tp.inputs
+            .insert("TOUCHINGOBJECTMENU".to_owned(), json!([1, "tm"]));
+        tp.parent = Some("say_touch".to_owned());
+
+        let mut tm = Block::new("sensing_touchingobjectmenu");
+        tm.shadow = true;
+        tm.fields
+            .insert("TOUCHINGOBJECTMENU".to_owned(), json!(["_edge_"]));
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("say_key".to_owned(), say_key);
+        sprite.blocks.insert("kp".to_owned(), kp);
+        sprite.blocks.insert("km".to_owned(), km);
+        sprite.blocks.insert("say_touch".to_owned(), say_touch);
+        sprite.blocks.insert("tp".to_owned(), tp);
+        sprite.blocks.insert("tm".to_owned(), tm);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(
+            decompiled.source.contains("say(key_pressed(\"space\"))"),
+            "{}",
+            decompiled.source
+        );
+        assert!(
+            decompiled.source.contains("say(touching(\"_edge_\"))"),
+            "{}",
+            decompiled.source
+        );
+    }
+
+    #[test]
     fn boolean_variables_get_a_bool_declaration() {
         let mut sprite = Target::sprite("Cat", 1);
         sprite

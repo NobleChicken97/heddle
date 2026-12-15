@@ -1,0 +1,18 @@
+//! Key and touching menu inputs for the decompile round trip: the
+//! `sensing_keyoptions` and `sensing_touchingobjectmenu` shadows must come
+//! back as string arguments, and the rebuilt project must behave the same in
+//! the real VM.
+
+sprite Cat {
+    var hits: f64 = 0.0
+
+    when flag {
+        if key_pressed("space") {
+            change_x(1.0)
+        }
+        if touching("edge") {
+            change_y(1.0)
+        }
+        hits = 1.0
+    }
+}

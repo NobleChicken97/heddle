@@ -65,8 +65,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 275 tests: 42 syntax, 31 hir, 76 codegen (including the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 28 sb3, 11 vmt, 7 driver, 5 pkg.
+- 276 tests: 42 syntax, 31 hir, 76 codegen (including the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 29 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -130,6 +130,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **CI: menu-input decompile round trip.** `tests/fixtures/roundtrip/menus.hd` uses
+  `key_pressed("space")` and `touching("edge")`; the decompile round-trip CI step builds,
+  decompiles, greps for `key_pressed("space")` and `touching("_edge_")`, rebuilds and
+  VM-diffs it. A decompiler unit test pins both menu renders so the `[1, menu]` resolution
+  cannot regress for sensors. 276 tests.
 - **CI: `play_sound()` decompile round trip.** `tests/fixtures/roundtrip/sound.hd` calls
   `play_sound("pop")` and `switch_costume("costume1")`; the decompile round-trip CI step
   builds it, decompiles it, greps for both calls, rebuilds it and VM-diffs against the
@@ -649,11 +654,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: cover key and touching menu inputs.** The `[1, menu]` fix repaired every
-   menu statement and reporter, but only `switch_costume` and `play_sound` are covered by
-   tests. Add decompiler unit tests (or a round-trip fixture) for `key_pressed("space")` and
-   `touching("edge")` so their `sensing_keyoptions` / `sensing_touchingobjectmenu` shadows
-   cannot regress to `0.0`.
+1. **Sound: distinguish `play_sound_and_wait()` from `play_sound()`.** The decompiler maps
+   both `sound_play` and `sound_playuntildone` to `play_sound`, so a project using
+   `sound_playuntildone` rebuilds as non-blocking `sound_play` and changes behaviour. Add a
+   `play_sound_and_wait()` builtin (matching `broadcast_and_wait`) that lowers to
+   `sound_playuntildone`, mark it mutating in HIR, decompile `sound_playuntildone` to
+   `play_sound_and_wait()`, and cover both block shapes and mappings with codegen and
+   decompiler tests.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
