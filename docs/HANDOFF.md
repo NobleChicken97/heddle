@@ -1,8 +1,8 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `d154190`, working tree clean, CI run
->   [49570621859](https://github.com/NobleChicken97/heddle/actions/runs/49570621859) green
+> - **Safe state:** code state `802bbae`, working tree clean, CI run
+>   [49575893941](https://github.com/NobleChicken97/heddle/actions/runs/49575893941) green
 >   (gate + build/determinism/real VM); 317 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** decompile inlines a scalar call temporary even when a
@@ -103,11 +103,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49570621859](https://github.com/NobleChicken97/heddle/actions/runs/49570621859)
+- Latest green run: [49575893941](https://github.com/NobleChicken97/heddle/actions/runs/49575893941)
+  on `802bbae` (scalar call temp inline past struct call and tail return stop): `gate` and
+  `build, determinism, real VM` passed; weekly portability/macOS skipped as scheduled. The
+  docs-only commits `c22135f`, `7e4d34e`, `15552b5`, `1ea7e9c` and `d7cb9ee` had no CI run
+  because docs-only pushes are skipped.
+- Earlier green run: [49570621859](https://github.com/NobleChicken97/heddle/actions/runs/49570621859)
   on `d154190` (decompile `operator_mod` as `intrinsic::modulo`): `gate` and `build,
-  determinism, real VM` passed; weekly portability/macOS skipped as scheduled. The docs-only
-  commits `c22135f`, `7e4d34e`, `15552b5` and `1ea7e9c` had no CI run because docs-only
-  pushes are skipped.
+  determinism, real VM` passed; weekly portability/macOS skipped as scheduled.
 - Earlier green run: [49569833682](https://github.com/NobleChicken97/heddle/actions/runs/49569833682)
   on `89eb1b0` (default scalar variable initialiser omission): `gate` and `build,
   determinism, real VM` passed; weekly portability/macOS skipped as scheduled.
