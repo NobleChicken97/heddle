@@ -1,15 +1,15 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `bf3da3f`, working tree clean, CI run
->   [49495618425](https://github.com/NobleChicken97/heddle/actions/runs/49495618425) green
->   (8/8); 270 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `size()` is lowered to the Scratch `looks_size` reporter with a
->   numeric shadow, like `x`/`y`/`direction`; `heddle-hir` marks it volatile; a codegen unit
->   test pins the reporter block and numeric-shadowed input, and `tests/fixtures/pass/kit.hd`
->   proves in the real VM that `size()` starts at `100.0` (22 -> 23 passing fixture tests, CI
->   count updated); remaining unlowered builtin call names (`self`, `pos`, `mouse`, `keys`,
->   `axis`) are recorded in Known gaps.
+> - **Safe state:** code state TBD (feature commit for this slice), working tree clean, CI
+>   run recorded after push; 271 tests. Quick check: `cargo test --workspace`; the full gate
+>   is `AGENTS.md` §4.
+> - **Shipped in this slice:** `size()` lowers to the Scratch `looks_size` reporter with a
+>   numeric shadow and is volatile in HIR; `heddle-sb3` decompiles `looks_size` back to
+>   `size()`. A codegen unit test pins the block/input shape, a decompiler unit test checks
+>   the round-trip expression, and `tests/fixtures/pass/kit.hd` proves in the real VM that
+>   `size()` starts at `100.0` (23 pass-fixture tests, CI count updated); remaining unlowered
+>   builtin call names (`self`, `pos`, `mouse`, `keys`, `axis`) are recorded in Known gaps.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -66,8 +66,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 270 tests: 42 syntax, 31 hir, 74 codegen (including the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 25 sb3, 11 vmt, 7 driver, 5 pkg.
+- 271 tests: 42 syntax, 31 hir, 74 codegen (including the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 26 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -109,6 +109,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: `looks_size` reconstructs as `size()`.** The reporter match in
+  `heddle-sb3` now maps `looks_size` to `size()`, covered by a decompiler unit test that
+  checks the expression with no warnings. 271 tests.
 - **Codegen: `size()` lowers to the `looks_size` reporter.** `heddle-codegen` maps the
   `size` builtin to `looks_size` with a numeric shadow like `x`/`y`/`direction`, and
   `heddle-hir` includes it among the volatile builtins. A codegen unit test pins the block
@@ -593,12 +596,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct `looks_size` as `size()`.** `size()` now lowers to
-   `looks_size`, but `heddle-sb3`'s reporter match has no arm for it, so decompiling a
-   project that uses `size()` warns `unsupported expression looks_size` and emits `0.0`.
-   Add the `looks_size` -> `size()` arm, cover it with a decompiler unit test (and ideally a
-   round-trip test with a small fixture or the pass fixture compiled in test mode), keep all
-   existing round-trip/VM-diff checks green, and record the new test count.
+1. **CI: round-trip a `size()` program through decompile -> build with a VM diff.** Add a
+   small fixture under `tests/fixtures/roundtrip/` that uses `size()` (for example a sprite
+   that scales a variable by `size()` and guards it with `size() > 0.0`) plus a CI step in
+   the decompile round-trip job that builds it, decompiles it, greps for `size()` (and
+   rejects `unsupported expression looks_size` noise or `0.0` substitution), rebuilds it,
+   and runs `node tools/vm-probe/diff.js ... --steps 40 --normalise`. Keep the existing
+   round-trip probes and VM diffs green, and record the new fixture coverage in the wrap-up.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
