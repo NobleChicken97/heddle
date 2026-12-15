@@ -1,9 +1,9 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** working tree clean, 306 tests; this slice's feature commit was pushed and
->   its CI run is recorded under "Latest green run" (the docs commit that records it follows).
->   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `18fdc08`, working tree clean, CI run
+>   [49548817476](https://github.com/NobleChicken97/heddle/actions/runs/49548817476) green
+>   (8/8); 306 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** decompile reconstructs value-position `if` branches that run
 >   statements before their tail as indented blocks (`if c { stmt; tail } else { tail }`),
 >   for scalar, struct-variable-assignment, packed `add_to` and struct-call consumers,
@@ -99,7 +99,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49542104504](https://github.com/NobleChicken97/heddle/actions/runs/49542104504)
+- Latest green run: [49548817476](https://github.com/NobleChicken97/heddle/actions/runs/49548817476)
+  on `18fdc08` (value-position if branches with statements decompile): 8/8, including
+  MSRV 1.85, macOS, Windows and the real-VM e2e job.
+- Earlier green run: [49542104504](https://github.com/NobleChicken97/heddle/actions/runs/49542104504)
   on `96b8d97` (struct-valued if assigned to struct variable decompile): 8/8, including
   MSRV 1.85, macOS, Windows and the real-VM e2e job.
 - Earlier green run: [49540707496](https://github.com/NobleChicken97/heddle/actions/runs/49540707496)
