@@ -1,0 +1,13 @@
+//! The manifest marks `unused_private` and `used_private` private: the optimizer drops the
+//! unreferenced private variable, keeps the referenced one, and leaves the unmarked public
+//! variable alone even though no block reads it.
+
+sprite Cat {
+    var used_private: f64 = 0
+    var unused_private: f64 = 0
+    var unused_public: f64 = 0
+
+    when flag {
+        used_private = 1.0
+    }
+}

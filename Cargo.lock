@@ -71,6 +71,7 @@ dependencies = [
  "heddle-hir",
  "heddle-ir",
  "heddle-opt",
+ "heddle-pkg",
  "heddle-sb3",
  "heddle-syntax",
  "heddle-vmt",
@@ -130,6 +131,9 @@ dependencies = [
 [[package]]
 name = "heddle-pkg"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "heddle-sb3"

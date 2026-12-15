@@ -65,6 +65,7 @@ fn print_help() {
     println!("    --out     output path (default dist/heddle.sb3)");
     println!("    --no-opt  disable constant folding and algebraic identities");
     println!("    --hoist   evaluate loop-invariant expressions once (experimental)");
+    println!("    --manifest  project manifest (default: heddle.json in the source root)");
     println!("  run         execute a built project in the headless Scratch VM");
     println!("    --steps   runtime steps to execute (default 60)");
     println!("    --json    print the observed state as JSON");
@@ -93,6 +94,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut out = PathBuf::from("dist/heddle.sb3");
     let mut optimize = true;
     let mut hoist = false;
+    let mut manifest_path = None;
     let mut roots = Vec::new();
     let mut index = 0;
 
@@ -104,6 +106,16 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     index += 1;
                 }
             }
+            "--manifest" => match args.get(index + 1) {
+                Some(value) => {
+                    manifest_path = Some(PathBuf::from(value));
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --manifest expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--no-opt" => optimize = false,
             "--hoist" => hoist = true,
             other => roots.push(other.to_owned()),
@@ -111,7 +123,12 @@ fn cmd_build(args: &[String]) -> ExitCode {
         index += 1;
     }
 
-    let built = match build_project(&roots, optimize, false, None, hoist) {
+    let manifest = match load_manifest(manifest_path.as_deref(), &roots) {
+        Ok(manifest) => manifest,
+        Err(code) => return code,
+    };
+    let passes = passes_from_manifest(&manifest, hoist);
+    let built = match build_project(&roots, optimize, false, None, passes) {
         Ok(built) => built,
         Err(code) => return code,
     };
@@ -131,14 +148,15 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     println!(
-        "wrote {} ({} blocks, {} targets; {} folded, {} simplified, {} inlined, {} hoisted)",
+        "wrote {} ({} blocks, {} targets; {} folded, {} simplified, {} inlined, {} hoisted, {} pruned)",
         out.display(),
         built.blocks,
         built.sb3.project.targets.len(),
         built.stats.folded,
         built.stats.simplified,
         built.stats.inlined,
-        built.hoisted
+        built.hoisted,
+        built.pruned
     );
     ExitCode::SUCCESS
 }
@@ -155,8 +173,57 @@ struct Built {
     stats: Stats,
     /// Expressions moved out of loops by the IR pass.
     hoisted: u64,
+    /// Private variables dropped by the IR pass.
+    pruned: u64,
     /// The `test` blocks, in source order.
     tests: Vec<TestSpec>,
+}
+
+/// Loads the project manifest for `roots`.
+///
+/// An explicit `--manifest` path must exist and parse. Without one, `heddle.json` is read
+/// from the source root (the first root's directory) when present; a missing file means an
+/// empty manifest, which keeps every variable public.
+fn load_manifest(
+    explicit: Option<&Path>,
+    roots: &[String],
+) -> Result<heddle_pkg::Manifest, ExitCode> {
+    let result = match explicit {
+        Some(path) => heddle_pkg::Manifest::load(path),
+        None => {
+            let dir = manifest_root(roots);
+            heddle_pkg::Manifest::discover(&dir)
+        }
+    };
+    result.map_err(|error| {
+        eprintln!("heddle: {error}");
+        ExitCode::FAILURE
+    })
+}
+
+/// The directory a build looks in for `heddle.json` when no manifest was named.
+fn manifest_root(roots: &[String]) -> PathBuf {
+    match roots.first().map(Path::new) {
+        Some(path) if path.is_dir() => path.to_path_buf(),
+        Some(path) => path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+        None => PathBuf::from("."),
+    }
+}
+
+/// Builds the IR pass configuration from a manifest.
+fn passes_from_manifest(manifest: &heddle_pkg::Manifest, hoist: bool) -> heddle_opt::Passes {
+    let mut private_variables = heddle_opt::PrivateVariables::new();
+    for (target, variable) in manifest.private_variables() {
+        private_variables.insert(target, variable);
+    }
+    heddle_opt::Passes {
+        hoist,
+        private_variables,
+    }
 }
 
 /// One `test` block as the runner needs it: what to report and how long it may run.
@@ -195,7 +262,7 @@ fn build_project(
     optimize: bool,
     test_mode: bool,
     test_filter: Option<&str>,
-    hoist: bool,
+    passes: heddle_opt::Passes,
 ) -> Result<Built, ExitCode> {
     let files = match collect(roots) {
         Ok(files) => files,
@@ -282,7 +349,7 @@ fn build_project(
         .collect();
 
     let mut project = output.project;
-    let (hoisted, source_map) = optimize_ir(&mut project, heddle_opt::Passes { hoist });
+    let (pass_stats, source_map) = optimize_ir(&mut project, passes);
     let blocks = project.block_count();
     let sb3 = Sb3 {
         project: project.to_project(),
@@ -294,13 +361,14 @@ fn build_project(
         map_json: source_map.to_json(&map_files),
         blocks,
         stats: output.stats,
-        hoisted,
+        hoisted: pass_stats.hoisted,
+        pruned: pass_stats.pruned_variables,
         tests: select_tests(&analysis.project.tests, test_filter),
     })
 }
 
-/// Runs the IR pipeline over a compiled project and returns how many expressions were
-/// hoisted, plus the source map that describes the graph the pipeline emitted.
+/// Runs the IR pipeline over a compiled project and returns what the passes changed, plus
+/// the source map that describes the graph the pipeline emitted.
 ///
 /// The emitter builds the IR directly, so there is nothing to convert on the way in and no
 /// fallback for a project the IR cannot represent: the graph a pass rewrites is the graph
@@ -310,10 +378,10 @@ fn build_project(
 fn optimize_ir(
     project: &mut heddle_ir::ProjectIr,
     passes: heddle_opt::Passes,
-) -> (u64, heddle_ir::SourceMap) {
+) -> (heddle_opt::PassStats, heddle_ir::SourceMap) {
     let stats = heddle_opt::run(project, passes);
     project.retain_sources();
-    (stats.hoisted, project.source_map.clone())
+    (stats, project.source_map.clone())
 }
 
 /// Command `run`: execute a project and report what the VM observed.
@@ -412,7 +480,10 @@ fn project_bytes(path: &Path) -> Result<Vec<u8>, ExitCode> {
         return Err(ExitCode::FAILURE);
     };
 
-    let built = build_project(&[root.display().to_string()], true, false, None, false)?;
+    let roots = [root.display().to_string()];
+    let manifest = load_manifest(None, &roots)?;
+    let passes = passes_from_manifest(&manifest, false);
+    let built = build_project(&roots, true, false, None, passes)?;
     built.sb3.to_bytes().map_err(|error| {
         eprintln!("heddle: could not encode the project: {error}");
         ExitCode::FAILURE
@@ -643,7 +714,12 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let built = match build_project(&roots, true, true, filter.as_deref(), false) {
+    let manifest = match load_manifest(None, &roots) {
+        Ok(manifest) => manifest,
+        Err(code) => return code,
+    };
+    let passes = passes_from_manifest(&manifest, false);
+    let built = match build_project(&roots, true, true, filter.as_deref(), passes) {
         Ok(built) => built,
         Err(code) => return code,
     };
@@ -863,7 +939,14 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        let (hoisted, _) = optimize_ir(&mut optimised.project, heddle_opt::Passes { hoist: true });
+        let (pass_stats, _) = optimize_ir(
+            &mut optimised.project,
+            heddle_opt::Passes {
+                hoist: true,
+                ..heddle_opt::Passes::default()
+            },
+        );
+        let hoisted = pass_stats.hoisted;
         let optimised_blocks = optimised.project.block_count();
 
         let (optimised_vm, raw_vm) = if run_vm {
@@ -1395,8 +1478,8 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        BenchRow, TestSpec, bench_json, interpret_tests, json_string, optimize_ir, run_steps,
-        select_tests,
+        BenchRow, TestSpec, bench_json, interpret_tests, json_string, optimize_ir,
+        passes_from_manifest, run_steps, select_tests,
     };
     use heddle_codegen::{Options, compile_with};
     use heddle_hir::{Source as HirSource, analyze};
@@ -1431,6 +1514,24 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_marks_its_private_variables_in_the_pass_options() {
+        let manifest = heddle_pkg::Manifest::parse(
+            r#"{"private_variables":{"Cat":["scratch"],"Stage":["counter"]}}"#,
+        )
+        .expect("valid manifest");
+        let passes = passes_from_manifest(&manifest, false);
+        assert!(!passes.hoist);
+        assert!(passes.private_variables.contains("Cat", "scratch"));
+        assert!(passes.private_variables.contains("Stage", "counter"));
+        assert!(!passes.private_variables.contains("Cat", "counter"));
+        assert!(
+            passes_from_manifest(&heddle_pkg::Manifest::default(), false)
+                .private_variables
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn the_empty_pipeline_changes_nothing() {
         // The empty pipeline has to be an identity, or enabling no optimisation would still
         // change the program.
@@ -1439,8 +1540,9 @@ mod tests {
         );
         let before = project.clone();
         let before_map = project.source_map.len();
-        let (hoisted, map) = optimize_ir(&mut project, heddle_opt::Passes::default());
-        assert_eq!(hoisted, 0);
+        let (stats, map) = optimize_ir(&mut project, heddle_opt::Passes::default());
+        assert_eq!(stats.hoisted, 0);
+        assert_eq!(stats.pruned_variables, 0);
         assert_eq!(project, before, "the empty pipeline changed the build");
         assert_eq!(map.len(), before_map, "the empty pipeline dropped sources");
     }
@@ -1454,8 +1556,14 @@ mod tests {
              repeat 10 {\n            change_x(radius * 3)\n        }\n    }\n}",
         );
         let emitter_blocks = project.source_map.len();
-        let (hoisted, map) = optimize_ir(&mut project, heddle_opt::Passes { hoist: true });
-        assert!(hoisted > 0, "the fixture must exercise the pass");
+        let (stats, map) = optimize_ir(
+            &mut project,
+            heddle_opt::Passes {
+                hoist: true,
+                ..heddle_opt::Passes::default()
+            },
+        );
+        assert!(stats.hoisted > 0, "the fixture must exercise the pass");
 
         for id in map.blocks.keys() {
             assert!(

@@ -1,14 +1,14 @@
 # Session handoff
 
-> **Wrap-up 2026-12-14, 23:30 IST — read this first.**
-> - **Safe state:** `main` at `1d4338e`, working tree clean, CI run
->   [49484551556](https://github.com/NobleChicken97/heddle/actions/runs/49484551556) green (8/8).
->   257 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped today:** IR-direct emission (the emitter builds `ProjectIr` and owns ids/source
->   map), struct lowering round 2/3 (nested structs, sprite/global/param/return structs,
->   packed rows, one-field groups, bool columns), cost-model `bench --vm/--calibrate`, literal
->   global and constant-folded variable initialisers, decompiler fixes, and the MIT/Apache-2.0
->   licence files (GitHub reports MIT).
+> **Wrap-up 2026-12-15 — read this first.**
+> - **Safe state:** the manifest-private-variable-pruning slice is on `main` (feature commit
+>   followed by a `docs(handoff)` commit recording its green CI run), working tree clean.
+>   265 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `heddle-pkg` parses `heddle.json` manifests marking target
+>   variables private; `heddle-opt` prunes only marked-private variables no block or monitor
+>   references; unmarked unused variables survive and a build with no manifest is unchanged;
+>   `--manifest PATH` overrides discovery in the first source root; CI covers the fixture end
+>   to end; ADR-0014.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -17,7 +17,7 @@
 > - **Watch before trusting any diff:** `tools/vm-probe/diff.js` must call `vm.start()`.
 >   Without it the threads never run and comparisons pass vacuously (AGENTS.md §11).
 
-Last updated: 2026-12-14 (Asia/Kolkata).
+Last updated: 2026-12-15 (Asia/Kolkata).
 
 This file is the resume point. It records what is true right now, what was verified how,
 and what to do next. Keep it short enough to read first and specific enough to act on.
@@ -65,8 +65,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 257 tests: 42 syntax, 31 hir, 73 codegen (including the 2 IR round-trip), 27 ir,
-  18 opt (including the cost-table doctest), 23 cli, 25 sb3, 11 vmt, 7 driver.
+- 265 tests: 42 syntax, 31 hir, 73 codegen (including the 2 IR round-trip), 27 ir,
+  21 opt (including the cost-table doctest), 24 cli, 25 sb3, 11 vmt, 7 driver, 4 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -102,6 +102,21 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Optimizer: prune dead variables only when a manifest marks them private.**
+  `heddle-pkg` now parses a project manifest (`heddle.json`,
+  `{"private_variables":{"Target":["name", ...]}}`; `heddle build --manifest PATH` overrides
+  discovery in the first source root). The manifest's marks become
+  `heddle-opt::PrivateVariables` in `Passes`, and `prune_private_variables` removes a target
+  variable only when it is marked private and no block in any target references its id and
+  no monitor names it (referenced across targets, so a global read by a sprite survives).
+  Unmarked unused variables always survive, and a missing manifest is an empty manifest
+  (`--manifest` on a build with no manifest changes nothing), so the default stays
+  conservative. `heddle build` prints the pruned count. Covered by four `heddle-pkg` manifest
+  tests, three `heddle-opt` pruning tests (public survives / private removed, referenced
+  private survives, monitored private survives), a CLI manifest-to-passes test, and
+  `tests/fixtures/manifest/private.hd`: CI builds it with its manifest, decompiles and
+  checks `unused_private` is gone while `used_private` and `unused_public` remain, then
+  rebuilds with `empty.json` and checks all three remain. ADR-0014. 265 tests.
 - **Decompiler: hide consumed `__heddle_tmp_` temporaries.** Declarations are now rendered
   after the target's scripts, so when a fused struct call assignment consumes its
   `__heddle_tmp_N` copies they are added to the hidden-temp set and never declared; a
@@ -537,15 +552,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Optimizer: prune dead variables only when a manifest marks them private.** Dead
-   variable elimination was reverted because "unreferenced by a block" is not "dead": a
-   test runner or external tool reads state from the trace and a declared-but-unused
-   variable can be intentional. Add a manifest opt-in (a manifest flag or per-variable
-   `private` marking in the project manifest resolved by `heddle-pkg`), thread it into
-   `heddle-opt`, and drop only target variables that are marked private and referenced by
-   no block; default behaviour must stay conservative. Prove with a unit test that an
-   unmarked unused variable survives and a private one is removed, and keep all existing
-   VM probes and decompile round trips green.
+1. **Manifest: report unknown targets and variables from `heddle.json` as diagnostics.**
+   `private_variables` naming a target or variable that the built project does not have is
+   currently ignored silently, so a typo leaves the intended variable public without a
+   warning. After the project is compiled, compare every manifest mark against the emitted
+   targets/variables and print a span-less error (`heddle: manifest marks unknown variable
+   `Cat.typo``) that exits non-zero, while still accepting a mark for a variable that exists
+   but stays referenced (referenced private marks are valid). Prove with a CLI test or
+   fixture that a misspelled target/variable fails the build and that a correct manifest
+   keeps its current behaviour; keep the conservative default and all existing probes and
+   round trips green.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -566,10 +582,11 @@ it if asynchronous tests become supported.
   through a temporary. The VM traces match (principle 6: the VM is the oracle).
 - Decompiler: a group whose appends are partial or reordered (or whose field path
   conflicts) stays flat.
-- Hoisting: no dead-variable elimination. It was attempted and reverted: "unreferenced by a
-  block" is not "dead", because a test runner or an external tool reads state from the
-  trace, and a declared-but-unused variable can be intentional. Prune only when a manifest
-  marks an entry private.
+- Hoisting: dead-variable elimination exists only behind a manifest opt-in. "Unreferenced
+  by a block" is still not "dead" by default, because a test runner or external tool reads
+  state from the trace; `heddle.json` must mark a target variable private before
+  `prune_private_variables` may drop it when unreferenced. Manifest marks naming unknown
+  targets/variables are not diagnosed yet (next slice).
 - `heddle test`: tests live inside a sprite/stage and run one after another in declared
   order. A budget is a share of the run, not a hard per-test cap: the VM exposes one step
   counter for the whole project, so a test that overruns its share can use the steps the

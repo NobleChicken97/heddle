@@ -1,3 +1,235 @@
-//! Package manifests, dependency resolution, registry client.
+//! Project manifests: the per-project `heddle.json` file.
 //!
-//! Scaffolding only: see `docs/RFC-0001-architecture.md` for the design.
+//! The manifest states facts about a build that the compiler cannot infer from source.
+//! Today it can mark target variables `private`: not observable from outside the project,
+//! so an unused private variable may be dropped by the optimizer. An unmarked variable is
+//! public even when no block references it, because a test runner or an external tool can
+//! read it from the trace, so the default is conservative.
+//!
+//! ```json
+//! {
+//!   "private_variables": {
+//!     "Cat": ["scratch"],
+//!     "Stage": ["internal_counter"]
+//!   }
+//! }
+//! ```
+//!
+//! Target and variable names are the names Scratch stores in `project.json`: `Stage` for
+//! the stage, the sprite's name for a sprite, and the variable's declared name (a
+//! scalarised struct leaf is its flattened name, for example `position.x`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value as Json;
+
+/// The manifest file name a project directory may carry.
+pub const MANIFEST_FILE: &str = "heddle.json";
+
+/// A parsed project manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Manifest {
+    private_variables: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Manifest {
+    /// Parses a manifest from JSON text.
+    ///
+    /// Unknown top-level keys, wrong value shapes and non-string names are errors, not
+    /// ignored: a typo in a manifest must not silently leave a variable public.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError::Parse`] when the text is not valid JSON or does not match
+    /// the manifest shape.
+    pub fn parse(text: &str) -> Result<Self, ManifestError> {
+        let json: Json = serde_json::from_str(text)
+            .map_err(|error| ManifestError::Parse(format!("not valid JSON: {error}")))?;
+        let object = json
+            .as_object()
+            .ok_or_else(|| ManifestError::Parse("the manifest must be a JSON object".to_owned()))?;
+        for key in object.keys() {
+            if key != "private_variables" {
+                return Err(ManifestError::Parse(format!(
+                    "unknown manifest key `{key}`"
+                )));
+            }
+        }
+
+        let mut private_variables = BTreeMap::new();
+        if let Some(entry) = object.get("private_variables") {
+            let targets = entry.as_object().ok_or_else(|| {
+                ManifestError::Parse(
+                    "`private_variables` must be an object mapping target names to variable lists"
+                        .to_owned(),
+                )
+            })?;
+            for (target, names) in targets {
+                let list = names.as_array().ok_or_else(|| {
+                    ManifestError::Parse(format!(
+                        "`private_variables.{target}` must be an array of variable names"
+                    ))
+                })?;
+                let mut set = BTreeSet::new();
+                for (index, name) in list.iter().enumerate() {
+                    let name = name.as_str().ok_or_else(|| {
+                        ManifestError::Parse(format!(
+                            "`private_variables.{target}[{index}]` must be a string"
+                        ))
+                    })?;
+                    set.insert(name.to_owned());
+                }
+                if !set.is_empty() {
+                    private_variables.insert(target.clone(), set);
+                }
+            }
+        }
+        Ok(Self { private_variables })
+    }
+
+    /// Reads and parses the manifest at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError::Read`] if the file cannot be read and
+    /// [`ManifestError::Parse`] if it is not a valid manifest.
+    pub fn load(path: &Path) -> Result<Self, ManifestError> {
+        let text = fs::read_to_string(path).map_err(|error| ManifestError::Read {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
+        Self::parse(&text)
+    }
+
+    /// Reads `heddle.json` from `dir`, or returns an empty manifest when there is none.
+    ///
+    /// A present-but-unreadable or malformed manifest is an error rather than an empty
+    /// manifest: silently falling back would change the optimizer's behaviour behind the
+    /// user's back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError::Read`] for an I/O error other than "not found", and
+    /// [`ManifestError::Parse`] for a malformed manifest.
+    pub fn discover(dir: &Path) -> Result<Self, ManifestError> {
+        let path = dir.join(MANIFEST_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(ManifestError::Read {
+                path,
+                message: error.to_string(),
+            }),
+        }
+    }
+
+    /// Every `(target, variable)` pair the manifest marks private, in deterministic order.
+    pub fn private_variables(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.private_variables.iter().flat_map(|(target, names)| {
+            names
+                .iter()
+                .map(move |name| (target.as_str(), name.as_str()))
+        })
+    }
+
+    /// Whether the manifest marks `variable` on `target` private.
+    #[must_use]
+    pub fn marks_private(&self, target: &str, variable: &str) -> bool {
+        self.private_variables
+            .get(target)
+            .is_some_and(|names| names.contains(variable))
+    }
+
+    /// Whether the manifest marks no variable private.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.private_variables.is_empty()
+    }
+}
+
+/// Why a manifest could not be read or parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestError {
+    /// The file could not be read.
+    Read {
+        /// The manifest path that failed.
+        path: PathBuf,
+        /// The underlying I/O error.
+        message: String,
+    },
+    /// The text is not a valid manifest.
+    Parse(String),
+}
+
+impl fmt::Display for ManifestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, message } => write!(formatter, "{}: {message}", path.display()),
+            Self::Parse(message) => write!(formatter, "invalid manifest: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ManifestError {}
+
+#[cfg(test)]
+mod tests {
+    use super::{MANIFEST_FILE, Manifest, ManifestError};
+    use std::path::Path;
+
+    #[test]
+    fn a_manifest_parses_private_variables() {
+        let manifest = Manifest::parse(
+            r#"{"private_variables":{"Cat":["scratch","temp"],"Stage":["counter"]}}"#,
+        )
+        .expect("valid manifest");
+        assert!(manifest.marks_private("Cat", "scratch"));
+        assert!(manifest.marks_private("Cat", "temp"));
+        assert!(manifest.marks_private("Stage", "counter"));
+        assert!(!manifest.marks_private("Cat", "counter"));
+        assert!(!manifest.marks_private("Dog", "scratch"));
+        let pairs: Vec<(&str, &str)> = manifest.private_variables().collect();
+        assert_eq!(
+            pairs,
+            vec![("Cat", "scratch"), ("Cat", "temp"), ("Stage", "counter")]
+        );
+    }
+
+    #[test]
+    fn an_empty_manifest_marks_nothing_private() {
+        for text in ["{}", r#"{"private_variables":{}}"#] {
+            let manifest = Manifest::parse(text).expect("valid manifest");
+            assert!(manifest.is_empty());
+            assert!(!manifest.marks_private("Cat", "scratch"));
+        }
+    }
+
+    #[test]
+    fn malformed_manifests_are_rejected() {
+        for text in [
+            "not json",
+            "[]",
+            r#"{"unknown":true}"#,
+            r#"{"private_variables":[]}"#,
+            r#"{"private_variables":{"Cat":"scratch"}}"#,
+            r#"{"private_variables":{"Cat":[1]}}"#,
+        ] {
+            assert!(
+                matches!(Manifest::parse(text), Err(ManifestError::Parse(_))),
+                "`{text}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn discovering_a_directory_without_a_manifest_gives_the_default() {
+        let dir = Path::new("this-directory-does-not-exist-for-heddle-pkg-tests");
+        assert!(!dir.join(MANIFEST_FILE).exists());
+        let manifest = Manifest::discover(dir).expect("missing manifest is not an error");
+        assert!(manifest.is_empty());
+    }
+}

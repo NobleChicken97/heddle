@@ -228,6 +228,25 @@ jobs:
           cargo run -q -p heddle-cli -- diff dist/ir-plain.sb3 dist/ir-passes.sb3
           node tools/vm-probe/diff.js dist/ir-plain.sb3 dist/ir-passes.sb3 --steps 40
 
+      - name: dead variables are pruned only when a manifest marks them private
+        run: |
+          # The fixture's `heddle.json` marks `unused_private` and `used_private` private.
+          # The unreferenced private variable is dropped, the referenced private one and the
+          # unmarked public one survive. An empty manifest keeps every declared variable.
+          cargo run -q -p heddle-cli -- build tests/fixtures/manifest/private.hd \
+            --out dist/private.sb3
+          cargo run -q -p heddle-cli -- decompile dist/private.sb3 --out dist/private.hd
+          grep -q 'var unused_public' dist/private.hd
+          grep -q 'var used_private' dist/private.hd
+          if grep -q 'var unused_private' dist/private.hd; then
+            echo "a manifest-marked private variable should have been pruned"
+            exit 1
+          fi
+          cargo run -q -p heddle-cli -- build tests/fixtures/manifest/private.hd \
+            --out dist/private-plain.sb3 --manifest tests/fixtures/manifest/empty.json
+          cargo run -q -p heddle-cli -- decompile dist/private-plain.sb3 --out dist/private-plain.hd
+          grep -q 'var unused_private' dist/private-plain.hd
+
       - name: loop-invariant hoisting preserves behaviour
         run: |
           cargo run -q -p heddle-cli -- build examples/hoist.hd --out dist/hoist.sb3 --hoist

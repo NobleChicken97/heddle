@@ -12,10 +12,16 @@
 //! per-iteration variable read and a one-off store, and [`cost`] says a read costs several
 //! arithmetic operations in the real VM. A loop whose literal count cannot pay that back is
 //! left alone (ADR-0009).
+//!
+//! The second pass drops dead variables, but only when a project manifest marks them
+//! private ([`PrivateVariables`]). "Unreferenced by a block" is not "dead": a test runner
+//! or external tool reads variables from the trace, and a declared-but-unused variable can
+//! be intentional. An unmarked variable therefore survives; a private unreferenced one is
+//! removed (ADR-0014).
 
 pub mod cost;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use heddle_ir::{Block, Field, Id, ProjectIr, TargetIr, ValueRef, ids::IdAllocator};
 
@@ -26,15 +32,66 @@ pub struct HoistStats {
     pub hoisted: u64,
 }
 
+/// Target variables a manifest marks private, keyed by target name then variable name.
+///
+/// A private variable is invisible outside the project, so [`prune_private_variables`] may
+/// drop it when no block references it. An unmarked variable is public and is never
+/// removed, even when no block references it: a test runner or external tool can read it
+/// from the trace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrivateVariables {
+    by_target: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl PrivateVariables {
+    /// An empty set: nothing is private.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks `variable` on `target` private.
+    pub fn insert(&mut self, target: impl Into<String>, variable: impl Into<String>) {
+        self.by_target
+            .entry(target.into())
+            .or_default()
+            .insert(variable.into());
+    }
+
+    /// Whether `variable` on `target` is marked private.
+    #[must_use]
+    pub fn contains(&self, target: &str, variable: &str) -> bool {
+        self.by_target
+            .get(target)
+            .is_some_and(|names| names.contains(variable))
+    }
+
+    /// Whether no variable is marked private.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_target.is_empty()
+    }
+}
+
+/// What dead private variable pruning removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneStats {
+    /// Number of declared variables removed.
+    pub pruned: u64,
+}
+
 /// Which passes the pipeline runs, and therefore which rewrites a build may perform.
 ///
 /// The default runs nothing, so a build that asks for no optimisation still converts to the
 /// IR and back — the pipeline is the build path, not an add-on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Passes {
     /// Loop-invariant hoisting. Off by default: most of the corpus loops too few times to
     /// pay for the store and the read (ADR-0009).
     pub hoist: bool,
+    /// Variables a manifest marked private; any unreferenced one is dropped. Empty by
+    /// default, so a build without a manifest never removes a declared variable.
+    pub private_variables: PrivateVariables,
 }
 
 /// What one pipeline run changed, summed over every pass.
@@ -42,20 +99,98 @@ pub struct Passes {
 pub struct PassStats {
     /// Number of expressions moved out of a loop.
     pub hoisted: u64,
+    /// Number of private variables with no references removed.
+    pub pruned_variables: u64,
 }
 
 /// Runs every enabled pass over `project`, in a fixed order.
 ///
 /// The order is part of the contract. A pass that prices a loop body runs after the passes
-/// that shrink it, so hoisting is last (and currently the only pass). Adding a pass means
-/// adding a field to [`Passes`] and one call here, rather than another `Sb3 -> IR -> Sb3`
-/// round trip at the call site.
+/// that shrink it; dead private variable pruning runs last, so it sees the final graph.
+/// Adding a pass means adding a field to [`Passes`] and one call here, rather than another
+/// `Sb3 -> IR -> Sb3` round trip at the call site.
 pub fn run(project: &mut ProjectIr, passes: Passes) -> PassStats {
     let mut stats = PassStats::default();
     if passes.hoist {
         stats.hoisted = hoist(project).hoisted;
     }
+    if !passes.private_variables.is_empty() {
+        stats.pruned_variables = prune_private_variables(project, &passes.private_variables).pruned;
+    }
     stats
+}
+
+/// Removes target variables that `private` marks and no block references.
+///
+/// References are collected across the whole project, so a stage global read by a sprite
+/// block is live even if the stage target has no blocks of its own. A variable named in a
+/// monitor is also kept: a monitor makes it observable. Variables that are not marked
+/// private are never touched.
+pub fn prune_private_variables(project: &mut ProjectIr, private: &PrivateVariables) -> PruneStats {
+    let mut stats = PruneStats::default();
+    if private.is_empty() {
+        return stats;
+    }
+
+    let mut referenced: BTreeSet<Id> = BTreeSet::new();
+    for target in &project.targets {
+        for block in target.blocks.values() {
+            for field in block.fields.values() {
+                if let Field::Bound { id, .. } = field {
+                    referenced.insert(id.clone());
+                }
+            }
+        }
+    }
+    let mut monitor_text = BTreeSet::new();
+    for monitor in &project.monitors {
+        collect_text(monitor, &mut monitor_text);
+    }
+
+    for target in &mut project.targets {
+        let target_name = target.name.clone();
+        target.variables.retain(|id, variable| {
+            if !private.contains(&target_name, &variable.name) {
+                return true;
+            }
+            if referenced.contains(id) || monitor_text.contains(id) {
+                return true;
+            }
+            // A monitor names a variable by its display name as well as its id; keep it
+            // when either appears in monitor metadata.
+            if monitor_text.contains(&variable.name) {
+                return true;
+            }
+            stats.pruned += 1;
+            false
+        });
+    }
+    stats
+}
+
+/// Every string inside a free-form IR value (monitors, comments, sounds), recursively.
+fn collect_text(value: &heddle_ir::Value, out: &mut BTreeSet<String>) {
+    match value {
+        heddle_ir::Value::Text(text) => {
+            out.insert(text.clone());
+        }
+        heddle_ir::Value::Array(items) => {
+            for item in items {
+                collect_text(item, out);
+            }
+        }
+        heddle_ir::Value::Object(entries) => {
+            for (key, value) in entries {
+                out.insert(key.clone());
+                collect_text(value, out);
+            }
+        }
+        heddle_ir::Value::Null
+        | heddle_ir::Value::Bool(_)
+        | heddle_ir::Value::Int(_)
+        | heddle_ir::Value::UInt(_)
+        | heddle_ir::Value::Float(_) => {}
+    }
 }
 
 /// Hoists loop-invariant arithmetic in every target.
@@ -426,7 +561,7 @@ mod tests {
     use serde_json::{Value as Json, json};
     use std::collections::BTreeSet;
 
-    use super::{PassStats, Passes, hoist, run};
+    use super::{PassStats, Passes, PrivateVariables, hoist, prune_private_variables, run};
 
     /// `repeat times { total = total + radius * 3 }`, with `radius` optionally written in
     /// the loop.
@@ -658,7 +793,13 @@ mod tests {
         );
 
         let mut on = ProjectIr::from_project(&project(false, 12)).expect("valid project");
-        let stats = run(&mut on, Passes { hoist: true });
+        let stats = run(
+            &mut on,
+            Passes {
+                hoist: true,
+                ..Passes::default()
+            },
+        );
         assert_eq!(stats.hoisted, 1);
         assert!(on.validate().is_empty(), "{:?}", on.validate());
     }
@@ -666,7 +807,171 @@ mod tests {
     #[test]
     fn the_pipeline_reports_nothing_when_no_pass_acts() {
         let mut ir = ProjectIr::from_project(&project(false, 3)).expect("valid project");
-        assert_eq!(run(&mut ir, Passes { hoist: true }), PassStats::default());
+        assert_eq!(
+            run(
+                &mut ir,
+                Passes {
+                    hoist: true,
+                    ..Passes::default()
+                }
+            ),
+            PassStats::default()
+        );
         assert!(ir.validate().is_empty(), "{:?}", ir.validate());
+    }
+
+    /// A sprite with one used variable, an unused public one and an unused private one,
+    /// plus stage variables: `shared` referenced from the sprite, `stage_private` and
+    /// `stage_public` unreferenced.
+    fn project_with_unused_variables() -> Project {
+        let mut stage = Target::stage();
+        stage
+            .variables
+            .insert("vshared".to_owned(), ("shared".to_owned(), Json::from(0)));
+        stage.variables.insert(
+            "vstage_private".to_owned(),
+            ("stage_private".to_owned(), Json::from(0)),
+        );
+        stage.variables.insert(
+            "vstage_public".to_owned(),
+            ("stage_public".to_owned(), Json::from(0)),
+        );
+
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("vused".to_owned(), ("used".to_owned(), Json::from(0)));
+        sprite
+            .variables
+            .insert("vpublic".to_owned(), ("public".to_owned(), Json::from(0)));
+        sprite
+            .variables
+            .insert("vprivate".to_owned(), ("private".to_owned(), Json::from(0)));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+        hat.next = Some("set".to_owned());
+
+        let mut set = Block::new("data_setvariableto");
+        set.fields
+            .insert("VARIABLE".to_owned(), json!(["used", "vused"]));
+        set.inputs
+            .insert("VALUE".to_owned(), json!([3, "read_shared", [4, "0"]]));
+        set.parent = Some("hat".to_owned());
+
+        let mut read_shared = Block::new("data_variable");
+        read_shared
+            .fields
+            .insert("VARIABLE".to_owned(), json!(["shared", "vshared"]));
+        read_shared.parent = Some("set".to_owned());
+
+        sprite.blocks.insert("hat".to_owned(), hat);
+        sprite.blocks.insert("set".to_owned(), set);
+        sprite.blocks.insert("read_shared".to_owned(), read_shared);
+
+        Project {
+            targets: vec![stage, sprite],
+            ..Project::default()
+        }
+    }
+
+    fn manifest_private(pairs: &[(&str, &str)]) -> PrivateVariables {
+        let mut private = PrivateVariables::new();
+        for (target, variable) in pairs {
+            private.insert(*target, *variable);
+        }
+        private
+    }
+
+    fn declared(ir: &ProjectIr, index: usize) -> Vec<&str> {
+        ir.targets[index]
+            .variables
+            .values()
+            .map(|variable| variable.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_private_unreferenced_variable_is_pruned_and_an_unmarked_one_survives() {
+        let original =
+            ProjectIr::from_project(&project_with_unused_variables()).expect("valid project");
+        let private = manifest_private(&[("Cat", "private"), ("Stage", "stage_private")]);
+
+        // Without a manifest nothing is removed, even when unreferenced.
+        let mut untouched = original.clone();
+        let stats = run(&mut untouched, Passes::default());
+        assert_eq!(stats.pruned_variables, 0);
+        assert_eq!(declared(&untouched, 1).len(), 3);
+        assert_eq!(untouched.to_project(), project_with_unused_variables());
+
+        let mut ir = original;
+        let stats = run(
+            &mut ir,
+            Passes {
+                private_variables: private,
+                ..Passes::default()
+            },
+        );
+        assert_eq!(stats.pruned_variables, 2);
+
+        let mut cat = declared(&ir, 1);
+        cat.sort_unstable();
+        assert_eq!(cat, vec!["public", "used"], "unused public must survive");
+        let mut stage = declared(&ir, 0);
+        stage.sort_unstable();
+        assert_eq!(
+            stage,
+            vec!["shared", "stage_public"],
+            "the referenced global and the unmarked stage variable survive"
+        );
+        assert!(ir.validate().is_empty(), "{:?}", ir.validate());
+
+        // A second run has nothing left to remove.
+        let mut private_again = PrivateVariables::new();
+        private_again.insert("Cat", "private");
+        private_again.insert("Stage", "stage_private");
+        let again = prune_private_variables(&mut ir, &private_again);
+        assert_eq!(again.pruned, 0);
+    }
+
+    #[test]
+    fn a_private_variable_referenced_by_a_block_survives() {
+        let mut ir =
+            ProjectIr::from_project(&project_with_unused_variables()).expect("valid project");
+        let private = manifest_private(&[
+            ("Cat", "used"),
+            ("Stage", "shared"),
+            ("Stage", "stage_private"),
+        ]);
+        let stats = run(
+            &mut ir,
+            Passes {
+                private_variables: private,
+                ..Passes::default()
+            },
+        );
+        assert_eq!(stats.pruned_variables, 1, "only the unreferenced one goes");
+        let mut cat = declared(&ir, 1);
+        cat.sort_unstable();
+        assert_eq!(cat, vec!["private", "public", "used"]);
+        let mut stage = declared(&ir, 0);
+        stage.sort_unstable();
+        assert_eq!(stage, vec!["shared", "stage_public"]);
+    }
+
+    #[test]
+    fn a_private_variable_named_in_a_monitor_survives() {
+        let mut project = project_with_unused_variables();
+        project.monitors = vec![json!({
+            "id": "vprivate",
+            "mode": "default",
+            "params": {"VARIABLE": "private"},
+            "spriteName": "Cat"
+        })];
+        let mut ir = ProjectIr::from_project(&project).expect("valid project");
+        let private = manifest_private(&[("Cat", "private")]);
+        let stats = prune_private_variables(&mut ir, &private);
+        assert_eq!(stats.pruned, 0);
+        assert!(declared(&ir, 1).contains(&"private"));
     }
 }

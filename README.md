@@ -74,7 +74,11 @@ and every build is byte-for-byte reproducible.
 > per-opcode weight measured in the real VM (`heddle bench --calibrate`, whose pairs the
 > profiler proves differ only by the measured block), and that says a variable read costs
 > about 2.2 arithmetic operations while a store costs about 4. A loop whose literal count
-> cannot repay the store is left alone, which is why `--hoist` stays opt-in.
+> cannot repay the store is left alone, which is why `--hoist` stays opt-in. A project
+> manifest (`heddle.json`, or `heddle build --manifest PATH`) can mark target variables
+> private, and the optimizer then drops only the private variables that no block or monitor
+> references; an unmarked unused variable always survives, so a build without a manifest is
+> unchanged.
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why

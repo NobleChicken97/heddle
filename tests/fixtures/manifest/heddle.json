@@ -1,0 +1,5 @@
+{
+  "private_variables": {
+    "Cat": ["used_private", "unused_private"]
+  }
+}
