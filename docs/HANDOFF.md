@@ -1,9 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** `main` at this slice's commit (CI run pending when written; updated to
->   the green run id in the follow-up handoff commit), working tree clean.
+> - **Safe state:** `main` at `0a5db09`, working tree clean, CI run
+>   [49493610599](https://github.com/NobleChicken97/heddle/actions/runs/49493610599) green (8/8).
 >   269 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+>   (The feature commit is `c441836`; `0a5db09` formats the new fixture source for CI.)
 > - **Shipped in this slice:** `heddle.json` also accepts `private_lists` in the same
 >   `{"<target>": ["<name>", ...]}` shape; `heddle-opt::PrivateLists` carries the marks and
 >   `prune_private_lists` drops only marked-private lists no block, reporter literal or
@@ -97,9 +98,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49489402931](https://github.com/NobleChicken97/heddle/actions/runs/49489402931)
-  on `913860e` (manifest-aware `heddle bench`): 8/8, including MSRV 1.85, macOS, Windows and
-  the real-VM e2e job.
+- Latest green run: [49493610599](https://github.com/NobleChicken97/heddle/actions/runs/49493610599)
+  on `0a5db09` (private list pruning, plus formatted fixture): 8/8, including MSRV 1.85,
+  macOS, Windows and the real-VM e2e job. Feature commit `c441836`'s run
+  [49493166910](https://github.com/NobleChicken97/heddle/actions/runs/49493166910) failed one
+  step because `tests/fixtures/manifest/private.hd` needed canonical formatter spacing; the
+  follow-up fixed the root cause (`heddle fmt` on the fixture).
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
