@@ -1,10 +1,11 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** `main` at `0a5db09`, working tree clean, CI run
->   [49493610599](https://github.com/NobleChicken97/heddle/actions/runs/49493610599) green (8/8).
->   269 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
->   (The feature commit is `c441836`; `0a5db09` formats the new fixture source for CI.)
+> - **Safe state:** code state `0a5db09`, working tree clean, CI run
+>   [49493610599](https://github.com/NobleChicken97/heddle/actions/runs/49493610599) green (8/8);
+>   this handoff edit only changes docs. 269 tests. Quick check: `cargo test --workspace`; the
+>   full gate is `AGENTS.md` §4. (Feature commit `c441836`; `0a5db09` formats the new fixture
+>   source for CI.)
 > - **Shipped in this slice:** `heddle.json` also accepts `private_lists` in the same
 >   `{"<target>": ["<name>", ...]}` shape; `heddle-opt::PrivateLists` carries the marks and
 >   `prune_private_lists` drops only marked-private lists no block, reporter literal or
@@ -588,18 +589,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Codegen: emit a module-level function only into targets that call it.** Today every
-   module-level function is copied into every sprite (Known gaps), so a project that
-   declares one function pays for its prototype and blocks in every sprite even when only
-   one sprite calls it. Compute, per target, the set of module-level functions reachable
-   from its scripts (directly or transitively through function calls), and emit the
-   prototype and body only for those functions; a target that never calls a function emits
-   neither prototype nor blocks. Stage test-runner scripts count as a caller too. Prove with
-   a codegen test that a sprite with no callable path lacks the function's blocks while a
-   caller has them, a CLI/VM fixture (`heddle test` or probe) still runs the caller's
-   function, and every decompile round-trip and VM diff stays green. The gate is unchanged:
-   the default build of an uncalled function now omits it; no manifest is involved (this is
-   a target-local fact, not an observability trade-off).
+1. **Codegen: lower the `size` builtin to the `looks_size` reporter.** `size()` is in
+   `heddle_hir::BUILTINS` so `heddle check` accepts it, but building a program that calls it
+   fails with `call to `size` is not lowered yet`. Add it to the reporter match in
+   `heddle-codegen` (opcode `looks_size`, numeric type like `x`/`y`/`direction`), prove the
+   emitted block shape with a codegen unit test, and prove the value in the real VM by
+   adding a `test` block in `tests/fixtures/pass/kit.hd` (or a new pass fixture) asserting
+   `size()` starts at `100.0`; update the CI expected fixture-test count. Keep every
+   existing probe, round trip and VM diff green, and note the remaining unlowered builtin
+   names in Known gaps.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
