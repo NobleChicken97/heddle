@@ -1,8 +1,8 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `a58563f`, working tree clean, CI run
->   [49589683474](https://github.com/NobleChicken97/heddle/actions/runs/49589683474) green
+> - **Safe state:** code state `40c7eb3`, working tree clean, CI run
+>   [49590327592](https://github.com/NobleChicken97/heddle/actions/runs/49590327592) green
 >   (gate + build/determinism/real VM); 319 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** CI now runs `heddle diff` before the VM diff for every
@@ -102,15 +102,18 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49589683474](https://github.com/NobleChicken97/heddle/actions/runs/49589683474)
+- Latest green run: [49590327592](https://github.com/NobleChicken97/heddle/actions/runs/49590327592)
+  on `40c7eb3` (CI structural diff for every round-trip fixture): `gate` and `build,
+  determinism, real VM` passed; weekly portability/macOS skipped as scheduled. The docs-only
+  commits `c22135f`, `7e4d34e`, `15552b5`, `1ea7e9c`, `d7cb9ee`, `5a37143`, `1d112b2`,
+  `19544de` and `bdca00f` had no CI run because docs-only pushes are skipped.
+- Earlier green run: [49589683474](https://github.com/NobleChicken97/heddle/actions/runs/49589683474)
   on `a58563f` (CI grep for the local struct `let`): `gate` and `build, determinism, real VM`
   passed; weekly portability/macOS skipped as scheduled. The feature commit `d530e4b`'s run
   [49581191425](https://github.com/NobleChicken97/heddle/actions/runs/49581191425) failed the
   real-VM e2e job at the `struct_vars` grep because the decompiler now emits
   `let local: Local = .{ x: 6, y: 7 }`; `a58563f` updated the grep and the rest of the step
-  re-ran locally green. The docs-only commits `c22135f`, `7e4d34e`, `15552b5`, `1ea7e9c`,
-  `d7cb9ee`, `5a37143`, `1d112b2` and `19544de` had no CI run because docs-only pushes are
-  skipped.
+  re-ran locally green.
 - Earlier green run: [49579952997](https://github.com/NobleChicken97/heddle/actions/runs/49579952997)
   on `61392af` (local list literal fusion and shadowed list loop name): `gate` and `build,
   determinism, real VM` passed; weekly portability/macOS skipped as scheduled.
