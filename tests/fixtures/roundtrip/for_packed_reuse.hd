@@ -1,0 +1,24 @@
+//! Reused loop variable names across two packed struct list loops decompile back to
+//! `for` heads with distinct loop scopes, and behave the same in the real VM.
+
+struct ReusePt {
+    x: f64
+    y: f64
+}
+
+sprite Cat {
+    var points: list < ReusePt > = []
+    var total: f64 = 0.0
+
+    when flag {
+        add_to(points, .{ x: 1.0, y: 2.0 })
+        add_to(points, .{ x: 3.0, y: 4.0 })
+        for p in points {
+            total += p.x
+        }
+        for p in points {
+            total += p.y
+        }
+        say(total)
+    }
+}

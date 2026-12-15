@@ -66,7 +66,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 302 tests: 42 syntax, 34 hir, 96 codegen (94 unit plus the 2 IR round-trip), 27 ir,
+- 303 tests: 42 syntax, 34 hir, 97 codegen (95 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -170,6 +170,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: packed struct list loops reconstruct with reused variable names.**
+  `detect_struct_vars` now splits codegen's `$N`-suffixed duplicate leaves into one struct
+  variable per occurrence in suffix order when every field path appears the same number of
+  times (leaving mismatched sets flat), and a fused packed loop takes its display name
+  from the leaves' original base and maps each leaf back to that dotted name. Two
+  `for p in pts` loops now both decompile back to `for p in pts` instead of staying flat as
+  `p_x`/`p_x_5` temporaries. A codegen test pins it, and
+  `tests/fixtures/roundtrip/for_packed_reuse.hd` round-trips through a VM diff in CI
+  (303 tests).
 - **Decompiler: packed struct list loops reconstruct as `for` heads.** `for p in pts` over
   `list<Struct>` lowers to a temporary index set to 0, `repeat length(first column)`, one
   row copy per column (`leaf = column[temp + 1]`) in field order, and `temp += 1`;
@@ -783,14 +792,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: packed struct list loops when a loop variable name is reused.** Codegen
-   allocates fresh `p.x`/`p.y` leaves for the first `for p in pts` and `p.x$N`/`p.y$N` for a
-   second loop with the same name; `detect_struct_vars` strips the `$N` suffixes, sees
-   duplicate leaf paths under base `p` and discards the whole group, so both loops stay
-   flat (`p_x`, `p_y`, `p_x_5`, `p_y_6`) and neither fuses back into a `for` head. Pair each
-   loop's leaf copies into its own loop struct variable (giving the second a distinct
-   identifier), fuse both loops, and round-trip a fixture with two same-named packed loops
-   through a VM diff in CI.
+1. **Decompiler: drop struct definitions emitted only for hidden loop variables.** A fused
+   `for p in pts` hides the loop variable's `var p: P` declaration, but `struct P { ... }`
+   (and nested helper structs such as `TPt` from a reused nested loop variable) is still
+   emitted because struct definitions are collected from every reconstructed struct variable
+   before scripts render; the result contains dead types whose field types are often
+   un-inferred (`ok: f64`). Record which struct variables the emitter hides, then collect
+   struct definitions after scripts render and skip hidden loop variables plus nested types
+   no visible struct still references; assert the packed loop fixtures decompile with no
+   dead loop-variable struct definitions.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

@@ -1790,8 +1790,28 @@ impl Emitter<'_> {
             }
         }
 
-        let name = self.name(&struct_var.base);
+        let raw_base = struct_var
+            .leaves
+            .first()?
+            .scratch
+            .split_once('.')
+            .map(|(base, _)| base.to_owned())?;
+        if struct_var.leaves.iter().any(|leaf| {
+            leaf.scratch
+                .split_once('.')
+                .map(|(base, _)| base)
+                .is_none_or(|base| base != raw_base)
+        }) {
+            return None;
+        }
+        let name = ident(&raw_base);
         let list = self.name(&self.groups[group].base.clone());
+        for leaf in &struct_var.leaves {
+            self.names.insert(
+                leaf.scratch.clone(),
+                format!("{name}.{}", leaf.path.join(".")),
+            );
+        }
         for raw in &loop_vars {
             self.hidden_vars.insert(raw.clone());
         }
@@ -3263,7 +3283,9 @@ fn apply_fn_names(names: &mut BTreeMap<String, String>, fns: &[StructFn]) {
 /// A group is reconstructed only when the evidence is unambiguous: every variable
 /// shares a `base.` prefix with a non-empty field path, no scalar variable already owns
 /// the base name, two leaves do not collide after identifier sanitisation, and the leaf
-/// set forms one valid struct tree. Anything else stays a set of separate variables.
+/// set forms one valid struct tree. When every field path appears the same number of
+/// times, codegen's `$N`-suffixed duplicates split into one struct variable per
+/// occurrence in suffix order. Anything else stays a set of separate variables.
 fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
     // A struct parameter's leaves are Scratch procedure arguments and the compiler's
     // per-leaf copies. Those exact variables are not one source variable, so they stay
@@ -3330,7 +3352,7 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
             plain.insert(name.as_str());
         }
     }
-    let mut by_base: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut by_base: BTreeMap<String, Vec<(String, String, u64)>> = BTreeMap::new();
     for (name, _) in target.variables.values() {
         if hidden(name) || argument_names.contains(name) || copy_vars.contains(name) {
             continue;
@@ -3344,6 +3366,7 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
         if hidden(base) {
             continue;
         }
+        let suffix = copy_suffix_number(leaf).unwrap_or(0);
         let leaf = strip_copy_suffix(leaf);
         if leaf.split('.').any(str::is_empty) {
             continue;
@@ -3351,7 +3374,7 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
         by_base
             .entry(base.to_owned())
             .or_default()
-            .push((name.clone(), leaf.to_owned()));
+            .push((name.clone(), leaf.to_owned(), suffix));
     }
 
     let mut vars = Vec::new();
@@ -3362,42 +3385,67 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
         if parameter_bases.contains(&base) {
             continue; // shares a base with a flattened struct parameter: ambiguous
         }
-        let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
-        let mut parsed = Vec::with_capacity(columns.len());
-        let mut duplicate = false;
-        for (scratch, leaf) in &columns {
-            let path: Vec<String> = leaf.split('.').map(ident).collect();
-            if !seen.insert(path.clone()) {
-                duplicate = true;
+        let mut by_leaf: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
+        for (scratch, leaf, suffix) in columns {
+            by_leaf.entry(leaf).or_default().push((scratch, suffix));
+        }
+        let mut counts: BTreeSet<usize> = BTreeSet::new();
+        let mut ordered_by_suffix = true;
+        for items in by_leaf.values_mut() {
+            items.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+            if items.windows(2).any(|pair| pair[0].1 == pair[1].1) {
+                ordered_by_suffix = false;
                 break;
             }
-            parsed.push(PackedColumn {
-                scratch: scratch.clone(),
-                path,
-                ty: variable_type(target, scratch),
+            counts.insert(items.len());
+        }
+        if !ordered_by_suffix || counts.len() != 1 {
+            continue; // leaves disagree on occurrence count or suffix: ambiguous
+        }
+        let instances = counts.iter().next().copied().unwrap_or(0);
+        if instances == 0 {
+            continue;
+        }
+        let mut groups: Vec<Vec<(String, String)>> = vec![Vec::new(); instances];
+        for (leaf, items) in by_leaf {
+            for (ordinal, (scratch, _)) in items.into_iter().enumerate() {
+                groups[ordinal].push((scratch, leaf.clone()));
+            }
+        }
+        for (ordinal, group) in groups.into_iter().enumerate() {
+            let mut parsed = Vec::with_capacity(group.len());
+            for (scratch, leaf) in group {
+                let path: Vec<String> = leaf.split('.').map(ident).collect();
+                parsed.push(PackedColumn {
+                    scratch: scratch.clone(),
+                    path,
+                    ty: variable_type(target, &scratch),
+                });
+            }
+            parsed.sort_by(|left, right| left.path.cmp(&right.path));
+            let Some(fields) = struct_shape(&parsed) else {
+                continue;
+            };
+            let leaves = parsed
+                .iter()
+                .map(|column| StructVarLeaf {
+                    scratch: column.scratch.clone(),
+                    path: column.path.clone(),
+                    ty: column.ty,
+                })
+                .collect();
+            let base = if ordinal == 0 {
+                base.clone()
+            } else {
+                format!("{base}${}", ordinal + 1)
+            };
+            vars.push(StructVar {
+                base,
+                struct_ident: String::new(),
+                fields,
+                leaves,
             });
         }
-        if duplicate {
-            continue;
-        }
-        parsed.sort_by(|left, right| left.path.cmp(&right.path));
-        let Some(fields) = struct_shape(&parsed) else {
-            continue;
-        };
-        let leaves = parsed
-            .iter()
-            .map(|column| StructVarLeaf {
-                scratch: column.scratch.clone(),
-                path: column.path.clone(),
-                ty: column.ty,
-            })
-            .collect();
-        vars.push(StructVar {
-            base,
-            struct_ident: String::new(),
-            fields,
-            leaves,
-        });
     }
     vars
 }
@@ -4302,6 +4350,15 @@ fn list_is_text(target: &Target, name: &str) -> bool {
         field_text(block, "LIST").as_deref() == Some(name)
             && block.inputs.get("ITEM").is_some_and(is_text_input)
     })
+}
+
+/// Reads the numeric `$N` uniqueness suffix from a duplicated struct leaf name.
+fn copy_suffix_number(text: &str) -> Option<u64> {
+    let (_, tail) = text.rsplit_once('$')?;
+    if tail.is_empty() || !tail.chars().all(|character| character.is_ascii_digit()) {
+        return None;
+    }
+    tail.parse().ok()
 }
 
 /// Drops a codegen `$N` uniqueness suffix from a duplicated struct leaf name.

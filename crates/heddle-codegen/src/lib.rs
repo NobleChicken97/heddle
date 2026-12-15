@@ -7959,6 +7959,45 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_packed_loop_reuses_its_variable_name() {
+        let src = "struct Vec2 {\n    x: f64\n    y: f64\n}\nsprite Cat {\n    var pts: list<Vec2> = []\n    var total: f64 = 0.0\n    when flag {\n        add_to(pts, .{ x: 1.0, y: 2.0 })\n        for p in pts {\n            total += p.x\n        }\n        for p in pts {\n            total += p.y\n        }\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert_eq!(source.matches("for p in pts {").count(), 2, "{source}");
+        assert!(!source.contains("var p:"), "{source}");
+        assert!(!source.contains("__heddle_tmp_"), "{source}");
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-for-packed-reuse.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
     fn decompiled_range_loop_keeps_its_outer_shadowed_variable() {
         let src = "sprite Cat {\n    when flag {\n        let i: f64 = 7\n        for i in 0..3 {\n            say(i)\n        }\n        say(i)\n    }\n}\n";
         let out = build(src);

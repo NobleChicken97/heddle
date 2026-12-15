@@ -506,7 +506,7 @@ jobs:
           cargo run -q -p heddle-cli -- build dist/rt-for-list.hd --out dist/rt-for-list-2.sb3
           node tools/vm-probe/diff.js dist/rt-for-list.sb3 dist/rt-for-list-2.sb3 --steps 40 --normalise
           # A packed struct list loop decompiles back to a `for` head with its index
-          # temporary and loop variable leaves hidden, and behaves the same.
+          # temporary and loop variable leaves hidden and behaves the same.
           cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/for_packed.hd --out dist/rt-for-packed.sb3
           cargo run -q -p heddle-cli -- decompile dist/rt-for-packed.sb3 --out dist/rt-for-packed.hd
           grep -q "for p in points {" dist/rt-for-packed.hd
@@ -520,6 +520,21 @@ jobs:
             echo "packed loop variables leaked into decompiled declarations"
             exit 1
           fi
+          # A reused loop variable name across two packed loops still decompiles both
+          # loops back to `for` heads, with no loop variable leaked into declarations.
+          cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/for_packed_reuse.hd --out dist/rt-for-packed-reuse.sb3
+          cargo run -q -p heddle-cli -- decompile dist/rt-for-packed-reuse.sb3 --out dist/rt-for-packed-reuse.hd
+          test "$(grep -c 'for p in points {' dist/rt-for-packed-reuse.hd)" -eq 2
+          if grep -q "__heddle_tmp_" dist/rt-for-packed-reuse.hd; then
+            echo "reused packed loop temporaries leaked into decompiled source"
+            exit 1
+          fi
+          if grep -qE '^[[:space:]]*var p:' dist/rt-for-packed-reuse.hd; then
+            echo "reused packed loop variables leaked into decompiled declarations"
+            exit 1
+          fi
+          cargo run -q -p heddle-cli -- build dist/rt-for-packed-reuse.hd --out dist/rt-for-packed-reuse-2.sb3
+          node tools/vm-probe/diff.js dist/rt-for-packed-reuse.sb3 dist/rt-for-packed-reuse-2.sb3 --steps 40 --normalise
           cargo run -q -p heddle-cli -- build dist/rt-for-packed.hd --out dist/rt-for-packed-2.sb3
           node tools/vm-probe/diff.js dist/rt-for-packed.sb3 dist/rt-for-packed-2.sb3 --steps 40 --normalise
           # Math intrinsics decompile back to calls and behave the same.
