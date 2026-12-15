@@ -1,14 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `c910d97`, working tree clean, CI run
->   [49513804054](https://github.com/NobleChicken97/heddle/actions/runs/49513804054) green
->   (8/8); 288 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `intrinsic::<name>` math calls lower to the Scratch math
->   blocks, unknown names are rejected, `std/math.hd` implements `atan2` in Heddle, imported
->   module functions compile into each sprite, `else if` chains and local shadowing are
->   fixed, and a std fixture is VM-verified in CI. Next slice teaches `decompile` to
->   reconstruct `operator_mathop` blocks.
+> - **Safe state:** code state `49b2126`, working tree clean, CI run
+>   [49514662883](https://github.com/NobleChicken97/heddle/actions/runs/49514662883) green
+>   (8/8); 289 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `decompile` reconstructs `operator_mathop` and
+>   `operator_round` as Heddle calls, and `tests/fixtures/roundtrip/math.hd` VM-diffs in CI.
+>   Next slice lowers `if` expressions in value position so `std/math.hd`'s
+>   `abs`/`min`/`max` and `std/vec2.hd`'s `normalized` work.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -94,7 +93,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49513804054](https://github.com/NobleChicken97/heddle/actions/runs/49513804054)
+- Latest green run: [49514662883](https://github.com/NobleChicken97/heddle/actions/runs/49514662883)
+  on `49b2126` (math intrinsics decompile): 8/8, including MSRV 1.85, macOS, Windows and
+  the real-VM e2e job.
+- Earlier green run: [49513804054](https://github.com/NobleChicken97/heddle/actions/runs/49513804054)
   on `c910d97` (`intrinsic::` math calls and imports): 8/8, including MSRV 1.85, macOS,
   Windows and the real-VM e2e job.
 - Earlier green run: [49511191923](https://github.com/NobleChicken97/heddle/actions/runs/49511191923)
