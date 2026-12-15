@@ -7443,6 +7443,54 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_composed_comparisons_reconstruct_operators() {
+        let src = "sprite Cat {\n    var result: f64 = 0.0\n    var b: bool = false\n    when flag {\n        let n: f64 = 5.0\n        if n >= 5.0 && n <= 10.0 && n != 4.0 {\n            result += 1.0\n        }\n        if !(n > 6.0) {\n            result += 1.0\n        }\n        if !b {\n            result += 1.0\n        }\n        say(result)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(
+            source.contains("if (((n >= 5) && (n <= 10)) && (n != 4))"),
+            "composed comparisons must render as their operators: {source}"
+        );
+        assert!(
+            source.contains("if (n <= 6)"),
+            "a negated greater-than must render as less-or-equal: {source}"
+        );
+        assert!(
+            source.contains("if !(b)"),
+            "a negated boolean read must keep the not form: {source}"
+        );
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-compare.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
     fn decompiled_packed_delete_stays_packed() {
         let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var bullets: list<Vec2> = []\n    when flag {\n        add_to(bullets, .{ x: 1.0, y: 2.0 })\n        add_to(bullets, .{ x: 3.0, y: 4.0 })\n        delete_at(bullets, 0)\n    }\n}\n";
         let out = build(src);

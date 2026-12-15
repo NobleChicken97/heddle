@@ -1,0 +1,17 @@
+//! Composed comparisons for the decompile round trip: `!=`, `<=` and `>=`
+//! must decompile back to operators and behave the same after rebuilding.
+
+sprite Comparer {
+    var result: f64 = 0.0
+
+    when flag {
+        let n: f64 = 5.0
+        if n >= 5.0 && n <= 10.0 && n != 4.0 {
+            result += 1.0
+        }
+        if ! (n > 6.0) {
+            result += 1.0
+        }
+        say(result)
+    }
+}

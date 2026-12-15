@@ -1544,6 +1544,23 @@ impl Emitter<'_> {
                 format!("({left} {operator} {right})")
             }
             "operator_not" => {
+                let inner = block
+                    .inputs
+                    .get("OPERAND")
+                    .and_then(value_block_id)
+                    .and_then(|id| self.target.blocks.get(&id).cloned());
+                if let Some(inner) = inner {
+                    if let Some(operator) = match inner.opcode.as_str() {
+                        "operator_equals" => Some("!="),
+                        "operator_gt" => Some("<="),
+                        "operator_lt" => Some(">="),
+                        _ => None,
+                    } {
+                        let left = self.input(&inner, "OPERAND1");
+                        let right = self.input(&inner, "OPERAND2");
+                        return format!("({left} {operator} {right})");
+                    }
+                }
                 let operand = self.input(&block, "OPERAND");
                 format!("!({operand})")
             }

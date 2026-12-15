@@ -1,15 +1,15 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `958d4c6`, working tree clean, CI run
->   [49557000735](https://github.com/NobleChicken97/heddle/actions/runs/49557000735) green
->   (8/8); 311 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** decompile inlines a contiguous run of scalar call temporaries
->   into the later call arguments or consumer expression when each temporary is read once;
->   multi-use, substack-only or reordered temporaries stay in the existing `let` form, and
->   the `function` example now rebuilds structurally identical. Codegen and sb3 tests cover
->   inline and multi-use cases, and `tests/fixtures/roundtrip/if_expr.hd` adds a two-call
->   expression through a VM diff in CI. Next slice reconstructs `!=`, `<=` and `>=`.
+> - **Safe state:** working tree clean, 312 tests; this slice's feature commit was pushed and
+>   its CI run is recorded under "Latest green run" (the docs commit that records it follows).
+>   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** decompile reconstructs codegen's composed `!=`, `<=` and `>=`
+>   comparisons back to operators while leaving an `operator_not` around any other reporter
+>   as `!(...)`. A codegen test covers all three and a negated boolean read, and
+>   `tests/fixtures/roundtrip/compare.hd` adds composed comparisons through a VM diff in CI.
+>   Next slice reconstructs raw Scratch `operator_not_equal`, `operator_le` and `operator_ge`
+>   reporters.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -67,7 +67,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 311 tests: 42 syntax, 34 hir, 104 codegen (102 unit plus the 2 IR round-trip), 27 ir,
+- 312 tests: 42 syntax, 34 hir, 105 codegen (103 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 33 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -198,6 +198,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: composed comparisons reconstruct as operators.** `operator_not` now inspects
+  its operand reporter and maps codegen's exact composition back to the missing Scratch
+  operators: `not(equals(a, b))` -> `a != b`, `not(gt(a, b))` -> `a <= b`, and
+  `not(lt(a, b))` -> `a >= b`; an `operator_not` around any other reporter keeps the
+  existing `!(...)` form. A codegen test covers the three comparisons plus a negated bool
+  read, and `tests/fixtures/roundtrip/compare.hd` round-trips through a VM diff with CI
+  greps (312 tests).
 - **Decompiler: scalar call temporaries inline into the expression that reads them.**
   `body_until` collects a contiguous run of `procedures_call` + `call$N` copy blocks and,
   when every temporary in the run is read exactly once inside the later calls' argument
@@ -884,15 +891,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct composed comparisons (`!=`, `<=`, `>=`).** Codegen lowers
-   `operator_not_equal` as `operator_not(operator_equals(...))`, `operator_le` as
-   `operator_not(operator_gt(...))`, and `operator_ge` as `operator_not(operator_lt(...))`
-   because Scratch has no single block for them; the decompiler currently renders those as
-   `!((a == b))` / `!((a > b))` / `!((a < b))`. Match that exact composed shape in
-   `block_expression` and render `a != b`, `a <= b`, `a >= b` (leaving an `operator_not`
-   around a non-comparison reporter untouched), add a codegen decompile test, and extend a
-   roundtrip fixture (for example `examples/compare.hd` or the existing fixtures) through a
-   VM diff in CI.
+1. **Decompiler: reconstruct raw Scratch comparison reporters.** Scratch itself has
+   `operator_not_equal`, `operator_le` and `operator_ge` blocks that Heddle codegen only
+   composes from `operator_not` + `equals`/`gt`/`lt`. `block_expression` currently has arms
+   only for `operator_equals`, `operator_lt` and `operator_gt`, so an external `.sb3` using
+   those raw reporters warns "unsupported expression". Add `operator_not_equal` -> `!=`,
+   `operator_le` -> `<=` and `operator_ge` -> `>=` in the same `(left op right)` form, add a
+   decompile unit test constructing a project with those reporters (and maybe a check that
+   the decompiled source parses), and leave Heddle's composed path unchanged.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
