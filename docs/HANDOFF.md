@@ -5,13 +5,12 @@
 >   [49575893941](https://github.com/NobleChicken97/heddle/actions/runs/49575893941) green
 >   (gate + build/determinism/real VM); 317 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** decompile inlines a scalar call temporary even when a
->   struct-returning call shares the expression (hiding the extra `let call_N`) and keeps an
->   explicit tail `return` so its `control_stop` survives, so `struct_fn.hd` now rebuilds
->   structurally identical (CI `heddle diff` plus VM diff); `decompiled_struct_functions_round_trip`
->   asserts the shape and structural equality. Next slice makes `for_list.hd` and
->   `for_range.hd` rebuild structurally identical by keeping shadowed loop variable names
->   instead of sanitising them to `i_2`/`x_8`.
+> - **Shipped in this slice:** a nested range loop reuses the shadowed outer loop's
+>   variable name (`for i in 0..3` instead of `i_2`) when the base belongs to a hidden loop
+>   variable, so `for_range.hd` rebuilds structurally identical (CI `heddle diff` plus VM
+>   diff) while a visible variable with that name keeps its sanitised name. Next slice makes
+>   `for_list.hd` rebuild structurally identical by reconstructing its local list literal so
+>   the rebuilt loop gets `x$8` again instead of `x_8`/`x$6`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -234,6 +233,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: nested range loops keep their shadowed name.** When a range loop's Scratch
+  variable carries a codegen `$N` suffix and the base name belongs to another hidden loop
+  variable, decompile now maps the variable back to the base name, so a nested `for i`
+  renders as `for i` again and the rebuilt project allocates the same `i$2`; a visible
+  variable with the base name keeps its sanitised name. `decompiled_range_loop_reconstructs_for_head`
+  asserts no `i_2` and structural equality, and `tests/fixtures/roundtrip/for_range.hd`
+  rebuilds with no structural differences in CI while its VM diff still matches (317 tests).
 - **Decompiler: `struct_fn` rebuilds structurally identical.** A scalar call temporary is
   now inlined even when a struct-returning call shares the expression: the scalar copy is
   hidden and its call expression substituted while the struct call stays on the normal
@@ -963,14 +969,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: make the `for_list` and `for_range` round-trip fixtures rebuild
-   structurally identical.** `tests/fixtures/roundtrip/for_range.hd` rebuilds with the inner
-   shadowed loop variable renamed (`i$2` -> `i_2`) and `tests/fixtures/roundtrip/for_list.hd`
-   renames the second `for x in xs` loop (`x$8` -> `x_8`), so `heddle diff` reports variable
-   differences while both VM diffs still match. Render the loop variable's original source
-   name where the loop scopes it (nested and sequential loops may reuse the same name)
-   without colliding with another visible variable in scope, add a codegen or decompile test,
-   and add `heddle diff` for both fixtures to CI while their VM diffs still match.
+1. **Decompiler: make the `for_list` round-trip fixture rebuild structurally identical.**
+   `tests/fixtures/roundtrip/for_list.hd` still renames its second `for x in xs` loop variable
+   (`x$8` -> `x_8`), so `heddle diff` reports a variable difference while the VM diff still
+   matches. Renaming the decompiled loop variable back to `x` alone still yields `x$6`
+   because the original `let xs`/`let ys` local list declarations bumped codegen's
+   `local_counter` twice, while decompile emits sprite-level `var` declarations and separate
+   `clear_list`/`add_to` statements; reconstruct the local list literal (or otherwise
+   preserve the allocation count) so the rebuilt loop gets `x$8` again, add a codegen or
+   decompile test asserting structural equality, and add `heddle diff` for `for_list.hd` to
+   CI while its VM diff still matches.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -986,10 +994,9 @@ it if asynchronous tests become supported.
   as a reason to re-check the hoisting break-even.
 - A decompiled aggregate is behaviourally equal and structurally identical, and every
   example rebuilds with no structural differences (`heddle diff` asserts this in CI).
-  `tests/fixtures/roundtrip/struct_fn.hd` now rebuilds structurally identical too; the
-  `for_list.hd` and `for_range.hd` fixtures still differ only by sanitised loop variable
-  names (`i$2` -> `i_2`, `x$8` -> `x_8`), while their VM traces match (principle 6: the VM
-  is the oracle).
+  `tests/fixtures/roundtrip/struct_fn.hd` and `for_range.hd` now rebuild structurally
+  identical too; `for_list.hd` still differs only by the sanitised loop variable name
+  (`x$8` -> `x_8`), while its VM trace matches (principle 6: the VM is the oracle).
 - Decompiler: a group whose appends are partial or reordered (or whose field path
   conflicts) stays flat.
 - Hoisting: dead-declaration elimination (variables and lists) exists only behind a

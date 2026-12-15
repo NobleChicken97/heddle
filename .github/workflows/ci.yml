@@ -502,13 +502,14 @@ jobs:
           cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/for_range.hd --out dist/rt-for-range.sb3
           cargo run -q -p heddle-cli -- decompile dist/rt-for-range.sb3 --out dist/rt-for-range.hd
           grep -q "for i in 0..4 {" dist/rt-for-range.hd
-          grep -q "for i_2 in 0..3 {" dist/rt-for-range.hd
+          grep -q "for i in 0..3 {" dist/rt-for-range.hd
           grep -q "for n in 2..5 {" dist/rt-for-range.hd
-          if grep -qE '^[[:space:]]*var (i|i_2|n):' dist/rt-for-range.hd; then
+          if grep -qE '^[[:space:]]*var (i|n):' dist/rt-for-range.hd; then
             echo "range loop variables leaked into decompiled declarations"
             exit 1
           fi
           cargo run -q -p heddle-cli -- build dist/rt-for-range.hd --out dist/rt-for-range-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-for-range.sb3 dist/rt-for-range-2.sb3
           node tools/vm-probe/diff.js dist/rt-for-range.sb3 dist/rt-for-range-2.sb3 --steps 40 --normalise
           # A scalar list loop decompiles back to a `for` head with its index temporary and
           # loop variable hidden, and behaves the same.

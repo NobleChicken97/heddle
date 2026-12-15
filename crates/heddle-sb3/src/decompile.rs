@@ -1764,7 +1764,11 @@ impl Emitter<'_> {
             return None;
         }
 
-        let name = self.name(&raw);
+        let name = if let Some(name) = self.shadowed_loop_base_name(&raw) {
+            name
+        } else {
+            self.name(&raw)
+        };
         let start = self.input(set, "VALUE");
         let end = self.input(&subtract, "NUM1");
         self.hidden_vars.insert(raw);
@@ -1775,6 +1779,27 @@ impl Emitter<'_> {
             first,
             last,
         })
+    }
+
+    /// Recovers a nested loop's original variable name from codegen's `name$N` suffix when
+    /// the base name belongs to another hidden loop variable. The rebuilt loop then shadows
+    /// the outer loop the way the source did, and codegen allocates the same `name$N`
+    /// variable again instead of a renamed `name_N`. A visible variable with the base name
+    /// keeps the sanitised name so shadowing cannot change what the body reads.
+    fn shadowed_loop_base_name(&mut self, raw: &str) -> Option<String> {
+        copy_suffix_number(raw)?;
+        let base = strip_copy_suffix(raw);
+        let candidate = ident(base);
+        let owner = self
+            .names
+            .iter()
+            .find(|(scratch, name)| scratch.as_str() != raw && name.as_str() == candidate)
+            .map(|(scratch, _)| scratch.clone())?;
+        if !self.hidden_vars.contains(&owner) {
+            return None;
+        }
+        self.names.insert(raw.to_owned(), candidate.clone());
+        Some(candidate)
     }
 
     /// Matches codegen's lowered scalar list loop: `temp = 0`, `repeat length(xs)` whose

@@ -8114,10 +8114,10 @@ mod tests {
         let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
         let source = &decompiled.source;
         assert!(source.contains("for i in 0..4 {"), "{source}");
-        assert!(source.contains("for i_2 in 0..3 {"), "{source}");
+        assert!(source.contains("for i in 0..3 {"), "{source}");
+        assert!(!source.contains("i_2"), "{source}");
         assert!(source.contains("for n in 2..5 {"), "{source}");
         assert!(!source.contains("var i:"), "{source}");
-        assert!(!source.contains("var i_2:"), "{source}");
         assert!(!source.contains("var n:"), "{source}");
 
         let parsed = parse(source);
@@ -8145,6 +8145,10 @@ mod tests {
             },
         );
         assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+        assert!(
+            heddle_sb3::diff_projects(&out.sb3().project, &rebuilt.sb3().project).is_empty(),
+            "a nested shadowed loop must rebuild structurally identical: {source}"
+        );
     }
 
     #[test]
