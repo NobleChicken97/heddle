@@ -122,6 +122,16 @@ jobs:
             --sprite Comparer \
             --expect-var result=3
 
+      - name: stdlib helpers build through intrinsics and run in the real VM
+        run: |
+          cargo run -q -p heddle-cli -- build std/math.hd std/vec2.hd \
+            tests/fixtures/std/use_std.hd --out dist/use-std.sb3
+          node tools/vm-probe/probe.js dist/use-std.sb3 \
+            --sprite Cat \
+            --expect-var result=12 \
+            --expect-var angle=90 \
+            --expect-var product=11
+
       - name: the CLI runs a project headlessly
         run: |
           cargo run -q -p heddle-cli -- run dist/hello.sb3 --steps 30 --json > dist/trace.json

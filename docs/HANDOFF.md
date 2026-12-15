@@ -64,7 +64,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 282 tests: 42 syntax, 33 hir, 78 codegen (including the 2 IR round-trip), 27 ir,
+- 288 tests: 42 syntax, 34 hir, 83 codegen (including the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 31 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -141,6 +141,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Builtins: `intrinsic::` math calls and imported module functions.** `intrinsic::<name>`
+  now lowers the Scratch math intrinsics (`operator_mathop`, with `ceil` -> `ceiling`,
+  `round` -> `operator_round`, `intrinsic::modulo` -> `operator_mod`) and rejects unknown
+  names (`atan2`, `nope`) with a span in both `check` and codegen; `std/math.hd`'s `atan2`
+  is now Heddle over `intrinsic::atan`. Codegen registers imported module functions (and
+  their transitive callees) per sprite, so `tests/fixtures/std/use_std.hd` builds against
+  `std/math.hd` + `std/vec2.hd` and runs in the real VM (`result=12`, `angle=90`,
+  `product=11`), a CI step. Fixed two codegen bugs the slice uncovered: `else if` branches
+  were dropped, and an assignment to a local shadowing a sprite variable wrote the sprite
+  variable. 288 tests.
 - **Builtins: `wait_until(condition)` lowers to `control_wait_until`.** The statement is in
   `BUILTINS`, emits the condition in `CONDITION` (with a span diagnostic when missing),
   yields and mutates in HIR, and decompiles back to `wait_until(...)`; a boolean variable
@@ -691,15 +701,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Builtins: make `std/math.hd` and `std/vec2.hd` buildable through `intrinsic::`.**
-   `std` calls `intrinsic::sqrt`/`sin`/`cos`/`atan2`/`round`/`floor`/`ceil`/`modulo`,
-   while codegen only accepts bare single-identifier callees and `check` accepts any
-   qualified call. Accept `intrinsic::<name>` for the math intrinsics that map to
-   `operator_mathop` (same lowering as the bare names) and `intrinsic::modulo(a, b)` ->
-   `operator_mod`, reject unknown or unsupported `intrinsic::` names with a span in `check`
-   and codegen, rewrite `atan2` in `std/math.hd` without an unsupported intrinsic (Scratch
-   has no atan2 block), and add a CI build/VM run of a std helper. Keep `intrinsic::atan2`
-   rejected rather than silently mislowered.
+1. **Decompiler: reconstruct `operator_mathop`.** `heddle decompile` still warns
+   `unsupported expression operator_mathop` and writes `0.0` for `sqrt`, `floor`, `sin` and
+   the other math intrinsics, so a project using them cannot round-trip. Map every Scratch
+   operator (`abs`, `floor`, `ceiling` -> `ceil`, `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`,
+   `atan`, `ln`, `log`) back to the matching Heddle call, keep the remaining operators
+   (`e ^`, `10 ^`) as a diagnosed gap, add a decompiler test and a round-trip fixture/CI step
+   built from `tests/fixtures/std/use_std.hd`.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -743,10 +751,9 @@ it if asynchronous tests become supported.
   one `contains` call.
 - Module-level functions are copied into every sprite.
 - No LSP, no package manager, no MCP.
-- Qualified calls such as `intrinsic::sqrt(...)` still pass `check` but codegen reports
-  `only named calls are lowered`; the math intrinsics lower under bare names (`sqrt(...)`,
-  `floor(...)`, `abs(...)`). `std/math.hd` and `std/vec2.hd` use the qualified form, so
-  building a program that calls them fails.
+- Decompiler: `operator_mathop` blocks (`sqrt`, `floor`, `sin`, ...) still decompile with an
+  unsupported-expression warning and `0.0`, so a build using math intrinsics does not
+  round-trip through decompile yet.
 - Custom-block name collisions across modules are not handled.
 
 ## Environment traps (also in AGENTS.md)

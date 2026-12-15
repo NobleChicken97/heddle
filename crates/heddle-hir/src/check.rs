@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use heddle_syntax::{Span, SyntaxKind as K, SyntaxNode};
 
 use crate::{
-    BUILTINS, Def, HirDiagnostic, Project, Ty, first_ident, resolve_type, span_of, type_ref_of,
-    unwrap_item,
+    BUILTINS, Def, HirDiagnostic, INTRINSICS, Project, Ty, first_ident, resolve_type, span_of,
+    type_ref_of, unwrap_item,
 };
 
 /// Checks the bodies of every function and handler in one file.
@@ -574,6 +574,34 @@ impl<'a> Checker<'a> {
             .map(|args| args.children().collect())
             .unwrap_or_default();
 
+        if let Some(name) = callee
+            .as_ref()
+            .filter(|node| node.kind() == K::PathExpr)
+            .and_then(intrinsic_name)
+        {
+            if !INTRINSICS.contains(&name.as_str()) {
+                let span = callee.as_ref().map_or_else(|| span_of(node), span_of);
+                self.error(span, format!("unknown intrinsic `{name}`"));
+            } else {
+                let expected = if name == "modulo" { 2 } else { 1 };
+                if arguments.len() != expected {
+                    let span = span_of(node);
+                    self.error(
+                        span,
+                        format!(
+                            "`intrinsic::{name}` takes {expected} argument(s), found {}",
+                            arguments.len()
+                        ),
+                    );
+                }
+            }
+            for argument in &arguments {
+                let ty = self.expr_ty(argument, Some(&Ty::F64));
+                self.require_number(span_of(argument), &ty);
+            }
+            return Ty::F64;
+        }
+
         if let Some(name) = callee_name.as_deref() {
             if let Some(ty) = self.builtin_call_ty(name, &arguments) {
                 return ty;
@@ -1008,6 +1036,15 @@ fn single_ident(node: &SyntaxNode) -> Option<String> {
         .filter(|token| token.kind() == K::Ident)
         .collect();
     (idents.len() == 1).then(|| idents[0].text().to_owned())
+}
+
+fn intrinsic_name(node: &SyntaxNode) -> Option<String> {
+    let idents: Vec<_> = node
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == K::Ident)
+        .collect();
+    (idents.len() == 2 && idents[0].text() == "intrinsic").then(|| idents[1].text().to_owned())
 }
 
 fn direct_token(node: &SyntaxNode) -> Option<K> {

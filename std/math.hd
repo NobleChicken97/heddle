@@ -63,7 +63,21 @@ fn cos(x: f64) -> f64 {
 }
 
 fn atan2(y: f64, x: f64) -> f64 {
-    intrinsic::atan2(y, x)
+    let angle: f64 = 0.0
+    if x > 0.0 {
+        angle = intrinsic::atan(y / x)
+    } else if x < 0.0 {
+        if y >= 0.0 {
+            angle = intrinsic::atan(y / x) + 180.0
+        } else {
+            angle = intrinsic::atan(y / x) - 180.0
+        }
+    } else if y > 0.0 {
+        angle = 90.0
+    } else if y < 0.0 {
+        angle = -90.0
+    }
+    angle
 }
 
 fn round(x: f64) -> f64 {

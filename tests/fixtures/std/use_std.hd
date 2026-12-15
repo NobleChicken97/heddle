@@ -1,0 +1,18 @@
+//! Exercises stdlib helpers imported across modules: `std/math.hd` and `std/vec2.hd`
+//! must build through `intrinsic::` calls and produce the expected values in the VM.
+
+use heddle/math.{atan2, floor, mod, round, sqrt}
+use heddle/vec2.{Vec2, dot, new}
+
+sprite Cat {
+    var result: f64 = 0.0
+    var angle: f64 = 0.0
+    var product: f64 = 0.0
+
+    when flag {
+        let v: Vec2 = new(3.0, 4.0)
+        result = sqrt(dot(v, v)) + floor(1.9) + mod(7.0, 4.0) + round(2.6)
+        angle = atan2(1.0, 0.0)
+        product = dot(v, new(1.0, 2.0))
+    }
+}

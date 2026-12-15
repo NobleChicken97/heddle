@@ -307,6 +307,15 @@ pub struct Analysis {
     pub diagnostics: Vec<HirDiagnostic>,
 }
 
+/// Math intrinsics callable through the `intrinsic::` namespace.
+///
+/// Only names Scratch can lower belong here: `atan2` has no operator block, so it stays
+/// rejected rather than silently mislowered.
+pub const INTRINSICS: &[&str] = &[
+    "abs", "acos", "asin", "atan", "ceil", "cos", "floor", "ln", "log", "modulo", "round", "sin",
+    "sqrt", "tan",
+];
+
 /// Names the language provides without declaring them.
 pub const BUILTINS: &[&str] = &[
     "direction",
@@ -1295,6 +1304,30 @@ mod tests {
             "module a\nfn f() -> f64 {\n    sqrt(4.0) + floor(1.5) + abs(-2.0)\n}\n",
         )]);
         assert_eq!(found, Vec::<String>::new());
+    }
+
+    #[test]
+    fn accepts_intrinsic_namespace_and_rejects_unknown_ones() {
+        let found = messages(&[(
+            "a.hd",
+            "module a\nfn f() -> f64 {\n    intrinsic::sqrt(4.0) + intrinsic::modulo(5.0, 2.0)\n}\n",
+        )]);
+        assert_eq!(found, Vec::<String>::new());
+
+        let found = messages(&[(
+            "a.hd",
+            "module a\nfn f() -> f64 {\n    intrinsic::atan2(1.0, 2.0) + intrinsic::nope(1.0)\n}\n",
+        )]);
+        assert!(
+            found
+                .iter()
+                .any(|m| m.contains("unknown intrinsic `atan2`")),
+            "{found:?}"
+        );
+        assert!(
+            found.iter().any(|m| m.contains("unknown intrinsic `nope`")),
+            "{found:?}"
+        );
     }
 
     #[test]

@@ -29,7 +29,9 @@ and every build is byte-for-byte reproducible.
 > `mouse()` (lowered to `sensing_mousedown`), sound playback through `play_sound`
 > and blocking `play_sound_and_wait` (lowered to `sound_play` /
 > `sound_playuntildone` with a sound menu), waiting on a condition through `wait_until()`
-> (lowered to `control_wait_until`),
+> (lowered to `control_wait_until`), math intrinsics through `intrinsic::<name>` (`sqrt`,
+> `floor`, `round`, ... and `intrinsic::modulo`) with imported module functions compiled into
+> each sprite,
 > and a source map beside every build. The emitter also folds constants, applies algebraic
 > identities, removes constant branches, inlines small procedures and drops definitions
 > nothing calls; `heddle bench` reports the block reduction, and `heddle bench --vm` runs

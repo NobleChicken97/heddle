@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use heddle_hir::{Project as HirProject, Ty};
+use heddle_hir::{Def, INTRINSICS, Project as HirProject, Ty};
 use heddle_ir::{
     Block, Field, Id, ListDef, Literal, NumberKind, ProjectIr, Script, TargetIr, Value as IrValue,
     ValueRef, Variable,
@@ -1200,6 +1200,67 @@ impl Compiler<'_> {
         }
     }
 
+    /// Collects module-level functions imported into this file, following calls inside them.
+    fn imported_functions(
+        &self,
+        file: usize,
+        taken: &mut BTreeSet<String>,
+    ) -> Vec<(usize, SyntaxNode)> {
+        let Some(module) = self
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file)
+        else {
+            return Vec::new();
+        };
+        let mut queue: Vec<usize> = module
+            .imports
+            .values()
+            .filter_map(|def| match def {
+                Def::Fn(id) => Some(id.0 as usize),
+                _ => None,
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let index = queue[cursor];
+            cursor += 1;
+            let Some(func) = self.project.fns.get(index) else {
+                continue;
+            };
+            if !taken.insert(func.name.clone()) {
+                continue;
+            }
+            let Some(owner) = self.project.module(&func.module.key()) else {
+                continue;
+            };
+            let Some(parsed) = self.files.get(owner.file) else {
+                continue;
+            };
+            let Some(def) = parsed.syntax().children().find(|item| {
+                item.kind() == SyntaxKind::FnDef
+                    && direct_ident(item).as_deref() == Some(func.name.as_str())
+            }) else {
+                continue;
+            };
+            for call in def
+                .descendants()
+                .filter(|node| node.kind() == SyntaxKind::CallExpr)
+            {
+                let Some(name) = callee_name(&call) else {
+                    continue;
+                };
+                if let Some(Def::Fn(id)) = owner.lookup(&name) {
+                    queue.push(id.0 as usize);
+                }
+            }
+            out.push((owner.file, def));
+        }
+        out
+    }
+
     fn emit_body(&mut self, file: usize, node: &SyntaxNode, target: usize) {
         self.active = target;
         self.active_file = file;
@@ -1252,24 +1313,29 @@ impl Compiler<'_> {
             }
         }
 
-        let mut functions: Vec<SyntaxNode> = Vec::new();
+        let mut functions: Vec<(usize, SyntaxNode)> = Vec::new();
         if let Some(parsed) = self.files.get(file) {
             for item in parsed.syntax().children() {
                 if item.kind() == SyntaxKind::FnDef {
-                    functions.push(item);
+                    functions.push((file, item));
                 }
             }
         }
         for item in node.children() {
             if item.kind() == SyntaxKind::FnDef {
-                functions.push(item);
+                functions.push((file, item));
             }
         }
-        for function in &functions {
-            self.register_fn(file, function);
+        let mut taken: BTreeSet<String> = functions
+            .iter()
+            .filter_map(|(_, function)| direct_ident(function))
+            .collect();
+        functions.extend(self.imported_functions(file, &mut taken));
+        for (def_file, function) in &functions {
+            self.register_fn(*def_file, function);
         }
-        for function in &functions {
-            self.emit_function(file, function, &mut y);
+        for (def_file, function) in &functions {
+            self.emit_function(*def_file, function, &mut y);
         }
 
         if self.test_mode {
@@ -2268,7 +2334,15 @@ impl Compiler<'_> {
                 }
                 return;
             }
-            let Some(info) = self.lookup_var(&name) else {
+            let info = match self.lookup_binding(&name) {
+                Some(Binding::Var(info)) => Some(info),
+                Some(Binding::Arg { .. }) => {
+                    self.report(file, &lhs, "cannot assign to a procedure argument");
+                    return;
+                }
+                _ => self.lookup_var(&name),
+            };
+            let Some(info) = info else {
                 self.report(file, &lhs, format!("unknown variable `{name}`"));
                 return;
             };
@@ -2396,28 +2470,38 @@ impl Compiler<'_> {
     }
 
     fn emit_if(&mut self, file: usize, expr: &SyntaxNode, chain: &mut Chain) {
-        let Some(condition) = expr.children().next() else {
+        let children: Vec<SyntaxNode> = expr.children().collect();
+        let Some(condition_node) = children.first() else {
             return;
         };
-        let blocks: Vec<SyntaxNode> = expr
-            .children()
-            .filter(|child| child.kind() == SyntaxKind::Block)
-            .collect();
+        let then_index = children
+            .iter()
+            .position(|child| child.kind() == SyntaxKind::Block);
+        let then_branch = then_index.and_then(|index| children.get(index));
+        let otherwise = then_index.and_then(|index| {
+            children[index + 1..]
+                .iter()
+                .find(|child| matches!(child.kind(), SyntaxKind::Block | SyntaxKind::IfExpr))
+        });
 
-        let condition = self.lower_value(file, &condition);
+        let condition = self.lower_value(file, condition_node);
 
         if self.optimize {
             if let Some(value) = primitive_bool(&condition.input) {
                 self.stats.simplified += 1;
-                let taken = if value { blocks.first() } else { blocks.get(1) };
+                let taken = if value { then_branch } else { otherwise };
                 if let Some(taken) = taken {
-                    self.emit_statements(file, taken, chain, None);
+                    if taken.kind() == SyntaxKind::IfExpr {
+                        self.emit_if(file, taken, chain);
+                    } else {
+                        self.emit_statements(file, taken, chain, None);
+                    }
                 }
                 return;
             }
         }
 
-        let has_else = blocks.len() > 1;
+        let has_else = otherwise.is_some();
         let mut block = Block::new(if has_else {
             "control_if_else"
         } else {
@@ -2426,15 +2510,11 @@ impl Compiler<'_> {
         block.inputs.insert("CONDITION".to_owned(), condition.input);
         let id = self.push(chain, block);
 
-        if let Some(then) = blocks.first() {
-            if let Some(first) = self.nested(file, then, &id) {
-                self.set_input(&id, "SUBSTACK", as_block(first.clone()));
-            }
+        if let Some(first) = then_branch.and_then(|branch| self.nested(file, branch, &id)) {
+            self.set_input(&id, "SUBSTACK", as_block(first));
         }
-        if let Some(otherwise) = blocks.get(1) {
-            if let Some(first) = self.nested(file, otherwise, &id) {
-                self.set_input(&id, "SUBSTACK2", as_block(first.clone()));
-            }
+        if let Some(first) = otherwise.and_then(|branch| self.nested(file, branch, &id)) {
+            self.set_input(&id, "SUBSTACK2", as_block(first));
         }
     }
 
@@ -3649,11 +3729,14 @@ impl Compiler<'_> {
     }
 
     fn lower_call(&mut self, file: usize, call: &SyntaxNode) -> Lowered {
+        let args = call_args(call);
+        if let Some(name) = intrinsic_callee(call) {
+            return self.lower_intrinsic_call(file, call, &name, &args);
+        }
         let Some(callee) = callee_name(call) else {
             self.report(file, call, "only named calls are lowered");
             return self.error_value();
         };
-        let args = call_args(call);
 
         if let Some(sig) = self.fns.get(&callee).cloned() {
             let Some(ret) = sig.ret.clone() else {
@@ -3895,26 +3978,72 @@ impl Compiler<'_> {
                 }
             }
             "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "ln" | "log" | "floor"
-            | "ceil" | "abs" | "round" => {
-                let value = match args.first() {
-                    Some(arg) => self.lower_value(file, arg),
-                    None => self.error_value(),
-                };
-                let mut block = Block::new("operator_mathop");
-                block
-                    .fields
-                    .insert("OPERATOR".to_owned(), plain_field(callee));
-                block.inputs.insert("NUM".to_owned(), value.input);
-                let id = self.push_block(block);
-                Lowered {
-                    input: ValTy::Num.wrap(&id),
-                    ty: ValTy::Num,
-                }
-            }
+            | "ceil" | "abs" | "round" => self.lower_mathop(file, &callee, &args),
             other => {
                 self.report(file, call, format!("call to `{other}` is not lowered yet"));
                 self.error_value()
             }
+        }
+    }
+
+    fn lower_intrinsic_call(
+        &mut self,
+        file: usize,
+        call: &SyntaxNode,
+        name: &str,
+        args: &[SyntaxNode],
+    ) -> Lowered {
+        if !INTRINSICS.contains(&name) {
+            self.report(file, call, format!("unknown intrinsic `{name}`"));
+            return self.error_value();
+        }
+        if name == "modulo" {
+            if args.len() < 2 {
+                self.report(file, call, "`intrinsic::modulo` needs two arguments");
+                return self.error_value();
+            }
+            let left = self.lower_value(file, &args[0]);
+            let right = self.lower_value(file, &args[1]);
+            let mut block = Block::new("operator_mod");
+            block.inputs.insert("NUM1".to_owned(), left.input);
+            block.inputs.insert("NUM2".to_owned(), right.input);
+            let id = self.push_block(block);
+            return Lowered {
+                input: ValTy::Num.wrap(&id),
+                ty: ValTy::Num,
+            };
+        }
+        self.lower_mathop(file, name, args)
+    }
+
+    fn lower_mathop(&mut self, file: usize, operator: &str, args: &[SyntaxNode]) -> Lowered {
+        let value = match args.first() {
+            Some(arg) => self.lower_value(file, arg),
+            None => self.error_value(),
+        };
+        let block = if operator == "round" {
+            // Scratch has a dedicated `operator_round`; `operator_mathop` has no `round` case.
+            let mut block = Block::new("operator_round");
+            block.inputs.insert("NUM".to_owned(), value.input);
+            block
+        } else {
+            let mut block = Block::new("operator_mathop");
+            // Scratch's `operator_mathop` menu names this `ceiling`, not `ceil`.
+            let field = if operator == "ceil" {
+                "ceiling"
+            } else {
+                operator
+            };
+            block
+                .fields
+                .insert("OPERATOR".to_owned(), plain_field(field));
+            block.inputs.insert("NUM".to_owned(), value.input);
+            block
+        };
+        let id = self.push_block(block);
+        Lowered {
+            input: ValTy::Num.wrap(&id),
+            ty: ValTy::Num,
         }
     }
 
@@ -4813,12 +4942,16 @@ impl Compiler<'_> {
         id
     }
 
-    fn nested(&mut self, file: usize, block: &SyntaxNode, parent: &Id) -> Option<Id> {
+    fn nested(&mut self, file: usize, branch: &SyntaxNode, parent: &Id) -> Option<Id> {
         let mut chain = Chain {
             first: None,
             last: None,
         };
-        self.emit_statements(file, block, &mut chain, None);
+        if branch.kind() == SyntaxKind::IfExpr {
+            self.emit_if(file, branch, &mut chain);
+        } else {
+            self.emit_statements(file, branch, &mut chain, None);
+        }
         let first = chain.first?;
         if let Some(target) = self.targets.get_mut(self.active) {
             if let Some(entry) = target.blocks.get_mut(&first) {
@@ -4961,6 +5094,18 @@ fn single_ident(node: &SyntaxNode) -> Option<String> {
     } else {
         None
     }
+}
+
+fn intrinsic_callee(call: &SyntaxNode) -> Option<String> {
+    let callee = call
+        .children()
+        .find(|child| child.kind() == SyntaxKind::PathExpr)?;
+    let idents: Vec<_> = callee
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == SyntaxKind::Ident)
+        .collect();
+    (idents.len() == 2 && idents[0].text() == "intrinsic").then(|| idents[1].text().to_owned())
 }
 
 fn callee_name(call: &SyntaxNode) -> Option<String> {
@@ -6075,6 +6220,120 @@ mod tests {
                         .is_some_and(|value| value[0] == "pop")
             }),
             "the sound menu names the requested sound"
+        );
+    }
+
+    #[test]
+    fn a_local_shadowing_a_sprite_variable_keeps_its_own_storage() {
+        let out = build(
+            "sprite Cat {\n    var n: f64 = 0.0\n    fn bump() -> f64 {\n        let n: f64 = 0.0\n        n = 5.0\n        n\n    }\n    when flag {\n        n = bump()\n    }\n}\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let stores: Vec<String> = blocks
+            .values()
+            .filter(|block| block.opcode == "data_setvariableto")
+            .filter_map(|block| block.fields.get("VARIABLE"))
+            .filter_map(|value| value.get(0))
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            stores.iter().any(|name| name.starts_with("n$")),
+            "the assignment must target the hoisted local, got {stores:?}"
+        );
+    }
+
+    #[test]
+    fn lowers_else_if_chain() {
+        let out = build(
+            "sprite Cat {\n    var n: f64 = 0.0\n    when flag {\n        if n > 1.0 { n = 1.0 } else if n > 0.5 { n = 2.0 } else { n = 3.0 }\n    }\n}\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert_eq!(
+            blocks
+                .values()
+                .filter(|block| block.opcode == "control_if_else")
+                .count(),
+            2,
+            "an else-if chain keeps both branches"
+        );
+    }
+
+    #[test]
+    fn lowers_math_intrinsics_and_ceil_operator() {
+        let out = build(
+            "sprite Cat { when flag { say(intrinsic::sqrt(4.0) + ceil(1.2) + round(2.6) + intrinsic::modulo(5.0, 2.0)) } }",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let operators: Vec<String> = blocks
+            .values()
+            .filter(|block| block.opcode == "operator_mathop")
+            .filter_map(|block| block.fields.get("OPERATOR"))
+            .filter_map(|value| value.get(0))
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        assert!(operators.iter().any(|op| op == "sqrt"), "{operators:?}");
+        assert!(operators.iter().any(|op| op == "ceiling"), "{operators:?}");
+        assert!(
+            blocks.values().any(|block| block.opcode == "operator_mod"),
+            "intrinsic::modulo lowers to operator_mod"
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "operator_round"),
+            "round lowers to operator_round"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_intrinsic_in_codegen() {
+        let out = build("sprite Cat { when flag { say(intrinsic::atan2(1.0, 2.0)) } }");
+        assert!(!out.ok(), "atan2 must be rejected, not mislowered");
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("unknown intrinsic `atan2`")),
+            "{:?}",
+            out.diagnostics
+        );
+    }
+
+    #[test]
+    fn lowers_calls_to_imported_module_functions() {
+        let sources = [
+            (
+                "lib.hd",
+                "module lib/math\nfn double(n: f64) -> f64 {\n    n * 2.0\n}\n",
+            ),
+            (
+                "main.hd",
+                "module app\nuse lib/math.{double}\nsprite Cat {\n    var n: f64 = 0.0\n    when flag {\n        n = double(2.0)\n    }\n}\n",
+            ),
+        ];
+        let inputs: Vec<Source<'_>> = sources
+            .iter()
+            .map(|(path, text)| Source { path, text })
+            .collect();
+        let analysis = analyze(&inputs);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        let parses: Vec<_> = sources.iter().map(|(_, text)| parse(text)).collect();
+        let out = compile_with(&analysis.project, &parses, Options::default());
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "procedures_call"),
+            "imported function call should emit a procedure call"
         );
     }
 
