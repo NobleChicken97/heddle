@@ -1,9 +1,9 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state TBD (feature commit for this slice), working tree clean, CI
->   run recorded after push; 271 tests. Quick check: `cargo test --workspace`; the full gate
->   is `AGENTS.md` §4.
+> - **Safe state:** code state `028e532`, working tree clean, CI run
+>   [49497117050](https://github.com/NobleChicken97/heddle/actions/runs/49497117050) green
+>   (8/8); 271 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `size()` lowers to the Scratch `looks_size` reporter with a
 >   numeric shadow and is volatile in HIR; `heddle-sb3` decompiles `looks_size` back to
 >   `size()`. A codegen unit test pins the block/input shape, a decompiler unit test checks
@@ -97,7 +97,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49496691134](https://github.com/NobleChicken97/heddle/actions/runs/49496691134)
+- Latest green run: [49497117050](https://github.com/NobleChicken97/heddle/actions/runs/49497117050)
+  on `028e532` (`size()` decompile round-trip fixture and CI step): 8/8, including MSRV 1.85,
+  macOS, Windows and the real-VM e2e job.
+- Earlier green run: [49496691134](https://github.com/NobleChicken97/heddle/actions/runs/49496691134)
   on `7b9555f` (decompiler `looks_size` -> `size()`): 8/8, including MSRV 1.85, macOS,
   Windows and the real-VM e2e job.
 - Earlier green run: [49495618425](https://github.com/NobleChicken97/heddle/actions/runs/49495618425)
