@@ -1,9 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `40fa3e1`, working tree clean, CI run
->   [49559798742](https://github.com/NobleChicken97/heddle/actions/runs/49559798742) green
->   (8/8); 312 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `c34230b`, working tree clean, CI run
+>   [49565058898](https://github.com/NobleChicken97/heddle/actions/runs/49565058898) green
+>   (gate + build/determinism/real VM); 313 tests. Quick check: `cargo test --workspace`; the
+>   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** decompile reconstructs raw Scratch `operator_not_equal`,
 >   `operator_le` and `operator_ge` reporters as `!=`, `<=` and `>=` in the `(left op right)`
 >   form and treats them as boolean reporters; a decompile unit test builds all three and
@@ -101,7 +102,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49559798742](https://github.com/NobleChicken97/heddle/actions/runs/49559798742)
+- Latest green run: [49565058898](https://github.com/NobleChicken97/heddle/actions/runs/49565058898)
+  on `c34230b` (raw Scratch comparison reporter decompile): `gate` and `build, determinism,
+  real VM` passed; weekly portability/macOS skipped as scheduled.
+- Earlier green run: [49559798742](https://github.com/NobleChicken97/heddle/actions/runs/49559798742)
   on `40fa3e1` (composed comparison decompile, fixture renamed to `comparisons.hd`): 8/8,
   including MSRV 1.85, macOS, Windows and the real-VM e2e job. The feature commit `2578927`'s
   run [49558524995](https://github.com/NobleChicken97/heddle/actions/runs/49558524995)
