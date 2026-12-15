@@ -67,8 +67,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 271 tests: 42 syntax, 31 hir, 74 codegen (including the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 26 sb3, 11 vmt, 7 driver, 5 pkg.
+- 273 tests: 42 syntax, 31 hir, 75 codegen (including the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 27 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -120,6 +120,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Codegen: `mouse()` lowers to `sensing_mousedown`.** The unlowered builtin is now a
+  Boolean reporter with no inputs, marked volatile in HIR like `key_pressed` and `touching`;
+  `heddle-sb3` decompiles `sensing_mousedown` back to `mouse()`. A codegen unit test pins
+  the block and its condition link, a decompiler unit test checks the expression with no
+  warnings, and `tests/fixtures/pass/kit.hd` proves `!mouse()` at start in the real VM
+  (24 pass-fixture tests; CI count updated). 273 tests.
 - **CI: Node 24 action majors.** `.github/workflows/ci.yml` and `release.yml` moved from
   the Node-20 actions to their current majors: `actions/checkout@v7`,
   `actions/setup-node@v7`, `actions/upload-artifact@v7` and
@@ -616,11 +622,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Codegen: lower `mouse()` to the `sensing_mousedown` boolean reporter.** `mouse()` is
-   accepted by `heddle check` but a build reports `call to \`mouse\` is not lowered yet`.
-   Lower it to a Boolean `sensing_mousedown` block with no inputs, mark it volatile in HIR
-   like `key_pressed`/`touching`, pin the block shape in a codegen unit test, and prove it
-   in the real VM with a fixture assertion (mouse starts unpressed, so `!mouse()` is true).
+1. **CI: round-trip `mouse()` through decompile.** Add
+   `tests/fixtures/roundtrip/mouse.hd` that uses `mouse()` in an assignment and a condition,
+   and extend the decompile round-trip CI step to build it, decompile it, grep for
+   `mouse()`, rebuild it and VM-diff it against the original (`diff.js --steps 40
+   --normalise`), mirroring the `size()` round trip.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -664,7 +670,7 @@ it if asynchronous tests become supported.
   one `contains` call.
 - Module-level functions are copied into every sprite.
 - No LSP, no package manager, no MCP.
-- `axis()` and the other remaining unlowered builtin call names (`self`, `pos`, `mouse`,
+- `axis()` and the other remaining unlowered builtin call names (`self`, `pos`, `costume`,
   `keys`) are still in `heddle_hir::BUILTINS` with no codegen lowering, so a build reports
   `call to `<name>` is not lowered yet`.
 - Custom-block name collisions across modules are not handled.

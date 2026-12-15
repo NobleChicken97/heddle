@@ -33,4 +33,8 @@ sprite Cat {
     test "size reports the sprite size" {
         assert_eq(size(), 100.0)
     }
+
+    test "mouse is not pressed at start" {
+        assert(!mouse())
+    }
 }

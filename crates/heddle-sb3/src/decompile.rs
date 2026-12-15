@@ -1330,6 +1330,7 @@ impl Emitter<'_> {
             "motion_yposition" => "y()".to_owned(),
             "motion_direction" => "direction()".to_owned(),
             "looks_size" => "size()".to_owned(),
+            "sensing_mousedown" => "mouse()".to_owned(),
             "sensing_mousex" => "mouse_x()".to_owned(),
             "sensing_mousey" => "mouse_y()".to_owned(),
             "sensing_timer" => "timer()".to_owned(),
@@ -4052,6 +4053,40 @@ mod tests {
         assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
         assert!(
             decompiled.source.contains("say(size())"),
+            "{}",
+            decompiled.source
+        );
+    }
+
+    #[test]
+    fn decompiles_the_mouse_reporter() {
+        let mut sprite = Target::sprite("Cat", 1);
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+
+        let mut say = Block::new("looks_say");
+        say.inputs
+            .insert("MESSAGE".to_owned(), json!([3, "md", [10, ""]]));
+        say.parent = Some("h".to_owned());
+
+        let mut mouse = Block::new("sensing_mousedown");
+        mouse.parent = Some("y".to_owned());
+
+        hat.next = Some("y".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("y".to_owned(), say);
+        sprite.blocks.insert("md".to_owned(), mouse);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(
+            decompiled.source.contains("say(mouse())"),
             "{}",
             decompiled.source
         );

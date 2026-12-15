@@ -3786,6 +3786,13 @@ impl Compiler<'_> {
             "y" => self.reporter("motion_yposition"),
             "direction" => self.reporter("motion_direction"),
             "size" => self.reporter("looks_size"),
+            "mouse" => {
+                let id = self.push_block(Block::new("sensing_mousedown"));
+                Lowered {
+                    input: ValTy::Bool.wrap(&id),
+                    ty: ValTy::Bool,
+                }
+            }
             "mouse_x" => self.reporter("sensing_mousex"),
             "mouse_y" => self.reporter("sensing_mousey"),
             "timer" => self.reporter("sensing_timer"),
@@ -5973,6 +5980,27 @@ mod tests {
             compare.inputs.get("OPERAND1"),
             Some(&serde_json::json!([3, size_id, [4, "0"]])),
             "size() is a numeric-shadowed reporter"
+        );
+    }
+
+    #[test]
+    fn lowers_mouse_reporter() {
+        let out = build("sprite Cat { when flag { if mouse() { set_x(0.0) } } }");
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let (mouse_id, mouse) = blocks
+            .iter()
+            .find(|(_, block)| block.opcode == "sensing_mousedown")
+            .expect("sensing_mousedown reporter");
+        assert!(mouse.inputs.is_empty(), "mouse() takes no inputs");
+        let cond = blocks
+            .values()
+            .find(|block| block.opcode == "control_if")
+            .and_then(|block| block.inputs.get("CONDITION"));
+        assert_eq!(
+            cond,
+            Some(&serde_json::json!([2, mouse_id])),
+            "mouse() is a boolean reporter used as the condition"
         );
     }
 

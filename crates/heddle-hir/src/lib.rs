@@ -614,7 +614,7 @@ fn builtin_effects(name: &str) -> Effects {
             effects.mutates = true;
         }
         "mouse_x" | "mouse_y" | "timer" | "answer" | "loudness" | "key_pressed" | "touching"
-        | "x" | "y" | "direction" | "size" | "costume_number" | "costume_name"
+        | "mouse" | "x" | "y" | "direction" | "size" | "costume_number" | "costume_name"
         | "days_since_2000" | "random" => effects.volatile = true,
         "say" | "think" | "move" | "turn" | "turn_left" | "goto" | "set_x" | "set_y"
         | "change_x" | "change_y" | "show" | "hide" | "switch_costume" | "next_costume"

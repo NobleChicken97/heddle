@@ -24,7 +24,8 @@ and every build is byte-for-byte reproducible.
 > columns, `delete_at` removes the same row from every column, and `contains` checks
 > row equality across every field), lists
 > with zero-based indexing, string joins and letter access, value-returning functions,
-> motion/sensing/looks reporters including `size()` (lowered to `looks_size`),
+> motion/sensing/looks reporters including `size()` (lowered to `looks_size`) and
+> `mouse()` (lowered to `sensing_mousedown`),
 > and a source map beside every build. The emitter also folds constants, applies algebraic
 > identities, removes constant branches, inlines small procedures and drops definitions
 > nothing calls; `heddle bench` reports the block reduction, and `heddle bench --vm` runs
