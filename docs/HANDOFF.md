@@ -1,13 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `e045b22`, working tree clean, CI run
->   [49519217703](https://github.com/NobleChicken97/heddle/actions/runs/49519217703) green
->   (8/8); 296 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `for x in xs` iterates a list with a zero-based temporary
->   index (scalar elements or a packed struct row copied column by column into a fresh
->   loop-local struct variable); `use_std.hd` VM-verifies scalar and packed loops in CI.
->   Next slice handles custom-block name collisions across modules.
+> - **Safe state:** code state `816e8b1`, working tree clean, CI run
+>   [49520905952](https://github.com/NobleChicken97/heddle/actions/runs/49520905952) green
+>   (8/8); 297 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** module functions are keyed by HIR `FnId` and calls resolve
+>   through the calling file's module, so same-named helpers in different modules get
+>   distinct module-qualified proccodes/return slots; `tests/fixtures/modules` VM-verifies
+>   the collision case in CI. Next slice makes `for` range loop variables loop-local.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -94,7 +94,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49519217703](https://github.com/NobleChicken97/heddle/actions/runs/49519217703)
+- Latest green run: [49520905952](https://github.com/NobleChicken97/heddle/actions/runs/49520905952)
+  on `816e8b1` (module function collisions): 8/8, including MSRV 1.85, macOS, Windows and
+  the real-VM e2e job.
+- Earlier green run: [49519217703](https://github.com/NobleChicken97/heddle/actions/runs/49519217703)
   on `e045b22` (`for` over a list): 8/8, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
 - Earlier green run: [49517578454](https://github.com/NobleChicken97/heddle/actions/runs/49517578454)
