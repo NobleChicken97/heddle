@@ -1,9 +1,9 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** working tree clean, 311 tests; this slice's feature commit was pushed and
->   its CI run is recorded under "Latest green run" (the docs commit that records it follows).
->   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `958d4c6`, working tree clean, CI run
+>   [49557000735](https://github.com/NobleChicken97/heddle/actions/runs/49557000735) green
+>   (8/8); 311 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** decompile inlines a contiguous run of scalar call temporaries
 >   into the later call arguments or consumer expression when each temporary is read once;
 >   multi-use, substack-only or reordered temporaries stay in the existing `let` form, and
@@ -96,7 +96,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49553867330](https://github.com/NobleChicken97/heddle/actions/runs/49553867330)
+- Latest green run: [49557000735](https://github.com/NobleChicken97/heddle/actions/runs/49557000735)
+  on `958d4c6` (scalar call temporaries inline decompile): 8/8, including MSRV 1.85,
+  macOS, Windows and the real-VM e2e job.
+- Earlier green run: [49553867330](https://github.com/NobleChicken97/heddle/actions/runs/49553867330)
   on `44c1041` (block tails separated from statements decompile): 8/8, including MSRV 1.85,
   macOS, Windows and the real-VM e2e job.
 - Earlier green run: [49550768378](https://github.com/NobleChicken97/heddle/actions/runs/49550768378)
