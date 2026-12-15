@@ -1,0 +1,6 @@
+{
+  "private_variables": {
+    "Cat": ["typo_variable"],
+    "Ghost": ["unused"]
+  }
+}

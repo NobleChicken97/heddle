@@ -30,6 +30,10 @@ safe to remove.
   `heddle-opt` tests cover both the conservative default and the private removal.
 - `heddle-pkg` owns the manifest text and parsing; `heddle-cli` converts a manifest into
   pass options for `build`, `run` and `test`, which all share `build_project`.
+- After codegen and before the passes, every mark is checked against the emitted target and
+  variable names. A mark naming an unknown target or variable is an error and the build
+  exits non-zero: a typo must not silently leave a variable public. A mark naming a variable
+  that exists and is still referenced is valid and simply protects a live variable.
 
 ## Consequences
 

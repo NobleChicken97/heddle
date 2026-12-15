@@ -246,6 +246,15 @@ jobs:
             --out dist/private-plain.sb3 --manifest tests/fixtures/manifest/empty.json
           cargo run -q -p heddle-cli -- decompile dist/private-plain.sb3 --out dist/private-plain.hd
           grep -q 'var unused_private' dist/private-plain.hd
+          # A mark that names no target or variable is an error, not a silent no-op.
+          set +e
+          output=$(cargo run -q -p heddle-cli -- build tests/fixtures/manifest/private.hd \
+            --out dist/unknown.sb3 --manifest tests/fixtures/manifest/unknown.json 2>&1)
+          status=$?
+          set -e
+          test "$status" -ne 0
+          echo "$output" | grep -q 'manifest marks unknown variable `Cat.typo_variable`'
+          echo "$output" | grep -q 'manifest marks unknown target `Ghost`'
 
       - name: loop-invariant hoisting preserves behaviour
         run: |

@@ -71,6 +71,15 @@ impl PrivateVariables {
     pub fn is_empty(&self) -> bool {
         self.by_target.is_empty()
     }
+
+    /// Every `(target, variable)` pair marked private, in deterministic order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.by_target.iter().flat_map(|(target, names)| {
+            names
+                .iter()
+                .map(move |name| (target.as_str(), name.as_str()))
+        })
+    }
 }
 
 /// What dead private variable pruning removed.

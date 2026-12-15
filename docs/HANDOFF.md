@@ -65,8 +65,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 265 tests: 42 syntax, 31 hir, 73 codegen (including the 2 IR round-trip), 27 ir,
-  21 opt (including the cost-table doctest), 24 cli, 25 sb3, 11 vmt, 7 driver, 4 pkg.
+- 266 tests: 42 syntax, 31 hir, 73 codegen (including the 2 IR round-trip), 27 ir,
+  21 opt (including the cost-table doctest), 25 cli, 25 sb3, 11 vmt, 7 driver, 4 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -102,6 +102,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Manifest: unknown target/variable marks are rejected.** After codegen and before the
+  passes, every `private_variables` mark is checked against the emitted target and variable
+  names; a mark naming a missing target (`manifest marks unknown target `Ghost``) or a
+  variable the target does not declare (`manifest marks unknown variable `Cat.typo``) makes
+  `build`/`run`/`test` exit non-zero instead of silently leaving a typo'd variable public.
+  A mark for an existing but referenced variable stays valid. Covered by a CLI unit test and
+  the manifest CI step (builds `private.hd` with `tests/fixtures/manifest/unknown.json` and
+  requires failure with both messages). 266 tests.
 - **Optimizer: prune dead variables only when a manifest marks them private.**
   `heddle-pkg` now parses a project manifest (`heddle.json`,
   `{"private_variables":{"Target":["name", ...]}}`; `heddle build --manifest PATH` overrides
@@ -552,16 +560,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Manifest: report unknown targets and variables from `heddle.json` as diagnostics.**
-   `private_variables` naming a target or variable that the built project does not have is
-   currently ignored silently, so a typo leaves the intended variable public without a
-   warning. After the project is compiled, compare every manifest mark against the emitted
-   targets/variables and print a span-less error (`heddle: manifest marks unknown variable
-   `Cat.typo``) that exits non-zero, while still accepting a mark for a variable that exists
-   but stays referenced (referenced private marks are valid). Prove with a CLI test or
-   fixture that a misspelled target/variable fails the build and that a correct manifest
-   keeps its current behaviour; keep the conservative default and all existing probes and
-   round trips green.
+1. **Bench: honour the project manifest so `heddle bench` measures the same build as
+   `heddle build`.** `cmd_bench` compiles its optimised side with `Passes { hoist: true }`
+   and never loads `heddle.json`, so a manifest project benchmarks a build that still has
+   private variables that `heddle build` would prune. Load the manifest per root (same
+   root-directory discovery, and accept `--manifest PATH`), thread its private marks into
+   the optimised `Passes`, and report the pruned count in the bench row/JSON (`pruned`) so
+   the size effect is visible. Add a CLI/bench check with `tests/fixtures/manifest/private.hd`
+   (`pruned` is 1) and keep existing bench JSON fields and CI assertions intact.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

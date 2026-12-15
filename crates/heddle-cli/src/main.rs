@@ -226,6 +226,40 @@ fn passes_from_manifest(manifest: &heddle_pkg::Manifest, hoist: bool) -> heddle_
     }
 }
 
+/// Manifest marks that name no target or variable in the compiled project.
+///
+/// A typo in `private_variables` must not silently leave a variable public, so every mark
+/// is checked against the emitted targets and their declared variable names.
+fn unknown_manifest_marks(
+    project: &heddle_ir::ProjectIr,
+    private: &heddle_opt::PrivateVariables,
+) -> Vec<String> {
+    let mut messages = Vec::new();
+    for (target_name, variable_name) in private.iter() {
+        let matching_targets: Vec<&heddle_ir::TargetIr> = project
+            .targets
+            .iter()
+            .filter(|target| target.name == target_name)
+            .collect();
+        if matching_targets.is_empty() {
+            messages.push(format!("manifest marks unknown target `{target_name}`"));
+            continue;
+        }
+        let declared = matching_targets.iter().any(|target| {
+            target
+                .variables
+                .values()
+                .any(|variable| variable.name == variable_name)
+        });
+        if !declared {
+            messages.push(format!(
+                "manifest marks unknown variable `{target_name}.{variable_name}`"
+            ));
+        }
+    }
+    messages
+}
+
 /// One `test` block as the runner needs it: what to report and how long it may run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TestSpec {
@@ -349,6 +383,13 @@ fn build_project(
         .collect();
 
     let mut project = output.project;
+    let unknown = unknown_manifest_marks(&project, &passes.private_variables);
+    if !unknown.is_empty() {
+        for message in &unknown {
+            eprintln!("heddle: {message}");
+        }
+        return Err(ExitCode::FAILURE);
+    }
     let (pass_stats, source_map) = optimize_ir(&mut project, passes);
     let blocks = project.block_count();
     let sb3 = Sb3 {
@@ -1479,7 +1520,7 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 mod tests {
     use super::{
         BenchRow, TestSpec, bench_json, interpret_tests, json_string, optimize_ir,
-        passes_from_manifest, run_steps, select_tests,
+        passes_from_manifest, run_steps, select_tests, unknown_manifest_marks,
     };
     use heddle_codegen::{Options, compile_with};
     use heddle_hir::{Source as HirSource, analyze};
@@ -1528,6 +1569,31 @@ mod tests {
             passes_from_manifest(&heddle_pkg::Manifest::default(), false)
                 .private_variables
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_manifest_mark_naming_no_target_or_variable_is_reported() {
+        let project = compiled(
+            "sprite Cat {\n    var total: f64 = 0\n\n    when flag {\n        total = 1.0\n    }\n}",
+        );
+        let mut private = heddle_opt::PrivateVariables::new();
+        private.insert("Cat", "total");
+        private.insert("Cat", "typo");
+        assert_eq!(
+            unknown_manifest_marks(&project, &private),
+            vec!["manifest marks unknown variable `Cat.typo`".to_owned()]
+        );
+
+        private.insert("Cat", "missing");
+        private.insert("Dog", "total");
+        assert_eq!(
+            unknown_manifest_marks(&project, &private),
+            vec![
+                "manifest marks unknown variable `Cat.missing`".to_owned(),
+                "manifest marks unknown variable `Cat.typo`".to_owned(),
+                "manifest marks unknown target `Dog`".to_owned(),
+            ]
         );
     }
 
