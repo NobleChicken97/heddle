@@ -523,6 +523,23 @@ fn infer_effects(
     roots: &[(usize, SyntaxNode)],
     _file_module: &[Option<usize>],
 ) {
+    // Index every function body once instead of scanning the whole file per declaration.
+    let mut bodies: BTreeMap<usize, BTreeMap<String, SyntaxNode>> = BTreeMap::new();
+    for (file, root) in roots {
+        let by_name = bodies.entry(*file).or_default();
+        for node in root.descendants() {
+            if node.kind() != K::FnDef {
+                continue;
+            }
+            let Some(name) = fn_name(&node) else {
+                continue;
+            };
+            if let Some(body) = node.children().find(|child| child.kind() == K::Block) {
+                by_name.entry(name).or_insert(body);
+            }
+        }
+    }
+
     let mut seeds: Vec<EffectSeed> = Vec::with_capacity(project.fns.len());
 
     for def in &project.fns {
@@ -538,12 +555,8 @@ fn infer_effects(
 
         if let Some(module_index) = module_index {
             let file = project.modules[module_index].file;
-            if let Some((_, root)) = roots.iter().find(|(index, _)| *index == file) {
-                if let Some(node) = find_fn(root, &def.name) {
-                    if let Some(body) = node.children().find(|child| child.kind() == K::Block) {
-                        scan_body(project, module_index, &body, &mut seed);
-                    }
-                }
+            if let Some(body) = bodies.get(&file).and_then(|by_name| by_name.get(&def.name)) {
+                scan_body(project, module_index, body, &mut seed);
             }
         }
 
@@ -577,15 +590,11 @@ fn infer_effects(
     }
 }
 
-fn find_fn(root: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
-    root.descendants().find(|node| {
-        node.kind() == K::FnDef
-            && node
-                .children_with_tokens()
-                .filter_map(|element| element.into_token())
-                .find(|token| token.kind() == K::Ident)
-                .is_some_and(|token| token.text() == name)
-    })
+fn fn_name(node: &SyntaxNode) -> Option<String> {
+    node.children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == K::Ident)
+        .map(|token| token.text().to_owned())
 }
 
 fn scan_body(project: &Project, module_index: usize, body: &SyntaxNode, seed: &mut EffectSeed) {

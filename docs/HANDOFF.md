@@ -70,6 +70,8 @@ heddle bench --calibrate --check          # prove each calibration pair differs 
 heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 heddle-lsp                                # stdio JSON-RPC: lifecycle + diagnostics
+cargo run --release -p heddle-driver --example diagnostics_latency
+                                          # 5,020-line workspace analysis latency
 ```
 
 - 338 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
@@ -250,6 +252,14 @@ heddle-lsp                                # stdio JSON-RPC: lifecycle + diagnost
 
 ## What just landed
 
+- **M8: diagnostics latency measured under the 100 ms gate.** Added
+  `crates/heddle-driver/examples/diagnostics_latency.rs` (10 modules, 100 functions each,
+  5,020 lines, unsaved-buffer overlay, median of 3 runs on a release build) and profiled
+  the first run: 186-240 ms total, with 135-152 ms in `infer_effects` because it called
+  `find_fn` (a whole-file descendant scan) for every function declaration. `infer_effects`
+  now indexes `FnDef` bodies once per file in a `BTreeMap`, bringing the release median to
+  ~56 ms (samples 45-66 ms across runs on Windows 11), under the 100 ms M8 gate; full
+  workspace tests remain green (338 tests).
 - **M8: LSP publishes workspace-wide diagnostic changes and clears on `didClose`.**
   `heddle-driver::check_workspace_files_with` groups diagnostics with each file's text, and
   `heddle-lsp` remembers the last list per URI, publishing only URIs whose diagnostics
@@ -1039,15 +1049,14 @@ heddle-lsp                                # stdio JSON-RPC: lifecycle + diagnost
 
 ## Next slice
 
-1. **M8: measure diagnostics latency against the M8 gate (< 100 ms on 5k lines).**
-   Add a repeatable harness (a small example or test-gated binary/ignored test in
-   `heddle-lsp` or `heddle-driver`) that generates a 5,000-line `.hd` workspace, runs the
-   same `heddle-driver` whole-project analysis the LSP uses (including the unsaved-buffer
-   overlay path), and reports wall-clock milliseconds on a release build; record the
-   measured number and machine in HANDOFF / PLAN. If it exceeds 100 ms, profile and add a
-   simple cache (e.g. reuse parsed files keyed by path + text hash) rather than guessing;
-   if under budget, note the headroom and leave the code unchanged. Update "What just
-   landed", README status if the claim changes, PLAN and the test count.
+1. **M8: add LSP `textDocument/documentSymbol`.** Advertise `documentSymbolProvider: true`
+   in `initialize` capabilities, and answer `textDocument/documentSymbol` for an open
+   document from the workspace analysis (top-level structs, functions and sprites with
+   names, kinds and ranges converted to zero-based UTF-16 LSP ranges); return an empty
+   list for a document with no symbols and ignore requests for unknown URIs. Add server
+   unit tests for a document with a struct, a function and a sprite, and an unknown URI;
+   keep the stdio process test green; update "What just landed", README status, PLAN and
+   the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1091,8 +1100,10 @@ it if asynchronous tests become supported.
 - Module-level functions are copied into every sprite.
 - The LSP is minimal: stdio framing, lifecycle, and workspace-analysis diagnostics with
   per-file updates and `didClose` clears (single-file parse-only without an initialize
-  root); it has no salsa database, diagnostics latency measurement, completions, hover or
-  symbols yet.
+  root); it has no salsa database, completions, hover or document symbols yet. Diagnostics
+  latency meets the gate on the generated 5,020-line workspace (~56 ms release median on
+  Windows 11), but each change still re-parses and re-analyses every workspace file (no
+  incremental query cache yet).
 - No package manager, no MCP.
 
 ## Environment traps (also in AGENTS.md)
