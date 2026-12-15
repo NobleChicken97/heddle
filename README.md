@@ -39,7 +39,7 @@ and every build is byte-for-byte reproducible.
 > time, so a size-versus-speed trade is measured, not assumed. `heddle check --effects` prints
 > each function's inferred effects (`pure / yield / mutate / volatile / spawn`). `heddle
 > decompile` turns an `.sb3` back into Heddle source, including procedures, return values,
-> sound statements and their menus,
+> sound statements and their menus, math intrinsics (`sqrt`, `floor`, `round`, ...),
 > scalarised struct variables (sprite, global and local, with stage variables emitted as
 > `global` declarations), struct procedure parameters and returns as typed struct
 > signatures with call results rendered as one assignment or dotted field access, scalar

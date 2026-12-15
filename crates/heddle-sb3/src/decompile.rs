@@ -1252,6 +1252,24 @@ impl Emitter<'_> {
                 let name = self.field(&block, "VALUE").unwrap_or_default();
                 ident(&name)
             }
+            "operator_round" => {
+                let value = self.input(&block, "NUM");
+                format!("round({value})")
+            }
+            "operator_mathop" => {
+                let operator = self.field(&block, "OPERATOR").unwrap_or_default();
+                let name = match operator.as_str() {
+                    "abs" | "floor" | "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
+                    | "ln" | "log" => operator.as_str(),
+                    "ceiling" => "ceil",
+                    other => {
+                        self.warn(format!("unsupported math operator `{other}`"));
+                        return "0.0".to_owned();
+                    }
+                };
+                let value = self.input(&block, "NUM");
+                format!("{name}({value})")
+            }
             "operator_add" | "operator_subtract" | "operator_multiply" | "operator_divide"
             | "operator_mod" => {
                 let operator = match block.opcode.as_str() {
@@ -4401,6 +4419,63 @@ mod tests {
             "a condition read must declare the variable bool: {source}"
         );
         assert!(source.contains("wait_until(ready)"), "{source}");
+
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn decompiles_math_intrinsics() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("n".to_owned(), json!(0)));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+        hat.next = Some("s".to_owned());
+
+        let mut set = Block::new("data_setvariableto");
+        set.fields.insert("VARIABLE".to_owned(), json!(["n", "v1"]));
+        set.inputs
+            .insert("VALUE".to_owned(), json!([3, "sqrt", [4, "0"]]));
+        set.parent = Some("h".to_owned());
+
+        let mut sqrt = Block::new("operator_mathop");
+        sqrt.fields.insert("OPERATOR".to_owned(), json!(["sqrt"]));
+        sqrt.inputs.insert("NUM".to_owned(), json!([1, [4, "16"]]));
+        sqrt.parent = Some("s".to_owned());
+
+        let mut round_set = Block::new("data_setvariableto");
+        round_set
+            .fields
+            .insert("VARIABLE".to_owned(), json!(["n", "v1"]));
+        round_set
+            .inputs
+            .insert("VALUE".to_owned(), json!([3, "round", [4, "0"]]));
+        round_set.parent = Some("s".to_owned());
+        set.next = Some("rs".to_owned());
+
+        let mut round = Block::new("operator_round");
+        round
+            .inputs
+            .insert("NUM".to_owned(), json!([1, [4, "2.6"]]));
+        round.parent = Some("rs".to_owned());
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("s".to_owned(), set);
+        sprite.blocks.insert("sqrt".to_owned(), sqrt);
+        sprite.blocks.insert("rs".to_owned(), round_set);
+        sprite.blocks.insert("round".to_owned(), round);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(source.contains("sqrt(16)"), "{source}");
+        assert!(source.contains("round(2.6)"), "{source}");
 
         let parsed = heddle_syntax::parse(source);
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());

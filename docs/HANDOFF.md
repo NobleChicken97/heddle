@@ -65,8 +65,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 288 tests: 42 syntax, 34 hir, 83 codegen (including the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 31 sb3, 11 vmt, 7 driver, 5 pkg.
+- 289 tests: 42 syntax, 34 hir, 83 codegen (including the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -145,6 +145,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: math intrinsics reconstruct as calls.** `operator_mathop` maps its field
+  back to the Heddle name (`ceiling` -> `ceil`, `abs`/`floor`/`sqrt`/trig/`ln`/`log`) and
+  `operator_round` maps to `round(...)`; unknown math operators (`e ^`, `10 ^`) still warn.
+  A decompiler test pins both forms, and `tests/fixtures/roundtrip/math.hd` builds,
+  decompiles, rebuilds and VM-diffs in CI. 289 tests.
 - **Builtins: `intrinsic::` math calls and imported module functions.** `intrinsic::<name>`
   now lowers the Scratch math intrinsics (`operator_mathop`, with `ceil` -> `ceiling`,
   `round` -> `operator_round`, `intrinsic::modulo` -> `operator_mod`) and rejects unknown
@@ -705,13 +710,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct `operator_mathop`.** `heddle decompile` still warns
-   `unsupported expression operator_mathop` and writes `0.0` for `sqrt`, `floor`, `sin` and
-   the other math intrinsics, so a project using them cannot round-trip. Map every Scratch
-   operator (`abs`, `floor`, `ceiling` -> `ceil`, `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`,
-   `atan`, `ln`, `log`) back to the matching Heddle call, keep the remaining operators
-   (`e ^`, `10 ^`) as a diagnosed gap, add a decompiler test and a round-trip fixture/CI step
-   built from `tests/fixtures/std/use_std.hd`.
+1. **Codegen: lower `if` expressions in value position.** `abs`, `min`, `max`, `sign` in
+   `std/math.hd` and `normalized` in `std/vec2.hd` end with an `if`/`else if` expression, but
+   `lower_value` has no `IfExpr` arm, so using those imported helpers reports `expression is
+   not lowered yet`. Lower an `if` expression to a temporary plus control blocks (preserving
+   the existing `else if` fix), infer the branch type from HIR, add codegen tests, and extend
+   `tests/fixtures/std/use_std.hd` (and the CI VM expectation) with `abs`/`min`/`max`.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -755,9 +759,9 @@ it if asynchronous tests become supported.
   one `contains` call.
 - Module-level functions are copied into every sprite.
 - No LSP, no package manager, no MCP.
-- Decompiler: `operator_mathop` blocks (`sqrt`, `floor`, `sin`, ...) still decompile with an
-  unsupported-expression warning and `0.0`, so a build using math intrinsics does not
-  round-trip through decompile yet.
+- Codegen: `if` expressions in value position are not lowered; `std/math.hd`'s
+  `abs`/`min`/`max`/`sign` and `std/vec2.hd`'s `normalized` use them, so those imported
+  helpers report `expression is not lowered yet`.
 - Custom-block name collisions across modules are not handled.
 
 ## Environment traps (also in AGENTS.md)

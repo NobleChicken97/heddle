@@ -1,0 +1,11 @@
+//! Math intrinsics for the decompile round trip: `operator_mathop` and
+//! `operator_round` must come back as Heddle calls, and the rebuilt project must
+//! behave the same in the real VM.
+
+sprite Cat {
+    var n: f64 = 0.0
+
+    when flag {
+        n = intrinsic::sqrt(16.0) + floor(1.9) + ceil(1.2) + round(2.6) + intrinsic::modulo(7.0, 4.0)
+    }
+}
