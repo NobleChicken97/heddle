@@ -73,9 +73,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 heddle-lsp                                # stdio JSON-RPC: lifecycle + diagnostics
 ```
 
-- 336 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 338 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 11 driver, 5 pkg,
-  13 lsp (11 unit plus the 2 stdio process tests).
+  15 lsp (13 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -251,6 +251,13 @@ heddle-lsp                                # stdio JSON-RPC: lifecycle + diagnost
 
 ## What just landed
 
+- **M8: LSP publishes workspace-wide diagnostic changes and clears on `didClose`.**
+  `heddle-driver::check_workspace_files_with` groups diagnostics with each file's text, and
+  `heddle-lsp` remembers the last list per URI, publishing only URIs whose diagnostics
+  changed (including empty lists to clear a fixed cross-file error in another file) plus
+  the edited document; `didClose` drops the document and publishes an empty list.
+  Unit tests cover editing one file clearing another file's arity diagnostic and
+  `didClose` clearing a published error.
 - **M8: workspace analysis from `heddle-driver` in LSP diagnostics.** `heddle-driver`
   now owns the multi-file check: `analyze_files`, `diagnostics_from_analysis`,
   `check_workspace` and `check_workspace_with` (path-keyed unsaved-buffer overrides), and
@@ -1033,15 +1040,15 @@ heddle-lsp                                # stdio JSON-RPC: lifecycle + diagnost
 
 ## Next slice
 
-1. **M8: LSP publishes workspace-wide diagnostics and clears on `didClose`.** When
-   `didOpen`/`didChange` runs the workspace analysis, compare each workspace file's
-   diagnostics with what was last published and send `publishDiagnostics` for every file
-   whose list changed (including empty lists to clear a fixed cross-file duplicate-module
-   or import error in another file), not only the edited document; handle
-   `textDocument/didClose` by removing the document and publishing an empty list for its
-   URI. Add an LSP unit test that editing one file clears another file's duplicate-module
-   diagnostic and one that `didClose` clears diagnostics, keep the stdio process test
-   green, update "What just landed", README status, PLAN and the test count.
+1. **M8: measure diagnostics latency against the M8 gate (< 100 ms on 5k lines).**
+   Add a repeatable harness (a small example or test-gated binary/ignored test in
+   `heddle-lsp` or `heddle-driver`) that generates a 5,000-line `.hd` workspace, runs the
+   same `heddle-driver` whole-project analysis the LSP uses (including the unsaved-buffer
+   overlay path), and reports wall-clock milliseconds on a release build; record the
+   measured number and machine in HANDOFF / PLAN. If it exceeds 100 ms, profile and add a
+   simple cache (e.g. reuse parsed files keyed by path + text hash) rather than guessing;
+   if under budget, note the headroom and leave the code unchanged. Update "What just
+   landed", README status if the claim changes, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1083,10 +1090,10 @@ it if asynchronous tests become supported.
   and delete runs are complete, and fuses a codegen-shaped `contains` row scan back into
   one `contains` call.
 - Module-level functions are copied into every sprite.
-- The LSP is minimal: stdio framing, lifecycle, and workspace-analysis diagnostics for the
-  opened buffer (also single-file parse-only without an initialize root); it does not yet
-  publish changed diagnostics for other files or clear on `didClose`, and has no salsa
-  database, completions, hover or symbols.
+- The LSP is minimal: stdio framing, lifecycle, and workspace-analysis diagnostics with
+  per-file updates and `didClose` clears (single-file parse-only without an initialize
+  root); it has no salsa database, diagnostics latency measurement, completions, hover or
+  symbols yet.
 - No package manager, no MCP.
 
 ## Environment traps (also in AGENTS.md)

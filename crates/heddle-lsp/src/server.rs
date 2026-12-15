@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-use heddle_driver::{Diagnostic, check_text, check_workspace_with};
+use heddle_driver::{Diagnostic, check_text, check_workspace_files_with};
 use serde_json::{Value, json};
 
 use crate::transport::{FrameReader, write_message};
@@ -25,6 +25,7 @@ pub fn serve<R: BufRead, W: Write>(reader: R, writer: W) -> io::Result<i32> {
         reader: FrameReader::new(reader),
         writer,
         documents: BTreeMap::new(),
+        published: BTreeMap::new(),
         workspace_root: None,
         shutdown: false,
     };
@@ -35,6 +36,7 @@ struct Server<R, W> {
     reader: FrameReader<R>,
     writer: W,
     documents: BTreeMap<String, String>,
+    published: BTreeMap<String, Vec<Value>>,
     workspace_root: Option<PathBuf>,
     shutdown: bool,
 }
@@ -128,6 +130,19 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     self.publish_diagnostics(uri)?;
                 }
             }
+            ("textDocument/didClose", None) => {
+                if let Some(uri) = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                {
+                    self.documents.remove(uri);
+                    if let Some(previous) = self.published.remove(uri) {
+                        if !previous.is_empty() {
+                            self.publish(uri, Vec::new())?;
+                        }
+                    }
+                }
+            }
             (_, Some(id)) => {
                 self.send_error(id, -32601, "method not found")?;
             }
@@ -136,33 +151,16 @@ impl<R: BufRead, W: Write> Server<R, W> {
         Ok(None)
     }
 
-    fn publish_diagnostics(&mut self, uri: &str) -> io::Result<()> {
-        let diagnostics = {
-            let Some(text) = self.documents.get(uri) else {
-                return Ok(());
-            };
-            let doc_path = uri_to_path(uri);
-            match &self.workspace_root {
-                Some(root) => {
-                    let overrides: BTreeMap<PathBuf, String> = self
-                        .documents
-                        .iter()
-                        .map(|(doc_uri, text)| (uri_to_path(doc_uri), text.clone()))
-                        .collect();
-                    match check_workspace_with(root, &overrides) {
-                        Ok(all) => {
-                            let filtered: Vec<Diagnostic> = all
-                                .into_iter()
-                                .filter(|diagnostic| same_path(&diagnostic.path, &doc_path))
-                                .collect();
-                            lsp_diagnostics(text, &filtered)
-                        }
-                        Err(_) => lsp_diagnostics(text, &check_text(&doc_path, text)),
-                    }
-                }
-                None => lsp_diagnostics(text, &check_text(&doc_path, text)),
-            }
-        };
+    fn publish_diagnostics(&mut self, changed_uri: &str) -> io::Result<()> {
+        let plan = self.plan_diagnostics(changed_uri);
+        for (uri, diagnostics) in plan {
+            self.published.insert(uri.clone(), diagnostics.clone());
+            self.publish(&uri, diagnostics)?;
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, uri: &str, diagnostics: Vec<Value>) -> io::Result<()> {
         let notification = json!({
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
@@ -172,6 +170,76 @@ impl<R: BufRead, W: Write> Server<R, W> {
             }
         });
         write_message(&mut self.writer, &notification)
+    }
+
+    fn plan_diagnostics(&self, changed_uri: &str) -> Vec<(String, Vec<Value>)> {
+        let Some(changed_text) = self.documents.get(changed_uri) else {
+            return Vec::new();
+        };
+        let changed_path = uri_to_path(changed_uri);
+        let mut fresh: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        match &self.workspace_root {
+            Some(root) => {
+                let overrides: BTreeMap<PathBuf, String> = self
+                    .documents
+                    .iter()
+                    .map(|(doc_uri, text)| (uri_to_path(doc_uri), text.clone()))
+                    .collect();
+                match check_workspace_files_with(root, &overrides) {
+                    Ok(checked) => {
+                        let mut covered_changed = false;
+                        for (file, diagnostics) in checked {
+                            if same_path(&file.path, &changed_path) {
+                                covered_changed = true;
+                            }
+                            let uri = self
+                                .documents
+                                .keys()
+                                .find(|doc_uri| same_path(&uri_to_path(doc_uri), &file.path))
+                                .cloned()
+                                .unwrap_or_else(|| path_to_uri(&file.path));
+                            fresh.insert(uri, lsp_diagnostics(&file.text, &diagnostics));
+                        }
+                        if !covered_changed {
+                            fresh.insert(
+                                changed_uri.to_owned(),
+                                lsp_diagnostics(
+                                    changed_text,
+                                    &check_text(&changed_path, changed_text),
+                                ),
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        fresh.insert(
+                            changed_uri.to_owned(),
+                            lsp_diagnostics(changed_text, &check_text(&changed_path, changed_text)),
+                        );
+                    }
+                }
+            }
+            None => {
+                fresh.insert(
+                    changed_uri.to_owned(),
+                    lsp_diagnostics(changed_text, &check_text(&changed_path, changed_text)),
+                );
+            }
+        }
+
+        let mut plan = Vec::new();
+        for (uri, diagnostics) in &fresh {
+            let report =
+                uri == changed_uri || !diagnostics.is_empty() || self.published.contains_key(uri);
+            if report && self.published.get(uri) != Some(diagnostics) {
+                plan.push((uri.clone(), diagnostics.clone()));
+            }
+        }
+        for (uri, diagnostics) in &self.published {
+            if !fresh.contains_key(uri) && !diagnostics.is_empty() {
+                plan.push((uri.clone(), Vec::new()));
+            }
+        }
+        plan
     }
 
     fn send_result(&mut self, id: Value, result: Value) -> io::Result<()> {
@@ -237,6 +305,27 @@ fn position(text: &str, offset: u32) -> Value {
     let line_start = before.rfind('\n').map_or(0, |index| index + 1);
     let character: usize = text[line_start..offset].chars().map(char::len_utf16).sum();
     json!({ "line": line, "character": character })
+}
+
+/// Encodes a filesystem path as a `file://` URI.
+fn path_to_uri(path: &std::path::Path) -> String {
+    let rendered = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::new();
+    for byte in rendered.bytes() {
+        match byte {
+            b' ' => encoded.push_str("%20"),
+            b'%' => encoded.push_str("%25"),
+            b'#' => encoded.push_str("%23"),
+            b'?' => encoded.push_str("%3F"),
+            byte if byte.is_ascii_graphic() => encoded.push(char::from(byte)),
+            byte => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
 }
 
 /// Best-effort conversion of a `file://` URI to a path for diagnostics.
@@ -403,7 +492,8 @@ mod tests {
         assert_eq!(code, 0);
         let published = responses
             .iter()
-            .find(|message| message["method"] == "textDocument/publishDiagnostics")
+            .filter(|message| message["method"] == "textDocument/publishDiagnostics")
+            .find(|message| message["params"]["uri"] == uri)
             .expect("publishDiagnostics");
         assert_eq!(published["params"]["uri"], uri);
         let diagnostics = published["params"]["diagnostics"]
@@ -414,6 +504,114 @@ mod tests {
                 .as_str()
                 .is_some_and(|message| message.contains("already declared"))),
             "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn editing_one_file_clears_another_files_diagnostic() {
+        let dir = std::env::temp_dir().join(format!("heddle-lsp-clear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("a.hd"),
+            "module a\nuse b.{f}\nfn g() -> f64 {\n f(1)\n 1\n}\n",
+        )
+        .expect("write");
+        std::fs::write(dir.join("b.hd"), "module b\nfn f() {}\n").expect("write");
+        let root_uri = path_to_uri(&dir);
+        let a_uri = path_to_uri(&dir.join("a.hd"));
+        let b_uri = path_to_uri(&dir.join("b.hd"));
+
+        let (code, responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": root_uri}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": a_uri,
+                    "text": "module a\nuse b.{f}\nfn g() -> f64 {\n f(1)\n 1\n}\n"
+                }}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": b_uri, "version": 1},
+                    "contentChanges": [{"text": "module b\nfn f(x: f64) {}\n"}]
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(code, 0);
+        let a_diagnostics: Vec<&Value> = responses
+            .iter()
+            .filter(|message| {
+                message["method"] == "textDocument/publishDiagnostics"
+                    && message["params"]["uri"] == a_uri
+            })
+            .collect();
+        assert!(
+            a_diagnostics.len() >= 2,
+            "expected an error then a clear: {a_diagnostics:?}"
+        );
+        assert!(
+            !a_diagnostics[0]["params"]["diagnostics"]
+                .as_array()
+                .expect("diagnostics")
+                .is_empty()
+        );
+        assert!(
+            a_diagnostics
+                .last()
+                .expect("last")
+                .get("params")
+                .is_some_and(|params| params["diagnostics"].as_array().is_some_and(Vec::is_empty))
+        );
+    }
+
+    #[test]
+    fn did_close_clears_published_diagnostics() {
+        let uri = "file:///tmp/closing.hd";
+        let (code, responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri,
+                    "text": "module demo\nfn f() {\n let = 1\n}\n"
+                }}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let published: Vec<&Value> = responses
+            .iter()
+            .filter(|message| message["method"] == "textDocument/publishDiagnostics")
+            .collect();
+        assert_eq!(published.len(), 2);
+        assert!(
+            !published[0]["params"]["diagnostics"]
+                .as_array()
+                .expect("diagnostics")
+                .is_empty()
+        );
+        assert!(
+            published[1]["params"]["diagnostics"]
+                .as_array()
+                .expect("diagnostics")
+                .is_empty()
         );
     }
 

@@ -148,6 +148,23 @@ pub fn check_workspace_with(
     root: impl AsRef<Path>,
     overrides: &BTreeMap<PathBuf, String>,
 ) -> io::Result<Vec<Diagnostic>> {
+    let checked = check_workspace_files_with(root, overrides)?;
+    Ok(checked
+        .into_iter()
+        .flat_map(|(_, diagnostics)| diagnostics)
+        .collect())
+}
+
+/// Like [`check_workspace_with`], but keeps each file's text and diagnostics grouped
+/// per file so an editor can publish a diagnostic list per document.
+///
+/// # Errors
+///
+/// Returns the first I/O error encountered while walking or reading files.
+pub fn check_workspace_files_with(
+    root: impl AsRef<Path>,
+    overrides: &BTreeMap<PathBuf, String>,
+) -> io::Result<Vec<(SourceFile, Vec<Diagnostic>)>> {
     let paths = collect_sources(root)?;
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
@@ -158,7 +175,20 @@ pub fn check_workspace_with(
         files.push(SourceFile { path, text });
     }
     let analysis = analyze_files(&files);
-    Ok(diagnostics_from_analysis(&files, &analysis))
+    let mut by_path: BTreeMap<PathBuf, Vec<Diagnostic>> = BTreeMap::new();
+    for diagnostic in diagnostics_from_analysis(&files, &analysis) {
+        by_path
+            .entry(diagnostic.path.clone())
+            .or_default()
+            .push(diagnostic);
+    }
+    Ok(files
+        .into_iter()
+        .map(|file| {
+            let diagnostics = by_path.remove(&file.path).unwrap_or_default();
+            (file, diagnostics)
+        })
+        .collect())
 }
 
 fn override_text<'a>(path: &Path, overrides: &'a BTreeMap<PathBuf, String>) -> Option<&'a str> {
