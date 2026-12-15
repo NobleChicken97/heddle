@@ -1,13 +1,14 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `3403532`, working tree clean, CI run
->   [49533907836](https://github.com/NobleChicken97/heddle/actions/runs/49533907836) green
->   (8/8); 303 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** decompile collects struct definitions after scripts render,
->   so hidden packed loop variables no longer leave dead `struct P`/`T`/`TPt` definitions;
->   codegen tests and CI greps both packed loop fixtures. Next slice reconstructs
->   value-position `if` expressions.
+> - **Safe state:** code state `5d62698`, working tree clean, CI run
+>   [49540707496](https://github.com/NobleChicken97/heddle/actions/runs/49540707496) green
+>   (8/8); 305 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** decompile reconstructs value-position `if` expressions
+>   inline (scalar temporaries hidden, including `else if` chains and missing-else
+>   defaults; struct-valued ifs consumed by packed `add_to` or a struct procedure call);
+>   codegen tests and `tests/fixtures/roundtrip/if_expr.hd` cover both. Next slice
+>   reconstructs a struct-valued `if` assigned to a struct variable.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -94,7 +95,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49533907836](https://github.com/NobleChicken97/heddle/actions/runs/49533907836)
+- Latest green run: [49540707496](https://github.com/NobleChicken97/heddle/actions/runs/49540707496)
+  on `5d62698` (value-position if decompile): 8/8, including MSRV 1.85, macOS, Windows and
+  the real-VM e2e job. The feature commit `a530bb7`'s run
+  [49540335331](https://github.com/NobleChicken97/heddle/actions/runs/49540335331) failed one
+  step because `tests/fixtures/roundtrip/if_expr.hd` declared `module app` (already declared
+  by another fixture); the follow-up removed the declaration.
+- Earlier green run: [49533907836](https://github.com/NobleChicken97/heddle/actions/runs/49533907836)
   on `3403532` (loop struct cleanup): 8/8, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
 - Earlier green run: [49532918061](https://github.com/NobleChicken97/heddle/actions/runs/49532918061)
