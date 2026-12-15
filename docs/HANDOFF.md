@@ -129,6 +129,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **CI: `play_sound()` decompile round trip.** `tests/fixtures/roundtrip/sound.hd` calls
+  `play_sound("pop")` and `switch_costume("costume1")`; the decompile round-trip CI step
+  builds it, decompiles it, greps for both calls, rebuilds it and VM-diffs against the
+  original. This also guards the `[1, menu]` input resolution fixed in the previous slice.
+  275 tests.
 - **Codegen: `play_sound()` lowers to `sound_play`.** The unlowered builtin now emits
   `sound_play` with a `sound_sounds_menu` shadow on `SOUND_MENU`, defaulting to `pop` when no
   argument is given. The decompiler now resolves `[1, menu]` inputs through their menu block
@@ -643,11 +648,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **CI: round-trip `play_sound()` through decompile.** Add
-   `tests/fixtures/roundtrip/sound.hd` that calls `play_sound("pop")` alongside
-   `switch_costume`, and extend the decompile round-trip CI step to build, decompile, grep for
-   `play_sound("pop")` and `switch_costume("...")`, rebuild and VM-diff against the original.
-   This also guards the menu-input resolution the sound slice fixed.
+1. **Decompiler: cover key and touching menu inputs.** The `[1, menu]` fix repaired every
+   menu statement and reporter, but only `switch_costume` and `play_sound` are covered by
+   tests. Add decompiler unit tests (or a round-trip fixture) for `key_pressed("space")` and
+   `touching("edge")` so their `sensing_keyoptions` / `sensing_touchingobjectmenu` shadows
+   cannot regress to `0.0`.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

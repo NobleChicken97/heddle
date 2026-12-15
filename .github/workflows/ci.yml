@@ -421,6 +421,13 @@ jobs:
           grep -q "mouse()" dist/rt-mouse.hd
           cargo run -q -p heddle-cli -- build dist/rt-mouse.hd --out dist/rt-mouse-2.sb3
           node tools/vm-probe/diff.js dist/rt-mouse.sb3 dist/rt-mouse-2.sb3 --steps 40 --normalise
+          # The `play_sound()` statement and costume menu round-trip and behave the same.
+          cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/sound.hd --out dist/rt-sound.sb3
+          cargo run -q -p heddle-cli -- decompile dist/rt-sound.sb3 --out dist/rt-sound.hd
+          grep -q 'play_sound("pop")' dist/rt-sound.hd
+          grep -q 'switch_costume("costume1")' dist/rt-sound.hd
+          cargo run -q -p heddle-cli -- build dist/rt-sound.hd --out dist/rt-sound-2.sb3
+          node tools/vm-probe/diff.js dist/rt-sound.sb3 dist/rt-sound-2.sb3 --steps 40 --normalise
 
       - name: structural diff finds the optimiser's changes
         run: |

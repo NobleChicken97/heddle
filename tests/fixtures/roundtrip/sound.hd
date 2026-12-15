@@ -1,0 +1,14 @@
+//! The `play_sound()` statement and its menu for the decompile round trip:
+//! `sound_play` must come back as `play_sound("...")`, `switch_costume` must
+//! keep its costume name, and the rebuilt project must behave the same in
+//! the real VM.
+
+sprite Cat {
+    var played: f64 = 0.0
+
+    when flag {
+        switch_costume("costume1")
+        play_sound("pop")
+        played = 1.0
+    }
+}
