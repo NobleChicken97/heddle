@@ -419,6 +419,7 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             struct_value_ifs: Vec::new(),
             hidden_temps,
             hidden_lists: BTreeSet::new(),
+            localized_struct_vars: BTreeSet::new(),
             ret_var: None,
             ret_struct: None,
             depth: 0,
@@ -536,6 +537,8 @@ struct Emitter<'a> {
     hidden_temps: BTreeSet<String>,
     /// Lists reconstructed as a local `let` literal instead of a sprite declaration.
     hidden_lists: BTreeSet<String>,
+    /// Struct variables reconstructed as a local `let` literal in one script.
+    localized_struct_vars: BTreeSet<String>,
     ret_var: Option<String>,
     ret_struct: Option<FnReturn>,
     depth: usize,
@@ -664,6 +667,12 @@ impl Emitter<'_> {
             {
                 self.hidden_structs
                     .insert(self.struct_vars[index].struct_ident.clone());
+                continue;
+            }
+            if self
+                .localized_struct_vars
+                .contains(&self.struct_vars[index].base)
+            {
                 continue;
             }
             declarations.push(self.struct_var_declaration(keyword, index));
@@ -1024,6 +1033,17 @@ impl Emitter<'_> {
                             continue;
                         }
                     }
+                }
+            }
+
+            // A local struct literal lowers to one leaf assignment per field in declaration
+            // order; fuse a complete first run back into `let name: T = .{ ... }` so the
+            // rebuilt declaration allocates its leaves at the same point codegen did.
+            if block.opcode == "data_setvariableto" {
+                if let Some((line, after)) = self.fused_local_struct_literal(&id, &block) {
+                    self.line(&line);
+                    cursor = after;
+                    continue;
                 }
             }
 
@@ -1847,6 +1867,85 @@ impl Emitter<'_> {
         self.hidden_lists.insert(raw);
         let line = format!("let {name}: list<{elem}> = [{}]", values.join(", "));
         Some((line, cursor))
+    }
+
+    /// Fuses a complete first run of assignments to every leaf of a reconstructed struct
+    /// variable into one local `let name: T = .{ ... }`. Only used when this script is the
+    /// sole reader of the leaves and no earlier block there references them, so rebuilding
+    /// redeclares the local at the run's position and recovers the same suffixed leaves.
+    fn fused_local_struct_literal(
+        &mut self,
+        set_id: &str,
+        set: &Block,
+    ) -> Option<(String, Option<Id>)> {
+        let raw = self.field(set, "VARIABLE")?;
+        let index = self
+            .struct_vars
+            .iter()
+            .position(|var| var.leaves.iter().any(|leaf| leaf.scratch == raw))?;
+        let var = self.struct_vars[index].clone();
+        if self.localized_struct_vars.contains(&var.base) {
+            return None;
+        }
+        if var
+            .leaves
+            .iter()
+            .any(|leaf| self.hidden_vars.contains(&leaf.scratch))
+        {
+            return None;
+        }
+        let raws: BTreeSet<String> = var.leaves.iter().map(|leaf| leaf.scratch.clone()).collect();
+        let root = script_root_of(self.target, set_id)?;
+        for (id, block) in &self.target.blocks {
+            if id != &root
+                && block.top_level
+                && script_references_variable_names(self.target, id, &raws)
+            {
+                return None;
+            }
+        }
+        match script_variable_names_used_before(self.target, &root, &raws, set_id, 64) {
+            Some(false) => {}
+            _ => return None,
+        }
+        let mut assigned: BTreeMap<String, Block> = BTreeMap::new();
+        let mut cursor = Some(set_id.to_owned());
+        while assigned.len() < var.leaves.len() {
+            let id = cursor.clone()?;
+            let block = self.target.blocks.get(&id)?.clone();
+            if block.opcode != "data_setvariableto" {
+                return None;
+            }
+            let name = self.field(&block, "VARIABLE")?;
+            if !raws.contains(&name) || assigned.contains_key(&name) {
+                return None;
+            }
+            let next = block.next.clone();
+            assigned.insert(name, block);
+            cursor = next;
+        }
+        let mut values: BTreeMap<Vec<String>, String> = BTreeMap::new();
+        for leaf in &var.leaves {
+            let block = assigned.get(&leaf.scratch)?;
+            let value = if leaf.ty == "bool" {
+                block
+                    .inputs
+                    .get("VALUE")
+                    .and_then(literal_bool)
+                    .map_or_else(|| self.input(block, "VALUE"), |flag| flag.to_string())
+            } else {
+                self.input(block, "VALUE")
+            };
+            values.insert(leaf.path.clone(), value);
+        }
+        let mut prefix = Vec::new();
+        let literal = render_struct_var_literal(&var.fields, &values, &mut prefix);
+        let base = self.name(&var.base);
+        self.localized_struct_vars.insert(var.base);
+        Some((
+            format!("let {base}: {} = {literal}", var.struct_ident),
+            cursor,
+        ))
     }
 
     /// Recovers a nested loop's original variable name from codegen's `name$N` suffix when
@@ -4813,7 +4912,6 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
     // out of struct-variable reconstruction; a local that happens to share the base
     // (renamed by codegen with a `$N` suffix) still reconstructs.
     let mut argument_names: BTreeSet<String> = BTreeSet::new();
-    let mut parameter_bases: BTreeSet<String> = BTreeSet::new();
     for block in target.blocks.values() {
         if block.opcode != "procedures_prototype" {
             continue;
@@ -4830,9 +4928,6 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
             continue;
         };
         for name in names {
-            if let Some((base, _)) = name.split_once('.') {
-                parameter_bases.insert(base.to_owned());
-            }
             argument_names.insert(name);
         }
     }
@@ -4903,9 +4998,7 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
         if plain.contains(base.as_str()) {
             continue; // a scalar variable already owns the base name: ambiguous
         }
-        if parameter_bases.contains(&base) {
-            continue; // shares a base with a flattened struct parameter: ambiguous
-        }
+
         let mut by_leaf: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
         for (scratch, leaf, suffix) in columns {
             by_leaf.entry(leaf).or_default().push((scratch, suffix));
@@ -6004,6 +6097,133 @@ fn script_list_used_before(
         for key in ["SUBSTACK", "SUBSTACK2"] {
             if let Some(child) = block.inputs.get(key).and_then(value_block_id) {
                 if let Some(result) = script_list_used_before(target, &child, raw, stop, depth - 1)
+                {
+                    return Some(result);
+                }
+            }
+        }
+        cursor = block.next.clone();
+    }
+    None
+}
+
+/// Whether a block's fields or reporter inputs name one of a set of Scratch variables.
+fn block_uses_variable_names(
+    target: &Target,
+    block: &Block,
+    names: &BTreeSet<String>,
+    depth: usize,
+) -> bool {
+    if block
+        .fields
+        .get("VARIABLE")
+        .and_then(Value::as_array)
+        .and_then(|parts| parts.first())
+        .and_then(Value::as_str)
+        .is_some_and(|name| names.contains(name))
+    {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    block
+        .inputs
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "SUBSTACK" | "SUBSTACK2"))
+        .any(|(_, value)| value_uses_variable_names(target, value, names, depth - 1))
+}
+
+fn value_uses_variable_names(
+    target: &Target,
+    value: &Value,
+    names: &BTreeSet<String>,
+    depth: usize,
+) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(parts) = value.as_array() else {
+        return false;
+    };
+    if parts.first().and_then(Value::as_u64) == Some(12)
+        && parts
+            .get(1)
+            .and_then(Value::as_str)
+            .is_some_and(|name| names.contains(name))
+    {
+        return true;
+    }
+    if matches!(parts.first().and_then(Value::as_u64), Some(1..=3)) {
+        if let Some(id) = parts.get(1).and_then(Value::as_str) {
+            if let Some(block) = target.blocks.get(id) {
+                if block_uses_variable_names(target, block, names, depth - 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    parts
+        .iter()
+        .any(|part| part.is_array() && value_uses_variable_names(target, part, names, depth - 1))
+}
+
+/// Whether a top-level script references any of `names` in its chains or inputs.
+fn script_references_variable_names(target: &Target, root: &str, names: &BTreeSet<String>) -> bool {
+    fn walk(target: &Target, start: Option<&str>, names: &BTreeSet<String>, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let mut cursor = start.map(str::to_owned);
+        for _ in 0..4096 {
+            let Some(id) = cursor else {
+                return false;
+            };
+            let Some(block) = target.blocks.get(&id) else {
+                return false;
+            };
+            if block_uses_variable_names(target, block, names, 16) {
+                return true;
+            }
+            for key in ["SUBSTACK", "SUBSTACK2"] {
+                if let Some(child) = block.inputs.get(key).and_then(value_block_id) {
+                    if walk(target, Some(&child), names, depth - 1) {
+                        return true;
+                    }
+                }
+            }
+            cursor = block.next.clone();
+        }
+        false
+    }
+    walk(target, Some(root), names, 64)
+}
+
+/// Reports whether the script references any of `names` before reaching `stop`.
+fn script_variable_names_used_before(
+    target: &Target,
+    start: &str,
+    names: &BTreeSet<String>,
+    stop: &str,
+    depth: usize,
+) -> Option<bool> {
+    if depth == 0 {
+        return None;
+    }
+    let mut cursor = Some(start.to_owned());
+    for _ in 0..4096 {
+        let id = cursor?;
+        if id == stop {
+            return Some(false);
+        }
+        let block = target.blocks.get(&id)?;
+        if block_uses_variable_names(target, block, names, 16) {
+            return Some(true);
+        }
+        for key in ["SUBSTACK", "SUBSTACK2"] {
+            if let Some(child) = block.inputs.get(key).and_then(value_block_id) {
+                if let Some(result) =
+                    script_variable_names_used_before(target, &child, names, stop, depth - 1)
                 {
                     return Some(result);
                 }

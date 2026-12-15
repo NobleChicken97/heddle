@@ -63,7 +63,9 @@ and every build is byte-for-byte reproducible.
 > `operator_le` and `operator_ge` reporters back to their operators (with `operator_not`
 > around either form folded to the negated operator),
 > scalarised struct variables (sprite, global and local, with stage variables emitted as
-> `global` declarations, and a struct variable whose leaves are all the stored integer zero
+> `global` declarations, a local struct literal rebuilt as `let name: T = .{ ... }` even
+> when its leaves share a flattened parameter base and carry a codegen `$N` suffix, and a
+> struct variable whose leaves are all the stored integer zero
 > declared without an initialiser so rebuilding keeps the original default), struct
 > procedure parameters and returns as typed struct
 > signatures with call results rendered as one assignment or dotted field access, scalar

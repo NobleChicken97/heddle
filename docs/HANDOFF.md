@@ -3,15 +3,16 @@
 > **Wrap-up 2026-12-15 — read this first.**
 > - **Safe state:** code state `61392af`, working tree clean, CI run
 >   [49579952997](https://github.com/NobleChicken97/heddle/actions/runs/49579952997) green
->   (gate + build/determinism/real VM); 318 tests. Quick check: `cargo test --workspace`; the
+>   (gate + build/determinism/real VM); 319 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** a single-script local list initialiser (`clear_list` plus
->   `add_to` run) rebuilds as `let xs: list<f64> = [1, 2, 3]` and the second `for x in xs`
->   loop reuses the shadowed base name, restoring codegen's allocation order so `for_list.hd`
->   rebuilds structurally identical (CI `heddle diff` plus VM diff); a list used by two
->   scripts stays a sprite declaration. Next slice makes `struct_functions.hd` rebuild
->   structurally identical by reconstructing its suffixed flattened struct locals
->   (`a.x$17`, `a.y$18`, ...) instead of sanitising them to `a_x_17`.
+> - **Shipped in this slice:** suffixed local struct leaves sharing a flattened parameter
+>   base reconstruct as one struct variable whose first full assignment run fuses into a
+>   local `let a: A = .{ x: 1, y: 2 }`, so `struct_functions.hd` rebuilds structurally
+>   identical (CI `heddle diff` plus VM diff) and every roundtrip fixture is now structurally
+>   identical; `decompiled_suffixed_struct_locals_rebuild_identically` covers the shape.
+>   Next slice wires `heddle diff` into every remaining roundtrip fixture step in CI so the
+>   structural equality of the whole corpus is enforced, not only the fixtures that had a
+>   diff to fix.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -74,7 +75,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 318 tests: 42 syntax, 34 hir, 107 codegen (105 unit plus the 2 IR round-trip), 27 ir,
+- 319 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -240,6 +241,17 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: `struct_functions` rebuilds structurally identical.** Local struct leaves that
+  share a flattened parameter base (`a.x$17`, `a.y$18`) now group into one reconstructed
+  struct variable instead of being skipped because the argument names share the base, and a
+  complete first assignment run to every leaf fuses into one local
+  `let name: T = .{ ... }` when the script is the sole reader and no earlier block reads the
+  leaves, hiding the sprite declaration without changing the struct type definitions.
+  `decompiled_suffixed_struct_locals_rebuild_identically` covers the fixture and structural
+  equality, the existing local struct decompile tests expect the rebuilt `let`, and
+  `tests/fixtures/roundtrip/struct_functions.hd` rebuilds with no structural differences in
+  CI while its VM diff still matches; all roundtrip fixtures are now structurally identical
+  (319 tests).
 - **Decompiler: `for_list` rebuilds structurally identical.** A scalar list's `clear_list`
   plus `add_to` initialisation run fuses into `let xs: list<f64> = [ ... ]` when only the
   current script references the list and nothing earlier in it reads the list, hiding the
@@ -985,17 +997,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: make the `struct_functions` round-trip fixture rebuild structurally
-   identical.** `tests/fixtures/roundtrip/struct_functions.hd` rebuilds with 8 structural
-   differences: its local struct variables `a` and `b` were flattened to suffixed leaves
-   (`a.x$17`, `a.y$18`, `b.x$19`, `b.y$20`) and decompile sanitises those to `a_x_17`,
-   `a_y_18`, `b_x_19`, `b_y_20` as scalar sprite variables, while the VM trace still
-   matches. Reconstruct the suffixed flattened leaves as the original local struct
-   variables and `let a: Vec2 = .{ ... }` / `let b: Vec2 = .{ ... }` initialisers so codegen
-   allocates the same suffixed names again (or otherwise preserve the original variable
-   names) without breaking the existing "ambiguous leaf sets stay flat" cases, add a codegen
-   or decompile test asserting structural equality, and add `heddle diff` for
-   `struct_functions.hd` to CI while its VM diff still matches.
+1. **CI: assert `heddle diff` for every round-trip fixture.** Every fixture under
+   `tests/fixtures/roundtrip` now rebuilds structurally identical (all 17 were checked
+   locally), but the CI `decompile then recompile preserves behaviour` step only runs
+   `heddle diff` for the examples, the aggregate, and the fixtures that originally had a
+   diff to fix. Add `heddle-cli -- diff` before the VM diff for the remaining fixture steps
+   (`nested_packed`, `packed_contains`, `struct_vars`, `size`, `mouse`, `sound`, `menus`,
+   `wait`, `for_packed`, `for_packed_reuse`, `if_expr`, `comparisons`) so the whole corpus'
+   structural equality is enforced, and update the handoff to record that the M7 decompile
+   corpus gate is fully enforced by CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1010,11 +1020,9 @@ it if asynchronous tests become supported.
   --calibrate` on the machine that matters, and treat a change in the arithmetic/read ratio
   as a reason to re-check the hoisting break-even.
 - A decompiled aggregate is behaviourally equal and structurally identical, and every
-  example rebuilds with no structural differences (`heddle diff` asserts this in CI).
-  `tests/fixtures/roundtrip/struct_fn.hd`, `for_range.hd` and `for_list.hd` now rebuild
-  structurally identical too; `struct_functions.hd` still differs only by its sanitised
-  flattened local struct variable names (`a.x$17` -> `a_x_17`, ...), while its VM trace
-  matches (principle 6: the VM is the oracle).
+  example and every round-trip fixture rebuilds with no structural differences; CI asserts
+  `heddle diff` for the examples, the aggregate and the fixtures that had a diff to fix,
+  with the remaining fixture steps still to be wired (next slice).
 - Decompiler: a group whose appends are partial or reordered (or whose field path
   conflicts) stays flat.
 - Hoisting: dead-declaration elimination (variables and lists) exists only behind a

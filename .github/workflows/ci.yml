@@ -440,18 +440,21 @@ jobs:
           cargo run -q -p heddle-cli -- build dist/rt-struct-fn.hd --out dist/rt-struct-fn-2.sb3
           cargo run -q -p heddle-cli -- diff dist/rt-struct-fn.sb3 dist/rt-struct-fn-2.sb3
           node tools/vm-probe/diff.js dist/rt-struct-fn.sb3 dist/rt-struct-fn-2.sb3 --steps 40 --normalise
-          # Struct functions mixed with flat ambiguous locals and a warp unit function round-trip
-          # through a decompile that keeps the collision flat and still behaves the same.
+          # Struct functions mixed with suffixed local struct literals and a warp unit function
+          # round-trip with no structural differences and behave the same.
           cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/struct_functions.hd --out dist/rt-struct-fns.sb3
           cargo run -q -p heddle-cli -- decompile dist/rt-struct-fns.sb3 --out dist/rt-struct-fns.hd
           grep -q "fn add(a: " dist/rt-struct-fns.hd
           grep -q "warp fn bump(v: " dist/rt-struct-fns.hd
           grep -q "fn wrap(v: " dist/rt-struct-fns.hd
-          if grep -q '\$ret\|__heddle_tmp_' dist/rt-struct-fns.hd; then
+          grep -q "let a: " dist/rt-struct-fns.hd
+          grep -q "let b: " dist/rt-struct-fns.hd
+          if grep -q '\$ret\|__heddle_tmp_\|a_x_17\|b_x_19' dist/rt-struct-fns.hd; then
             echo "struct function return slots leaked into decompiled source"
             exit 1
           fi
           cargo run -q -p heddle-cli -- build dist/rt-struct-fns.hd --out dist/rt-struct-fns-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-struct-fns.sb3 dist/rt-struct-fns-2.sb3
           node tools/vm-probe/diff.js dist/rt-struct-fns.sb3 dist/rt-struct-fns-2.sb3 --steps 40 --normalise
           # The `size()` reporter decompiles back to one call and behaves the same.
           cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/size.hd --out dist/rt-size.sb3

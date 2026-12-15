@@ -7210,7 +7210,10 @@ mod tests {
         assert!(source.contains("struct Query {"), "{source}");
         assert!(source.contains("global hero: Hero = .{"), "{source}");
         assert!(source.contains("var query: Query = .{"), "{source}");
-        assert!(source.contains("var local: Local\n"), "{source}");
+        assert!(
+            source.contains("let local: Local = .{ x: 7, y: 8 }"),
+            "{source}"
+        );
         assert!(source.contains("query.x += local.x"), "{source}");
         assert!(source.contains("hero.y = body.pos.x"), "{source}");
         assert!(source.contains("body.ok = false"), "{source}");
@@ -7278,7 +7281,10 @@ mod tests {
         let bytes = out.sb3().to_bytes().expect("bytes");
         let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
         let source = &decompiled.source;
-        assert!(source.contains("var step: Step\n"), "{source}");
+        assert!(
+            source.contains("let step: Step = .{ x: 2, y: 0 }"),
+            "{source}"
+        );
 
         let analysis = analyze(&[Source {
             path: "rt-default-struct.hd",
@@ -7389,6 +7395,54 @@ mod tests {
         assert!(
             heddle_sb3::diff_projects(&out.sb3().project, &rebuilt.sb3().project).is_empty(),
             "the rebuilt struct-function project must be structurally identical: {source}"
+        );
+    }
+
+    #[test]
+    fn decompiled_suffixed_struct_locals_rebuild_identically() {
+        let src = include_str!("../../../tests/fixtures/roundtrip/struct_functions.hd");
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(
+            source.contains("let a: ") && source.contains("let b: "),
+            "local struct leaves sharing a parameter base must rebuild as local lets: {source}"
+        );
+        assert!(
+            !source.contains("a_x_17") && !source.contains("b_x_19"),
+            "sanitised flattened leaf names must not leak: {source}"
+        );
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-struct-functions.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+        assert!(
+            heddle_sb3::diff_projects(&out.sb3().project, &rebuilt.sb3().project).is_empty(),
+            "suffixed local struct literals must rebuild structurally identical: {source}"
         );
     }
 
