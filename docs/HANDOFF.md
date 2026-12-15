@@ -172,6 +172,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: dead struct definitions for hidden loop variables are dropped.** Struct
+  definitions are now collected after scripts render, skipping struct variables whose
+  declaration the emitter hid (fused packed loop variables) and the nested helper types
+  only they referenced, so the dead `struct P`/`T`/`TPt` definitions with un-inferred
+  field types are gone. Codegen tests assert their absence and CI greps both packed loop
+  fixtures (303 tests).
 - **Decompiler: packed struct list loops reconstruct with reused variable names.**
   `detect_struct_vars` now splits codegen's `$N`-suffixed duplicate leaves into one struct
   variable per occurrence in suffix order when every field path appears the same number of
@@ -794,15 +800,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: drop struct definitions emitted only for hidden loop variables.** A fused
-   `for p in pts` hides the loop variable's `var p: P` declaration, but `struct P { ... }`
-   (and nested helper structs such as `TPt` from a reused nested loop variable) is still
-   emitted because struct definitions are collected from every reconstructed struct variable
-   before scripts render; the result contains dead types whose field types are often
-   un-inferred (`ok: f64`). Record which struct variables the emitter hides, then collect
-   struct definitions after scripts render and skip hidden loop variables plus nested types
-   no visible struct still references; assert the packed loop fixtures decompile with no
-   dead loop-variable struct definitions.
+1. **Decompiler: reconstruct value-position `if` expressions.** Codegen lowers a value
+   `if` to a `control_if_else` whose branches assign a shared `__heddle_tmp_N` (a missing
+   else writes the type's default) and consumers read that temporary; decompile currently
+   emits the temporary declaration, the `if` statement and a separate assignment. Recognize
+   codegen's exact shape (one shared temporary assigned on every branch, consumed in an
+   expression or assignment, no other reads, and `else if` chains still writing the same
+   temporary), render the expression inline as `if c { a } else { b }` (and struct-valued
+   leaves if the shape is unambiguous), hide the temporary, add a codegen test, and
+   round-trip an `if`-expression fixture through a VM diff in CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

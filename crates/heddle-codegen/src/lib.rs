@@ -7930,6 +7930,9 @@ mod tests {
         assert!(!source.contains("var p:"), "{source}");
         assert!(!source.contains("var t:"), "{source}");
         assert!(!source.contains("__heddle_tmp_"), "{source}");
+        assert!(!source.contains("struct P {"), "{source}");
+        assert!(!source.contains("struct T {"), "{source}");
+        assert!(!source.contains("struct TPt {"), "{source}");
 
         let parsed = parse(source);
         assert!(
@@ -7969,6 +7972,8 @@ mod tests {
         assert_eq!(source.matches("for p in pts {").count(), 2, "{source}");
         assert!(!source.contains("var p:"), "{source}");
         assert!(!source.contains("__heddle_tmp_"), "{source}");
+        assert!(!source.contains("struct P {"), "{source}");
+        assert!(!source.contains("struct P2 {"), "{source}");
 
         let parsed = parse(source);
         assert!(

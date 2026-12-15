@@ -268,45 +268,6 @@ pub fn decompile_project(project: &Project) -> Decompiled {
         .map(|(target, fns)| fn_param_copy_names(target, fns))
         .collect();
 
-    let mut source = String::new();
-    {
-        let mut ordered: Vec<(&str, &[StructField])> = Vec::new();
-        for group in per_target.iter().flatten() {
-            collect_struct_defs(&group.struct_ident, &group.fields, &mut ordered);
-        }
-        for vars in &per_target_vars {
-            for var in vars {
-                collect_struct_defs(&var.struct_ident, &var.fields, &mut ordered);
-            }
-        }
-        for fns in &per_target_fns {
-            for function in fns {
-                for param in &function.params {
-                    if let FnParamTy::Struct { ident, fields, .. } = &param.ty {
-                        collect_struct_defs(ident, fields, &mut ordered);
-                    }
-                }
-                if let Some(FnReturn::Struct { ident, fields, .. }) = &function.ret {
-                    collect_struct_defs(ident, fields, &mut ordered);
-                }
-            }
-        }
-        ordered.sort_by(|left, right| left.0.cmp(right.0));
-        let mut seen_defs: BTreeSet<&str> = BTreeSet::new();
-        ordered.retain(|(ident, _)| seen_defs.insert(ident));
-        for (ident, fields) in ordered {
-            source.push_str(&format!("struct {ident} {{\n"));
-            for field in fields {
-                let ty = match &field.ty {
-                    StructTy::Scalar(ty) => (*ty).to_owned(),
-                    StructTy::Struct { ident, .. } => ident.clone(),
-                };
-                source.push_str(&format!("    {}: {ty}\n", field.name));
-            }
-            source.push_str("}\n\n");
-        }
-    }
-
     // The stage target's variables are project globals. Their struct leaves are visible
     // from every sprite, so sprite name maps inherit the stage's leaf expressions.
     let stage_index = project.targets.iter().position(|target| target.is_stage);
@@ -346,15 +307,17 @@ pub fn decompile_project(project: &Project) -> Decompiled {
         name_maps.push(names);
     }
 
+    let mut target_source = String::new();
+    let mut hidden_structs: BTreeSet<String> = BTreeSet::new();
     for (index, (((target, groups), struct_vars), struct_fns)) in project
         .targets
         .iter()
-        .zip(per_target)
-        .zip(per_target_vars)
-        .zip(per_target_fns)
+        .zip(&per_target)
+        .zip(&per_target_vars)
+        .zip(&per_target_fns)
         .enumerate()
     {
-        let row_scans = detect_row_scans(target, &groups);
+        let row_scans = detect_row_scans(target, groups);
         let scan_starts = row_scans
             .iter()
             .enumerate()
@@ -376,11 +339,12 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             warnings: Vec::new(),
             names: name_maps[index].clone(),
             bool_vars: collect_bool_vars(target),
-            groups,
-            struct_vars,
+            groups: groups.clone(),
+            struct_vars: struct_vars.clone(),
             struct_leaves,
-            struct_fns,
+            struct_fns: struct_fns.clone(),
             hidden_vars,
+            hidden_structs: BTreeSet::new(),
             row_scans,
             scan_starts,
             active_scans: BTreeMap::new(),
@@ -391,13 +355,57 @@ pub fn decompile_project(project: &Project) -> Decompiled {
         };
         if target.is_stage {
             let globals = emitter.global_declarations();
-            source.push_str(&globals);
+            target_source.push_str(&globals);
         }
         emitter.target();
-        source.push_str(&emitter.out);
-        source.push('\n');
+        hidden_structs.extend(emitter.hidden_structs);
+        target_source.push_str(&emitter.out);
+        target_source.push('\n');
         warnings.append(&mut emitter.warnings);
     }
+
+    let mut source = String::new();
+    {
+        let mut ordered: Vec<(&str, &[StructField])> = Vec::new();
+        for group in per_target.iter().flatten() {
+            collect_struct_defs(&group.struct_ident, &group.fields, &mut ordered);
+        }
+        for vars in &per_target_vars {
+            for var in vars {
+                if hidden_structs.contains(&var.struct_ident) {
+                    continue;
+                }
+                collect_struct_defs(&var.struct_ident, &var.fields, &mut ordered);
+            }
+        }
+        for fns in &per_target_fns {
+            for function in fns {
+                for param in &function.params {
+                    if let FnParamTy::Struct { ident, fields, .. } = &param.ty {
+                        collect_struct_defs(ident, fields, &mut ordered);
+                    }
+                }
+                if let Some(FnReturn::Struct { ident, fields, .. }) = &function.ret {
+                    collect_struct_defs(ident, fields, &mut ordered);
+                }
+            }
+        }
+        ordered.sort_by(|left, right| left.0.cmp(right.0));
+        let mut seen_defs: BTreeSet<&str> = BTreeSet::new();
+        ordered.retain(|(ident, _)| seen_defs.insert(ident));
+        for (ident, fields) in ordered {
+            source.push_str(&format!("struct {ident} {{\n"));
+            for field in fields {
+                let ty = match &field.ty {
+                    StructTy::Scalar(ty) => (*ty).to_owned(),
+                    StructTy::Struct { ident, .. } => ident.clone(),
+                };
+                source.push_str(&format!("    {}: {ty}\n", field.name));
+            }
+            source.push_str("}\n\n");
+        }
+    }
+    source.push_str(&target_source);
 
     Decompiled {
         source: format!("{}\n", source.trim_end()),
@@ -440,6 +448,8 @@ struct Emitter<'a> {
     struct_fns: Vec<StructFn>,
     /// Scratch copies of struct parameters, hidden from variable declarations.
     hidden_vars: BTreeSet<String>,
+    /// Struct type identifiers whose variable declaration was hidden (loop variables).
+    hidden_structs: BTreeSet<String>,
     /// Lowered `contains` row scans that matched codegen's shape.
     row_scans: Vec<RowScan>,
     /// Start block of each reconstructed row scan.
@@ -571,6 +581,8 @@ impl Emitter<'_> {
                 .iter()
                 .all(|leaf| self.hidden_vars.contains(&leaf.scratch))
             {
+                self.hidden_structs
+                    .insert(self.struct_vars[index].struct_ident.clone());
                 continue;
             }
             declarations.push(self.struct_var_declaration(keyword, index));
