@@ -411,7 +411,7 @@ jobs:
           grep -q "struct HeroPos {" dist/rt-struct.hd
           grep -q "pos: HeroPos" dist/rt-struct.hd
           grep -q "global hero: Hero = .{ active: true, label: \"hero\", pos: .{ x: 1.0, y: 2.0 } }" dist/rt-struct.hd
-          grep -q "var local: Local = .{ x: 0, y: 0 }" dist/rt-struct.hd
+          grep -q "^    var local: Local$" dist/rt-struct.hd
           grep -q "hero.label = \"changed\"" dist/rt-struct.hd
           if grep -q "hero_pos_x\|hero_pos_y\|hero_label\|target_x" dist/rt-struct.hd; then
             echo "struct variable leaves leaked flattened names into decompiled source"

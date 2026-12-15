@@ -722,6 +722,7 @@ impl Emitter<'_> {
         let var = self.struct_vars[index].clone();
         let base = self.name(&var.base);
         let mut initial = BTreeMap::new();
+        let mut all_default = true;
         for leaf in &var.leaves {
             let value = self
                 .target
@@ -730,6 +731,9 @@ impl Emitter<'_> {
                 .find(|(name, _)| name == &leaf.scratch)
                 .map(|(_, value)| value.clone())
                 .unwrap_or(Value::Null);
+            if value.as_i64() != Some(0) {
+                all_default = false;
+            }
             let rendered = if leaf.ty == "bool" {
                 match &value {
                     Value::Bool(flag) => flag.to_string(),
@@ -742,6 +746,9 @@ impl Emitter<'_> {
                 self.literal(&value)
             };
             initial.insert(leaf.path.clone(), rendered);
+        }
+        if all_default && !var.leaves.is_empty() {
+            return format!("{keyword} {base}: {}", var.struct_ident);
         }
         let mut prefix = Vec::new();
         let literal = render_struct_var_literal(&var.fields, &initial, &mut prefix);
@@ -6928,6 +6935,38 @@ mod tests {
         assert!(source.contains("say(body.pos.x)"), "{source}");
         assert!(!source.contains("query_x"), "{source}");
         assert!(!source.contains("body_pos_x"), "{source}");
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn all_default_struct_variables_omit_their_initialiser() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("step.x".to_owned(), Value::from(0)));
+        sprite
+            .variables
+            .insert("v2".to_owned(), ("step.y".to_owned(), Value::from(0)));
+        sprite
+            .variables
+            .insert("v3".to_owned(), ("other.x".to_owned(), Value::from(0)));
+        sprite
+            .variables
+            .insert("v4".to_owned(), ("other.y".to_owned(), Value::from(2)));
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(source.contains("var step: Step\n"), "{source}");
+        assert!(!source.contains("var step: Step ="), "{source}");
+        assert!(
+            source.contains("var other: Other = .{ x: 0, y: 2 }"),
+            "{source}"
+        );
         let parsed = heddle_syntax::parse(source);
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
     }

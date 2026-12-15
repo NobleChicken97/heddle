@@ -7210,7 +7210,7 @@ mod tests {
         assert!(source.contains("struct Query {"), "{source}");
         assert!(source.contains("global hero: Hero = .{"), "{source}");
         assert!(source.contains("var query: Query = .{"), "{source}");
-        assert!(source.contains("var local: Local = .{"), "{source}");
+        assert!(source.contains("var local: Local\n"), "{source}");
         assert!(source.contains("query.x += local.x"), "{source}");
         assert!(source.contains("hero.y = body.pos.x"), "{source}");
         assert!(source.contains("body.ok = false"), "{source}");
@@ -7268,6 +7268,53 @@ mod tests {
         assert!(names.contains(&"query.x".to_owned()), "{names:?}");
         assert!(names.contains(&"body.pos.x".to_owned()), "{names:?}");
         assert!(names.contains(&"local.y".to_owned()), "{names:?}");
+    }
+
+    #[test]
+    fn decompiled_default_struct_variable_rebuilds_with_integer_zero() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    when flag {\n        let step: Vec2 = .{ x: 2.0, y: 0.0 }\n        change_x(step.x)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(source.contains("var step: Step\n"), "{source}");
+
+        let analysis = analyze(&[Source {
+            path: "rt-default-struct.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+        let values = |project: &heddle_sb3::Project| {
+            let sprite = &project.targets[1];
+            ["step.x", "step.y"].map(|name| {
+                sprite
+                    .variables
+                    .values()
+                    .find(|(variable, _)| variable == name)
+                    .map(|(_, value)| value.clone())
+                    .expect(name)
+            })
+        };
+        assert_eq!(
+            values(&rebuilt.sb3().project),
+            values(&out.sb3().project),
+            "default struct leaves must keep the stored integer zero"
+        );
     }
 
     #[test]
