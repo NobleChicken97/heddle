@@ -347,7 +347,7 @@ jobs:
           grep -q "fn label(n: " dist/rt-struct-fn.hd
           grep -q " -> str {" dist/rt-struct-fn.hd
           grep -q "fn greet(name: str," dist/rt-struct-fn.hd
-          if grep -q '\$ret\|v_x_9' dist/rt-struct-fn.hd; then
+          if grep -q '\$ret\|v_x_9\|__heddle_tmp_' dist/rt-struct-fn.hd; then
             echo "struct function temporaries leaked into decompiled source"
             exit 1
           fi
@@ -360,7 +360,7 @@ jobs:
           grep -q "fn add(a: " dist/rt-struct-fns.hd
           grep -q "warp fn bump(v: " dist/rt-struct-fns.hd
           grep -q "fn wrap(v: " dist/rt-struct-fns.hd
-          if grep -q '\$ret' dist/rt-struct-fns.hd; then
+          if grep -q '\$ret\|__heddle_tmp_' dist/rt-struct-fns.hd; then
             echo "struct function return slots leaked into decompiled source"
             exit 1
           fi

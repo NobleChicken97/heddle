@@ -453,17 +453,9 @@ impl Emitter<'_> {
             self.blank();
         }
 
-        // The stage target's variables are module globals, emitted before the target
-        // block; a sprite declares its own variables in place.
-        if !self.target.is_stage {
-            let declarations = self.declaration_lines("var");
-            if !declarations.is_empty() {
-                for declaration in declarations {
-                    self.line(&declaration);
-                }
-                self.blank();
-            }
-        }
+        // Render the scripts first, so declarations can hide compiler temporaries that a
+        // fused statement consumed; then splice the sprite declarations back in front.
+        let prefix = std::mem::take(&mut self.out);
 
         let mut tops: Vec<(i64, i64, Id, String)> = self
             .target
@@ -498,6 +490,28 @@ impl Emitter<'_> {
             self.handler(id);
             self.blank();
         }
+
+        let scripts = std::mem::take(&mut self.out);
+        let mut combined = prefix;
+        // The stage target's variables are module globals, emitted before the target
+        // block; a sprite declares its own variables in place.
+        if !self.target.is_stage {
+            let declarations = self.declaration_lines("var");
+            if !declarations.is_empty() {
+                for declaration in declarations {
+                    for _ in 0..self.indent {
+                        combined.push_str("    ");
+                    }
+                    combined.push_str(&declaration);
+                    combined.push('\n');
+                }
+                if !combined.ends_with("\n\n") {
+                    combined.push('\n');
+                }
+            }
+        }
+        combined.push_str(&scripts);
+        self.out = combined;
 
         self.indent = 0;
         self.line("}");
@@ -1559,6 +1573,7 @@ impl Emitter<'_> {
                 lhs.push_str(&prefix.join("."));
             }
         }
+        self.hidden_temps.extend(temp_paths.keys().cloned());
         Some((format!("{lhs} = {call}"), cursor))
     }
 

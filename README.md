@@ -35,7 +35,8 @@ and every build is byte-for-byte reproducible.
 > `global` declarations), struct procedure parameters and returns as typed struct
 > signatures with call results rendered as one assignment or dotted field access, scalar
 > procedure parameters and returns typed `f64` / `str` / `bool` from `%b`, return-slot
-> writes, text uses and call-site literals, and
+> writes, text uses and call-site literals, compiler temporaries consumed by fused
+> statements hidden from declarations, and
 > struct-of-arrays collections
 > (a flat packed `list<Struct>` comes back as a struct, not flattened columns, including
 > one-field struct lists and `bool` fields, nested struct fields become nested struct

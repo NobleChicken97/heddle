@@ -6259,8 +6259,10 @@ mod tests {
             "an expression call must render dotted field access: {source}"
         );
         assert!(
-            !source.contains("$ret") && !source.contains("v_x_"),
-            "return slots and parameter copies must not leak: {source}"
+            !source.contains("$ret")
+                && !source.contains("v_x_")
+                && !source.contains("__heddle_tmp_"),
+            "return slots, parameter copies and compiler temporaries must not leak: {source}"
         );
 
         let parsed = parse(source);

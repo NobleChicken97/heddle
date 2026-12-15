@@ -102,6 +102,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: hide consumed `__heddle_tmp_` temporaries.** Declarations are now rendered
+  after the target's scripts, so when a fused struct call assignment consumes its
+  `__heddle_tmp_N` copies they are added to the hidden-temp set and never declared; a
+  genuinely unreconstructed loop keeps its temporaries declared (the row-scan test still
+  asserts two declared temporaries and `if __heddle_tmp_1`). The struct-function round-trip
+  test and CI grep now reject any `__heddle_tmp_` text in `struct_fn.hd`/
+  `struct_functions.hd` output; both still round-trip and VM-diff clean (40 normalised
+  steps).
 - **Decompiler: infer scalar procedure parameter and return types.** Every defined
   procedure's signature now reconstructs scalar parameter and return types as
   `f64` / `str` / `bool` instead of hardcoding non-bool scalars to `f64`: proccode `%b`
@@ -529,17 +537,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: hide leftover `__heddle_tmp_` compiler temporaries.** Codegen's
-   `temp_var` leaves target variables named `__heddle_tmp_N` that the decompiler still
-   declares as `var __heddle_tmp_N: ...` even when the statement sequence they belonged to
-   was fused (for example an assignment to a nested struct field such as
-   `f.pos = shift(...)` or a packed delete index); some other tmp assignments may still
-   render as plain statements. Hide them from declarations and either fold their pure
-   copies into the destination expression or render each live temporary as a hidden local
-   (name not matching `__heddle_tmp_`, e.g. `__heddle_val_N`, which the VM diff ignores),
-   keeping evaluation order and side effects identical. Add a check to the struct-function
-   round-trip test/fixture (and CI grep) that decompiled source contains no
-   `__heddle_tmp_` text, plus a VM diff.
+1. **Optimizer: prune dead variables only when a manifest marks them private.** Dead
+   variable elimination was reverted because "unreferenced by a block" is not "dead": a
+   test runner or external tool reads state from the trace and a declared-but-unused
+   variable can be intentional. Add a manifest opt-in (a manifest flag or per-variable
+   `private` marking in the project manifest resolved by `heddle-pkg`), thread it into
+   `heddle-opt`, and drop only target variables that are marked private and referenced by
+   no block; default behaviour must stay conservative. Prove with a unit test that an
+   unmarked unused variable survives and a private one is removed, and keep all existing
+   VM probes and decompile round trips green.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
