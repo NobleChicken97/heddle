@@ -6230,6 +6230,67 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_struct_functions_round_trip() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nstruct Flagged { pos: Vec2  ok: bool }\nsprite Cat {\n    fn make(x: f64, y: f64, ok: bool) -> Flagged {\n        .{ pos: .{ x, y }, ok }\n    }\n    fn shift(v: Vec2, d: f64) -> Vec2 {\n        .{ x: v.x + d, y: v.y }\n    }\n    fn total(v: Vec2) -> f64 {\n        v.x + v.y\n    }\n    var result: f64 = 0.0\n    when flag {\n        let f: Flagged = make(1.0, 2.0, true)\n        f.pos = shift(f.pos, 3.0)\n        result = total(f.pos) + make(4.0, 5.0, false).pos.y\n        say(result)\n        say(make(1.0, 1.0, true).pos.x)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+
+        assert!(
+            source.contains("fn make(x: f64, y: f64, ok: bool) -> "),
+            "struct parameters and return type must reconstruct: {source}"
+        );
+        assert!(
+            source.contains("fn shift(v: ") && source.contains("fn total(v: "),
+            "struct parameters must group into one typed parameter: {source}"
+        );
+        assert!(
+            source.contains("f = make(1, 2, true)"),
+            "a struct-returning call must fuse into one assignment: {source}"
+        );
+        assert!(
+            source.contains("f.pos = shift(.{ x: f.pos.x, y: f.pos.y }, 3)"),
+            "a nested struct destination must keep its field path: {source}"
+        );
+        assert!(
+            source.contains("make(4, 5, false).pos.y"),
+            "an expression call must render dotted field access: {source}"
+        );
+        assert!(
+            !source.contains("$ret") && !source.contains("v_x_"),
+            "return slots and parameter copies must not leak: {source}"
+        );
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-struct-fn.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
     fn decompiled_packed_delete_stays_packed() {
         let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var bullets: list<Vec2> = []\n    when flag {\n        add_to(bullets, .{ x: 1.0, y: 2.0 })\n        add_to(bullets, .{ x: 3.0, y: 4.0 })\n        delete_at(bullets, 0)\n    }\n}\n";
         let out = build(src);

@@ -1,0 +1,37 @@
+//! Struct procedure parameters and returns for the decompile round trip: typed struct
+//! signatures, nested fields, bool fields and field access on a call expression must
+//! survive decompile -> build and behave the same in the real VM.
+
+struct Vec2 {
+    x: f64
+    y: f64
+}
+
+struct Flagged {
+    pos: Vec2
+    ok: bool
+}
+
+sprite Cat {
+    fn make(x: f64, y: f64, ok: bool) -> Flagged {
+        .{ pos: .{ x, y }, ok }
+    }
+
+    fn shift(v: Vec2, d: f64) -> Vec2 {
+        .{ x: v.x + d, y: v.y }
+    }
+
+    fn total(v: Vec2) -> f64 {
+        v.x + v.y
+    }
+
+    var result: f64 = 0.0
+
+    when flag {
+        let f: Flagged = make(1.0, 2.0, true)
+        f.pos = shift(f.pos, 3.0)
+        result = total(f.pos) + make(4.0, 5.0, false).pos.y
+        say(result)
+        say(make(1.0, 1.0, true).pos.x)
+    }
+}

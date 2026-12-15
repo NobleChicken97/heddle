@@ -1,9 +1,8 @@
 # Session handoff
 
 > **Wrap-up 2026-12-14, 23:30 IST — read this first.**
-> - **Safe state:** `main` at `c19a3be`, working tree clean, CI run
->   [49477535282](https://github.com/NobleChicken97/heddle/actions/runs/49477535282) green (8/8).
->   255 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** `main` (run recorded below), working tree clean. 256 tests.
+>   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped today:** IR-direct emission (the emitter builds `ProjectIr` and owns ids/source
 >   map), struct lowering round 2/3 (nested structs, sprite/global/param/return structs,
 >   packed rows, one-field groups, bool columns), cost-model `bench --vm/--calibrate`, literal
@@ -65,7 +64,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 255 tests: 42 syntax, 31 hir, 71 codegen (including the 2 IR round-trip), 27 ir,
+- 256 tests: 42 syntax, 31 hir, 72 codegen (including the 2 IR round-trip), 27 ir,
   18 opt (including the cost-table doctest), 23 cli, 25 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -102,6 +101,23 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: reconstruct struct procedure parameters and returns.** Procedures with
+  struct parameters or struct returns now rebuild typed signatures from the prototype's
+  flattened argument names and `{fn}$ret.<path>` return slots. Struct parameter copies
+  (including codegen's `$N`-renamed duplicates) and return slots are hidden from
+  declarations; parameter-copy prologue blocks are dropped; return-slot writes fuse into
+  one nested `.{ ... }` literal; a struct-returning call and its `call$N` copies fuse
+  into either one assignment (`f = make(...)`, including nested destinations like
+  `f.pos = shift(...)`) or dotted field access on the call expression
+  (`make(...).pos.y`). Struct types are canonicalised and reused by structural shape so
+  the return type matches destination variables, scalar bool call arguments unquote,
+  and bool inference follows copies through temporaries (depth 8). A local struct variable
+  whose base collides with a flattened struct parameter stays flat (keeps codegen's
+  renamed variables matching), and a struct return type prefers its destination variable's
+  type so whole-struct assignments type-check. Covered by the codegen round-trip test
+  `decompiled_struct_functions_round_trip` and
+  `tests/fixtures/roundtrip/struct_fn.hd` plus `struct_functions.hd` (build -> decompile
+  -> grep -> rebuild -> VM diff, 40 steps normalised).
 - **Decompiler: reconstruct scalarised struct variables.** A sprite-level `var`, a
   `global` or a hoisted local `let` struct variable's leaf variables (`query.x`,
   `body.pos.x`, ...) now reconstruct as a `struct` definition plus a declaration with a
@@ -500,16 +516,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct struct procedure parameters and returns.** A struct
-   parameter flattens to one Scratch procedure argument per leaf (`argnames` like `a.x`,
-   `a.y`) plus per-leaf copy variables, and a struct return writes one `{fn}$ret.<path>`
-   slot per leaf; the decompiler currently emits flattened scalar parameters, drops the
-   `-> Struct` return type, leaks `{fn}$ret` leaves and `__heddle_tmp_` temporaries, and
-   writes `call_N`/`call_N.x` copies that fail to compile. Reconstruct the typed struct
-   parameter and return signatures, hide the return slots and call temporaries, and emit
-   the struct literal/call expression so a struct-parameter, struct-returning function
-   round-trips through decompile -> build -> VM diff. Keep ambiguous shapes (missing
-   leaves, mismatched arity) flat and reported.
+1. **Decompiler: infer scalar procedure parameter and return types.** Procedure
+   signatures currently take only `%b`/`%s` from the proccode: scalar bool params are
+   `bool` and every other scalar param and every scalar return is `f64`, so a function
+   like `fn label(n: Vec2) -> str { n.tag }` decompiles as `-> f64` and fails to
+   type-check after rebuild; string struct fields on parameters need the same care. Infer
+   scalar parameter and return types (`f64` / `str` / `bool`) from the return-slot
+   assignments and uses (text operations, string literals at call sites, stored text
+   variables), keep the proccode `%b` evidence authoritative, and add a codegen
+   round-trip test plus a `struct_fn` fixture case or new roundtrip fixture VM-diffed in
+   CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

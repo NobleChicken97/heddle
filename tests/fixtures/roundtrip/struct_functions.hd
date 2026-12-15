@@ -1,0 +1,53 @@
+//! Struct parameters and returns for the decompile round trip: flattened
+//! Scratch arguments and `$ret` slots must come back as typed struct signatures
+//! and struct-literal call arguments, and the rebuilt project must behave the
+//! same in the real VM.
+
+struct Vec2 {
+    x: f64
+    y: f64
+}
+
+struct Body {
+    pos: Vec2
+    tag: str
+    ok: bool
+}
+
+sprite Cat {
+    var result: f64 = 0.0
+
+    fn add(a: Vec2, b: Vec2) -> Vec2 {
+        .{ x: a.x + b.x, y: a.y + b.y }
+    }
+
+    warp fn bump(v: Vec2) {
+        v.x += 1.0
+    }
+
+    fn make(x: f64, y: f64) -> Vec2 {
+        .{ x, y }
+    }
+
+    fn wrap(v: Vec2) -> Body {
+        .{ pos: v, tag: "t", ok: v.x > 0.0 }
+    }
+
+    when flag {
+        let a: Vec2 = .{ x: 1.0, y: 2.0 }
+        let b: Vec2 = .{ x: 3.0, y: 4.0 }
+        let c: Vec2 = add(a, b)
+        result = c.x + c.y
+        bump(c)
+        result += c.x
+        result += add(a, b).y
+        let d: Body = wrap(c)
+        result += d.pos.x + d.pos.y
+        if d.ok {
+            result += 10.0
+        }
+        let e: Vec2 = make(5.0, 6.0)
+        result += e.y
+        say(result)
+    }
+}

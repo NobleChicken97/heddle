@@ -32,7 +32,9 @@ and every build is byte-for-byte reproducible.
 > each function's inferred effects (`pure / yield / mutate / volatile / spawn`). `heddle
 > decompile` turns an `.sb3` back into Heddle source, including procedures, return values,
 > scalarised struct variables (sprite, global and local, with stage variables emitted as
-> `global` declarations) and struct-of-arrays collections
+> `global` declarations), struct procedure parameters and returns as typed struct
+> signatures with call results rendered as one assignment or dotted field access, and
+> struct-of-arrays collections
 > (a flat packed `list<Struct>` comes back as a struct, not flattened columns, including
 > one-field struct lists and `bool` fields, nested struct fields become nested struct
 > declarations, a packed `contains` row scan comes back as one `contains(base, .{ ... })`

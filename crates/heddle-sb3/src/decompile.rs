@@ -22,6 +22,11 @@
 //! A complete leaf set reconstructs its `struct` definition and variable declaration
 //! (a `global` on the stage, `var` on a sprite); reads and writes become field access.
 //! Incomplete, colliding, parameter-copy or otherwise ambiguous sets stay flat.
+//!
+//! Procedures with struct parameters or returns rebuild their typed signatures from the
+//! prototype's flattened argument names and `{fn}$ret.<path>` slots; return-slot writes
+//! fuse into one struct literal and a struct-returning call plus its `call$N` copies
+//! becomes one assignment or a dotted field access on the call expression.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -116,6 +121,65 @@ struct StructVarLeaf {
     ty: &'static str,
 }
 
+/// A procedure whose parameters or return value are structs.
+#[derive(Debug, Clone)]
+struct StructFn {
+    /// Scratch procedure name, the first token of its proccode.
+    name: String,
+    /// Full Scratch proccode.
+    proccode: String,
+    /// Source parameters in declaration order.
+    params: Vec<FnParam>,
+    /// Return shape, absent for a unit procedure.
+    ret: Option<FnReturn>,
+    /// Flattened argument names in declaration order.
+    argumentnames: Vec<String>,
+}
+
+/// One source parameter of a reconstructed procedure.
+#[derive(Debug, Clone)]
+struct FnParam {
+    /// Parameter identifier.
+    name: String,
+    /// Scalar type or struct shape.
+    ty: FnParamTy,
+}
+
+/// A procedure parameter's type.
+#[derive(Debug, Clone)]
+enum FnParamTy {
+    Scalar(&'static str),
+    Struct {
+        ident: String,
+        fields: Vec<StructField>,
+        /// Leaf Scratch argument names in flatten order.
+        leaves: Vec<FnLeaf>,
+    },
+}
+
+/// A procedure's return type.
+#[derive(Debug, Clone)]
+enum FnReturn {
+    Scalar(&'static str),
+    Struct {
+        ident: String,
+        fields: Vec<StructField>,
+        /// Return-slot Scratch variable names.
+        leaves: Vec<FnLeaf>,
+    },
+}
+
+/// One flattened leaf of a struct procedure parameter or return.
+#[derive(Debug, Clone)]
+struct FnLeaf {
+    /// Scratch variable or argument name for this leaf.
+    scratch: String,
+    /// Sanitised field path from the struct root.
+    path: Vec<String>,
+    /// Leaf type, `f64`, `str` or `bool`.
+    ty: &'static str,
+}
+
 /// A lowered `contains` row scan that matches codegen's exact shape.
 #[derive(Debug, Clone)]
 struct RowScan {
@@ -164,6 +228,45 @@ pub fn decompile_project(project: &Project) -> Decompiled {
         assign_struct_var_names(&mut vars, &mut used);
         per_target_vars.push(vars);
     }
+    let mut types_by_shape: BTreeMap<String, (String, Vec<StructField>)> = BTreeMap::new();
+    let mut type_fields: BTreeMap<String, Vec<StructField>> = BTreeMap::new();
+    for group in per_target.iter().flatten() {
+        insert_shape_type(
+            &group.struct_ident,
+            &group.fields,
+            &mut types_by_shape,
+            &mut type_fields,
+        );
+    }
+    for vars in &per_target_vars {
+        for var in vars {
+            insert_shape_type(
+                &var.struct_ident,
+                &var.fields,
+                &mut types_by_shape,
+                &mut type_fields,
+            );
+        }
+    }
+    let mut per_target_fns: Vec<Vec<StructFn>> = Vec::with_capacity(project.targets.len());
+    for (target, vars) in project.targets.iter().zip(&per_target_vars) {
+        let mut fns = detect_struct_fns(target);
+        let preferred = preferred_fn_return_types(target, &fns, vars);
+        assign_struct_fn_names(
+            &mut fns,
+            &mut used,
+            &mut types_by_shape,
+            &mut type_fields,
+            &preferred,
+        );
+        per_target_fns.push(fns);
+    }
+    let per_target_copies: Vec<BTreeMap<String, String>> = project
+        .targets
+        .iter()
+        .zip(&per_target_fns)
+        .map(|(target, fns)| fn_param_copy_names(target, fns))
+        .collect();
 
     let mut source = String::new();
     {
@@ -176,7 +279,21 @@ pub fn decompile_project(project: &Project) -> Decompiled {
                 collect_struct_defs(&var.struct_ident, &var.fields, &mut ordered);
             }
         }
+        for fns in &per_target_fns {
+            for function in fns {
+                for param in &function.params {
+                    if let FnParamTy::Struct { ident, fields, .. } = &param.ty {
+                        collect_struct_defs(ident, fields, &mut ordered);
+                    }
+                }
+                if let Some(FnReturn::Struct { ident, fields, .. }) = &function.ret {
+                    collect_struct_defs(ident, fields, &mut ordered);
+                }
+            }
+        }
         ordered.sort_by(|left, right| left.0.cmp(right.0));
+        let mut seen_defs: BTreeSet<&str> = BTreeSet::new();
+        ordered.retain(|(ident, _)| seen_defs.insert(ident));
         for (ident, fields) in ordered {
             source.push_str(&format!("struct {ident} {{\n"));
             for field in fields {
@@ -196,7 +313,11 @@ pub fn decompile_project(project: &Project) -> Decompiled {
     let mut global_leaves: BTreeMap<String, String> = BTreeMap::new();
     let mut stage_names: Option<BTreeMap<String, String>> = None;
     if let Some(index) = stage_index {
-        let names = build_names(&project.targets[index], &per_target_vars[index]);
+        let mut names = build_names(&project.targets[index], &per_target_vars[index]);
+        apply_fn_names(&mut names, &per_target_fns[index]);
+        for (scratch, expression) in &per_target_copies[index] {
+            names.insert(scratch.clone(), expression.clone());
+        }
         for var in &per_target_vars[index] {
             for leaf in &var.leaves {
                 if let Some(expression) = names.get(&leaf.scratch) {
@@ -218,14 +339,19 @@ pub fn decompile_project(project: &Project) -> Decompiled {
                 .entry(scratch.clone())
                 .or_insert_with(|| expression.clone());
         }
+        apply_fn_names(&mut names, &per_target_fns[index]);
+        for (scratch, expression) in &per_target_copies[index] {
+            names.insert(scratch.clone(), expression.clone());
+        }
         name_maps.push(names);
     }
 
-    for (index, ((target, groups), struct_vars)) in project
+    for (index, (((target, groups), struct_vars), struct_fns)) in project
         .targets
         .iter()
         .zip(per_target)
         .zip(per_target_vars)
+        .zip(per_target_fns)
         .enumerate()
     {
         let row_scans = detect_row_scans(target, &groups);
@@ -242,6 +368,7 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             .iter()
             .flat_map(|var| var.leaves.iter().map(|leaf| leaf.scratch.clone()))
             .collect();
+        let hidden_vars = per_target_copies[index].keys().cloned().collect();
         let mut emitter = Emitter {
             target,
             out: String::new(),
@@ -252,11 +379,14 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             groups,
             struct_vars,
             struct_leaves,
+            struct_fns,
+            hidden_vars,
             row_scans,
             scan_starts,
             active_scans: BTreeMap::new(),
             hidden_temps,
             ret_var: None,
+            ret_struct: None,
             depth: 0,
         };
         if target.is_stage {
@@ -289,6 +419,10 @@ struct Emitter<'a> {
     struct_vars: Vec<StructVar>,
     /// Scratch variable names that are leaves of a reconstructed struct variable.
     struct_leaves: BTreeSet<String>,
+    /// Reconstructed procedures with struct parameters or returns.
+    struct_fns: Vec<StructFn>,
+    /// Scratch copies of struct parameters, hidden from variable declarations.
+    hidden_vars: BTreeSet<String>,
     /// Lowered `contains` row scans that matched codegen's shape.
     row_scans: Vec<RowScan>,
     /// Start block of each reconstructed row scan.
@@ -298,6 +432,7 @@ struct Emitter<'a> {
     /// Compiler temporaries consumed by reconstructed row scans.
     hidden_temps: BTreeSet<String>,
     ret_var: Option<String>,
+    ret_struct: Option<FnReturn>,
     depth: usize,
 }
 
@@ -389,7 +524,10 @@ impl Emitter<'_> {
         let target = self.target;
         let mut declarations = Vec::new();
         for (name, value) in target.variables.values() {
-            if hidden(name) || self.hidden_temps.contains(name) || self.struct_leaves.contains(name)
+            if hidden(name)
+                || self.hidden_temps.contains(name)
+                || self.struct_leaves.contains(name)
+                || self.hidden_vars.contains(name)
             {
                 continue;
             }
@@ -566,37 +704,94 @@ impl Emitter<'_> {
             .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
             .unwrap_or_default();
         let specs: Vec<&str> = proccode.split_whitespace().skip(1).collect();
-        let params: Vec<String> = names
+        let struct_fn = self
+            .struct_fns
             .iter()
-            .enumerate()
-            .map(|(index, param)| {
-                // Scratch arguments are untyped; the proccode records which are boolean.
-                let ty = match specs.get(index).copied() {
-                    Some("%b") => "bool",
-                    _ => "f64",
-                };
-                format!("{}: {ty}", ident(param))
-            })
-            .collect();
-
-        let ret_name = format!("{scratch_name}$ret");
-        let has_ret = self
-            .target
-            .variables
-            .values()
-            .any(|(variable, _)| variable == &ret_name);
+            .find(|function| function.proccode == proccode)
+            .cloned();
+        let (params, ret_signature, has_scalar_ret) = if let Some(function) = &struct_fn {
+            let params: Vec<String> = function
+                .params
+                .iter()
+                .map(|param| match &param.ty {
+                    FnParamTy::Scalar(ty) => format!("{}: {ty}", ident(&param.name)),
+                    FnParamTy::Struct {
+                        ident: struct_ident,
+                        ..
+                    } => format!("{}: {struct_ident}", ident(&param.name)),
+                })
+                .collect();
+            let ret_signature = match &function.ret {
+                Some(FnReturn::Scalar(ty)) => format!(" -> {ty}"),
+                Some(FnReturn::Struct { ident, .. }) => format!(" -> {ident}"),
+                None => String::new(),
+            };
+            (
+                params,
+                ret_signature,
+                matches!(function.ret, Some(FnReturn::Scalar(_))),
+            )
+        } else {
+            let params: Vec<String> = names
+                .iter()
+                .enumerate()
+                .map(|(index, param)| {
+                    // Scratch arguments are untyped; the proccode records which are boolean.
+                    let ty = match specs.get(index).copied() {
+                        Some("%b") => "bool",
+                        _ => "f64",
+                    };
+                    format!("{}: {ty}", ident(param))
+                })
+                .collect();
+            let ret_name = format!("{scratch_name}$ret");
+            let has_ret = self
+                .target
+                .variables
+                .values()
+                .any(|(variable, _)| variable == &ret_name);
+            (
+                params,
+                if has_ret {
+                    " -> f64".to_owned()
+                } else {
+                    String::new()
+                },
+                has_ret,
+            )
+        };
 
         let signature = format!(
-            "{}fn {name}({}){} {{",
+            "{}fn {name}({}){ret_signature} {{",
             if warp { "warp " } else { "" },
             params.join(", "),
-            if has_ret { " -> f64" } else { "" }
         );
         self.line(&signature);
         self.indent += 1;
-        self.ret_var = has_ret.then_some(ret_name);
-        self.body(block.next.clone(), true);
+        let ret_name = format!("{scratch_name}$ret");
+        self.ret_var = has_scalar_ret.then_some(ret_name);
+        self.ret_struct = struct_fn
+            .as_ref()
+            .and_then(|function| function.ret.clone())
+            .filter(|ret| matches!(ret, FnReturn::Struct { .. }));
+        let mut start = block.next.clone();
+        if let Some(function) = &struct_fn {
+            let param_names: BTreeSet<&str> =
+                function.argumentnames.iter().map(String::as_str).collect();
+            while let Some(next_id) = &start {
+                let Some(copy) = self.target.blocks.get(next_id) else {
+                    break;
+                };
+                if is_param_copy_block(self.target, copy, &param_names) {
+                    start = copy.next.clone();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.body(start, true);
         self.ret_var = None;
+        self.ret_struct = None;
         self.indent = self.indent.saturating_sub(1);
         self.line("}");
     }
@@ -663,6 +858,28 @@ impl Emitter<'_> {
                 }
             }
 
+            // A struct return writes every `{fn}$ret.<path>` leaf; fuse the run back into
+            // one nested `.{ ... }` literal.
+            if let Some(FnReturn::Struct { fields, leaves, .. }) = self.ret_struct.clone() {
+                if block.opcode == "data_setvariableto" {
+                    if let Some(raw) = self.field(&block, "VARIABLE") {
+                        if leaves.iter().any(|leaf| leaf.scratch == raw) {
+                            if let Some((literal, after)) =
+                                self.fused_struct_return(&fields, &leaves, &id)
+                            {
+                                if tail && after.is_none() {
+                                    self.line(&literal);
+                                } else {
+                                    self.line(&format!("return {literal}"));
+                                }
+                                cursor = after;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
             // `{fn}$ret = value` is the compiler's `return`. In tail position the value
             // is the block's tail expression instead, which is how Heddle source writes it.
             if let Some(ret) = self.ret_var.clone() {
@@ -692,6 +909,31 @@ impl Emitter<'_> {
 
             // `procedures_call` followed by `call$N = {fn}$ret` is an expression call.
             if block.opcode == "procedures_call" {
+                let call_proccode = block
+                    .mutation
+                    .as_ref()
+                    .and_then(|mutation| mutation.get("proccode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if let Some(function) = self
+                    .struct_fns
+                    .iter()
+                    .find(|function| function.proccode == call_proccode)
+                    .cloned()
+                {
+                    if let Some(FnReturn::Struct { leaves, .. }) = function.ret.clone() {
+                        if let Some((line, after)) =
+                            self.fused_struct_call(&block, cursor.clone(), &function, &leaves)
+                        {
+                            if let Some(line) = line {
+                                self.line(&line);
+                            }
+                            cursor = after;
+                            continue;
+                        }
+                    }
+                }
                 let temp = cursor
                     .as_ref()
                     .and_then(|next| self.target.blocks.get(next))
@@ -1121,7 +1363,271 @@ impl Emitter<'_> {
         self.input(block, "CONDITION")
     }
 
+    /// Fuses the `{fn}$ret.<path> = value` run a struct return lowers to.
+    fn fused_struct_return(
+        &mut self,
+        fields: &[StructField],
+        leaves: &[FnLeaf],
+        start: &Id,
+    ) -> Option<(String, Option<Id>)> {
+        let mut values: BTreeMap<Vec<String>, String> = BTreeMap::new();
+        let mut cursor = Some(start.clone());
+        while values.len() < leaves.len() {
+            let id = cursor.clone()?;
+            let block = self.target.blocks.get(&id)?.clone();
+            if block.opcode != "data_setvariableto" {
+                return None;
+            }
+            let raw = field_text(&block, "VARIABLE")?;
+            let leaf = leaves.iter().find(|leaf| leaf.scratch == raw)?;
+            if values.contains_key(&leaf.path) {
+                return None;
+            }
+            let value = if leaf.ty == "bool" {
+                block
+                    .inputs
+                    .get("VALUE")
+                    .and_then(literal_bool)
+                    .map_or_else(|| self.input(&block, "VALUE"), |flag| flag.to_string())
+            } else {
+                self.input(&block, "VALUE")
+            };
+            values.insert(leaf.path.clone(), value);
+            cursor = block.next.clone();
+        }
+        if let Some(id) = cursor.clone() {
+            if let Some(next) = self.target.blocks.get(&id) {
+                if next.opcode == "control_stop"
+                    && field_text(next, "STOP_OPTION").as_deref() == Some("this script")
+                {
+                    cursor = next.next.clone();
+                }
+            }
+        }
+        let literal = render_struct_var_literal(fields, &values, &mut Vec::new());
+        Some((literal, cursor))
+    }
+
+    /// Fuses a struct-returning call and the `call$N = {fn}$ret.<path>` copies that follow
+    /// it. Returns either a statement line (`dest = call(...)`) or registers each temporary
+    /// as `call(...).field` for an expression use.
+    fn fused_struct_call(
+        &mut self,
+        block: &Block,
+        after_call: Option<Id>,
+        function: &StructFn,
+        leaves: &[FnLeaf],
+    ) -> Option<(Option<String>, Option<Id>)> {
+        let mut call_temps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut cursor = after_call;
+        while call_temps.len() < leaves.len() {
+            let id = cursor.clone()?;
+            let next = self.target.blocks.get(&id)?.clone();
+            if next.opcode != "data_setvariableto" {
+                return None;
+            }
+            let var = field_text(&next, "VARIABLE")?;
+            if !var.starts_with("call$") {
+                return None;
+            }
+            let value_id = next.inputs.get("VALUE").and_then(block_ref_id)?;
+            let read = self.target.blocks.get(value_id)?.clone();
+            if read.opcode != "data_variable" {
+                return None;
+            }
+            let ret_name = field_text(&read, "VARIABLE")?;
+            let leaf = leaves.iter().find(|leaf| leaf.scratch == ret_name)?;
+            if call_temps.contains_key(&var) {
+                return None;
+            }
+            call_temps.insert(var, leaf.path.clone());
+            cursor = next.next.clone();
+        }
+        let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        for path in call_temps.values() {
+            if !paths.insert(path.clone()) {
+                return None;
+            }
+        }
+        if paths.len() != leaves.len() {
+            return None;
+        }
+        let call = self.call_expression_for(block, function);
+        if let Some((line, after)) =
+            self.fused_struct_call_assignment(&call_temps, &call, cursor.clone())
+        {
+            return Some((Some(line), after));
+        }
+        for (temp, path) in &call_temps {
+            self.names
+                .insert(temp.clone(), format!("{call}.{}", path.join(".")));
+        }
+        Some((None, cursor))
+    }
+
+    fn fused_struct_call_assignment(
+        &mut self,
+        call_temps: &BTreeMap<String, Vec<String>>,
+        call: &str,
+        start: Option<Id>,
+    ) -> Option<(String, Option<Id>)> {
+        let mut temp_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut cursor = start;
+        while temp_paths.len() < call_temps.len() {
+            let id = cursor.clone()?;
+            let block = self.target.blocks.get(&id)?.clone();
+            if block.opcode != "data_setvariableto" {
+                return None;
+            }
+            let var = field_text(&block, "VARIABLE")?;
+            if !var.starts_with("__heddle_tmp_") {
+                return None;
+            }
+            let value_id = block.inputs.get("VALUE").and_then(block_ref_id)?;
+            let read = self.target.blocks.get(value_id)?.clone();
+            if read.opcode != "data_variable" {
+                return None;
+            }
+            let source = field_text(&read, "VARIABLE")?;
+            let path = call_temps.get(&source)?.clone();
+            if temp_paths.contains_key(&var) {
+                return None;
+            }
+            temp_paths.insert(var, path);
+            cursor = block.next.clone();
+        }
+        let mut dest_base: Option<String> = None;
+        let mut dest_prefix: Option<Vec<String>> = None;
+        let mut dest_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        while dest_paths.len() < temp_paths.len() {
+            let id = cursor.clone()?;
+            let block = self.target.blocks.get(&id)?.clone();
+            if block.opcode != "data_setvariableto" {
+                return None;
+            }
+            let var = field_text(&block, "VARIABLE")?;
+            let value_id = block.inputs.get("VALUE").and_then(block_ref_id)?;
+            let read = self.target.blocks.get(value_id)?.clone();
+            if read.opcode != "data_variable" {
+                return None;
+            }
+            let source = field_text(&read, "VARIABLE")?;
+            let path = temp_paths.get(&source)?.clone();
+            let (base, owner_path) = self.struct_var_owner(&var)?;
+            if owner_path.len() < path.len() || !owner_path.ends_with(path.as_slice()) {
+                return None;
+            }
+            let prefix = owner_path[..owner_path.len() - path.len()].to_vec();
+            if let Some(existing) = &dest_prefix {
+                if existing != &prefix {
+                    return None;
+                }
+            } else {
+                dest_prefix = Some(prefix);
+            }
+            if let Some(existing) = &dest_base {
+                if existing != &base {
+                    return None;
+                }
+            } else {
+                dest_base = Some(base);
+            }
+            if !dest_paths.insert(path) {
+                return None;
+            }
+            cursor = block.next.clone();
+        }
+        let mut lhs = self.name(&dest_base?);
+        if let Some(prefix) = &dest_prefix {
+            if !prefix.is_empty() {
+                lhs.push('.');
+                lhs.push_str(&prefix.join("."));
+            }
+        }
+        Some((format!("{lhs} = {call}"), cursor))
+    }
+
+    fn struct_var_owner(&self, scratch: &str) -> Option<(String, Vec<String>)> {
+        self.struct_vars.iter().find_map(|var| {
+            var.leaves
+                .iter()
+                .find(|leaf| leaf.scratch == scratch)
+                .map(|leaf| (var.base.clone(), leaf.path.clone()))
+        })
+    }
+
+    fn call_expression_for(&mut self, block: &Block, function: &StructFn) -> String {
+        let name = ident(&function.name);
+        let ids: Vec<String> = block
+            .mutation
+            .as_ref()
+            .and_then(|mutation| mutation.get("argumentids"))
+            .and_then(Value::as_str)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default();
+        let mut cursor = 0;
+        let mut args = Vec::new();
+        for param in &function.params {
+            match &param.ty {
+                FnParamTy::Scalar(ty) => {
+                    let value = ids.get(cursor).map_or_else(
+                        || "0.0".to_owned(),
+                        |id| {
+                            if *ty == "bool" {
+                                block
+                                    .inputs
+                                    .get(id)
+                                    .and_then(literal_bool)
+                                    .map_or_else(|| self.input(block, id), |flag| flag.to_string())
+                            } else {
+                                self.input(block, id)
+                            }
+                        },
+                    );
+                    cursor += 1;
+                    args.push(value);
+                }
+                FnParamTy::Struct { fields, leaves, .. } => {
+                    let mut values = BTreeMap::new();
+                    for leaf in leaves {
+                        let value = ids.get(cursor).map_or_else(
+                            || "0.0".to_owned(),
+                            |id| {
+                                if leaf.ty == "bool" {
+                                    block.inputs.get(id).and_then(literal_bool).map_or_else(
+                                        || self.input(block, id),
+                                        |flag| flag.to_string(),
+                                    )
+                                } else {
+                                    self.input(block, id)
+                                }
+                            },
+                        );
+                        values.insert(leaf.path.clone(), value);
+                        cursor += 1;
+                    }
+                    args.push(render_struct_var_literal(fields, &values, &mut Vec::new()));
+                }
+            }
+        }
+        format!("{name}({})", args.join(", "))
+    }
+
     fn call_expression(&mut self, block: &Block) -> String {
+        let proccode = block
+            .mutation
+            .as_ref()
+            .and_then(|mutation| mutation.get("proccode"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(function) = self
+            .struct_fns
+            .iter()
+            .find(|function| function.proccode == proccode)
+            .cloned()
+        {
+            return self.call_expression_for(block, &function);
+        }
         let (name, args) = self.call_parts(block);
         format!("{name}({})", args.join(", "))
     }
@@ -1525,6 +2031,36 @@ fn collect_left_deep_equals<'a>(
     }
 }
 
+/// Whether a block copies a flattened struct parameter argument into its local copy.
+fn is_param_copy_block(target: &Target, block: &Block, names: &BTreeSet<&str>) -> bool {
+    if block.opcode != "data_setvariableto" {
+        return false;
+    }
+    let Some(variable) = field_text(block, "VARIABLE") else {
+        return false;
+    };
+    let Some(value_id) = block.inputs.get("VALUE").and_then(block_ref_id) else {
+        return false;
+    };
+    let Some(value) = target.blocks.get(value_id) else {
+        return false;
+    };
+    if !matches!(
+        value.opcode.as_str(),
+        "argument_reporter_string_number" | "argument_reporter_boolean"
+    ) {
+        return false;
+    }
+    let Some(argument) = field_text(value, "VALUE") else {
+        return false;
+    };
+    names.contains(argument.as_str())
+        && (variable == argument
+            || variable
+                .strip_prefix(&argument)
+                .is_some_and(|rest| rest.starts_with('$')))
+}
+
 fn block_ref_id(value: &Value) -> Option<&str> {
     let parts = value.as_array()?;
     let kind = parts.first()?.as_u64()?;
@@ -1540,6 +2076,561 @@ fn is_scan_temp(name: &str) -> bool {
     })
 }
 
+/// Procedures with struct parameters or struct returns, reconstructed from their
+/// prototype mutation and return-slot variables.
+fn detect_struct_fns(target: &Target) -> Vec<StructFn> {
+    let mut defined: BTreeSet<String> = BTreeSet::new();
+    for block in target.blocks.values() {
+        if block.opcode != "procedures_definition" {
+            continue;
+        }
+        if let Some(proto_id) = block
+            .inputs
+            .get("custom_block")
+            .and_then(Value::as_array)
+            .and_then(|parts| parts.get(1))
+            .and_then(Value::as_str)
+        {
+            defined.insert(proto_id.to_owned());
+        }
+    }
+
+    let mut fns = Vec::new();
+    for (id, block) in &target.blocks {
+        if block.opcode != "procedures_prototype" || !defined.contains(id) {
+            continue;
+        }
+        let Some(mutation) = &block.mutation else {
+            continue;
+        };
+        let proccode = mutation
+            .get("proccode")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let name = proccode.split_whitespace().next().unwrap_or("").to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let argumentnames: Vec<String> = mutation
+            .get("argumentnames")
+            .and_then(Value::as_str)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default();
+        let argumentids: Vec<String> = mutation
+            .get("argumentids")
+            .and_then(Value::as_str)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default();
+        let specs: Vec<&str> = proccode.split_whitespace().skip(1).collect();
+
+        let ret_prefix = format!("{name}$ret.");
+        let mut ret_columns: Vec<PackedColumn> = Vec::new();
+        for (variable, _) in target.variables.values() {
+            let Some(rest) = variable.strip_prefix(&ret_prefix) else {
+                continue;
+            };
+            if rest.is_empty() || rest.split('.').any(str::is_empty) {
+                continue;
+            }
+            ret_columns.push(PackedColumn {
+                scratch: variable.clone(),
+                path: rest.split('.').map(ident).collect(),
+                ty: variable_type(target, variable),
+            });
+        }
+        ret_columns.sort_by(|left, right| left.path.cmp(&right.path));
+        let mut ret_error = false;
+        let mut seen_ret: BTreeSet<Vec<String>> = BTreeSet::new();
+        for column in &ret_columns {
+            if !seen_ret.insert(column.path.clone()) {
+                ret_error = true;
+            }
+        }
+        let ret_struct = if ret_columns.is_empty() || ret_error {
+            None
+        } else {
+            struct_shape(&ret_columns).map(|fields| FnReturn::Struct {
+                ident: String::new(),
+                fields,
+                leaves: ret_columns
+                    .iter()
+                    .map(|column| FnLeaf {
+                        scratch: column.scratch.clone(),
+                        path: column.path.clone(),
+                        ty: column.ty,
+                    })
+                    .collect(),
+            })
+        };
+        let has_struct_ret = ret_struct.is_some();
+        let has_struct_param = argumentnames.iter().any(|name| name.contains('.'));
+        if !has_struct_ret && !has_struct_param {
+            continue;
+        }
+        if !ret_columns.is_empty() && !has_struct_ret {
+            continue; // return-slot leaves do not form a valid struct: leave flat
+        }
+        let has_scalar_ret = ret_struct.is_none()
+            && target
+                .variables
+                .values()
+                .any(|(variable, _)| variable == &format!("{name}$ret"));
+        let ret = if let Some(ret) = ret_struct {
+            Some(ret)
+        } else if has_scalar_ret && has_struct_param {
+            Some(FnReturn::Scalar("f64"))
+        } else {
+            None
+        };
+
+        let mut params: Vec<FnParam> = Vec::new();
+        let mut param_error = false;
+        let mut index = 0;
+        let mut param_names: BTreeSet<String> = BTreeSet::new();
+        while index < argumentnames.len() {
+            let raw = &argumentnames[index];
+            let is_bool = specs.get(index).copied() == Some("%b");
+            if let Some((base, _)) = raw.split_once('.') {
+                if !param_names.insert(base.to_owned()) {
+                    param_error = true;
+                    break;
+                }
+                let mut fields: Vec<StructField> = Vec::new();
+                let mut leaves: Vec<FnLeaf> = Vec::new();
+                let mut cursor = index;
+                while cursor < argumentnames.len() {
+                    let current = &argumentnames[cursor];
+                    let Some((base_now, leaf_now)) = current.split_once('.') else {
+                        break;
+                    };
+                    if base_now != base {
+                        break;
+                    }
+                    if leaf_now.is_empty() || leaf_now.split('.').any(str::is_empty) {
+                        param_error = true;
+                        break;
+                    }
+                    let bool_leaf = specs.get(cursor).copied() == Some("%b");
+                    let ty = fn_param_type(
+                        target,
+                        current,
+                        bool_leaf,
+                        &proccode,
+                        argumentids.get(cursor).map(String::as_str),
+                    );
+                    let path: Vec<String> = leaf_now.split('.').map(ident).collect();
+                    if insert_field(&mut fields, &path, ty).is_none() {
+                        param_error = true;
+                        break;
+                    }
+                    leaves.push(FnLeaf {
+                        scratch: current.clone(),
+                        path,
+                        ty,
+                    });
+                    cursor += 1;
+                }
+                if param_error {
+                    break;
+                }
+                params.push(FnParam {
+                    name: base.to_owned(),
+                    ty: FnParamTy::Struct {
+                        ident: String::new(),
+                        fields,
+                        leaves,
+                    },
+                });
+                index = cursor;
+            } else {
+                if !param_names.insert(raw.clone()) {
+                    param_error = true;
+                    break;
+                }
+                params.push(FnParam {
+                    name: raw.clone(),
+                    ty: FnParamTy::Scalar(if is_bool { "bool" } else { "f64" }),
+                });
+                index += 1;
+            }
+        }
+        if param_error {
+            continue;
+        }
+        fns.push(StructFn {
+            name,
+            proccode,
+            params,
+            ret,
+            argumentnames,
+        });
+    }
+    fns.sort_by(|left, right| left.name.cmp(&right.name));
+    fns
+}
+
+fn fn_param_type(
+    target: &Target,
+    name: &str,
+    is_bool: bool,
+    proccode: &str,
+    arg_id: Option<&str>,
+) -> &'static str {
+    if is_bool {
+        return "bool";
+    }
+    if variable_type(target, name) == "str" || variable_used_as_text(target, name) {
+        return "str";
+    }
+    if let Some(arg_id) = arg_id {
+        for block in target.blocks.values() {
+            if block.opcode != "procedures_call" {
+                continue;
+            }
+            if block
+                .mutation
+                .as_ref()
+                .and_then(|mutation| mutation.get("proccode"))
+                .and_then(Value::as_str)
+                != Some(proccode)
+            {
+                continue;
+            }
+            if block
+                .inputs
+                .get(arg_id)
+                .is_some_and(|value| value_is_text(target, value, 3))
+            {
+                return "str";
+            }
+        }
+    }
+    "f64"
+}
+
+fn variable_used_as_text(target: &Target, name: &str) -> bool {
+    for block in target.blocks.values() {
+        let inputs: &[&str] = match block.opcode.as_str() {
+            "operator_join" => &["STRING1", "STRING2"],
+            "operator_letter_of" | "operator_length" => &["STRING"],
+            _ => continue,
+        };
+        for input in inputs {
+            let Some(id) = block.inputs.get(*input).and_then(block_ref_id) else {
+                continue;
+            };
+            if let Some(read) = target.blocks.get(id) {
+                if read.opcode == "data_variable"
+                    && field_text(read, "VARIABLE").as_deref() == Some(name)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn assign_struct_fn_names(
+    fns: &mut [StructFn],
+    used: &mut BTreeSet<String>,
+    types_by_shape: &mut BTreeMap<String, (String, Vec<StructField>)>,
+    type_fields: &mut BTreeMap<String, Vec<StructField>>,
+    preferred_returns: &BTreeMap<String, String>,
+) {
+    for function in fns.iter_mut() {
+        let fn_prefix = pascal(&function.name);
+        for param in &mut function.params {
+            let param_name = param.name.clone();
+            if let FnParamTy::Struct { ident, fields, .. } = &mut param.ty {
+                let prefix = pascal(&param_name);
+                assign_fn_struct_type(ident, fields, &prefix, used, types_by_shape, type_fields);
+            }
+        }
+        if let Some(FnReturn::Struct { ident, fields, .. }) = &mut function.ret {
+            canonicalize_struct_fields(fields);
+            let key = struct_shape_key(fields);
+            if let Some(preferred) = preferred_returns.get(&function.proccode) {
+                if let Some(existing_fields) = type_fields.get(preferred) {
+                    if struct_shape_key(existing_fields) == key {
+                        *ident = preferred.clone();
+                        *fields = existing_fields.clone();
+                        continue;
+                    }
+                }
+            }
+            let prefix = format!("{fn_prefix}Ret");
+            assign_fn_struct_type(ident, fields, &prefix, used, types_by_shape, type_fields);
+        }
+    }
+}
+
+/// Destination struct-variable type of each struct-returning procedure's call sites,
+/// when every whole-struct destination agrees on one type.
+fn preferred_fn_return_types(
+    target: &Target,
+    fns: &[StructFn],
+    vars: &[StructVar],
+) -> BTreeMap<String, String> {
+    let mut owner: BTreeMap<String, String> = BTreeMap::new();
+    for var in vars {
+        for leaf in &var.leaves {
+            owner.insert(leaf.scratch.clone(), var.struct_ident.clone());
+        }
+    }
+    let mut preferred: BTreeMap<String, String> = BTreeMap::new();
+    for function in fns {
+        let Some(FnReturn::Struct { leaves, .. }) = &function.ret else {
+            continue;
+        };
+        for (start_id, block) in &target.blocks {
+            if block.opcode != "procedures_call" {
+                continue;
+            }
+            let proccode = block
+                .mutation
+                .as_ref()
+                .and_then(|mutation| mutation.get("proccode"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if proccode != function.proccode {
+                continue;
+            }
+            let Some(destination) = call_destination_type(target, start_id, leaves, &owner) else {
+                continue;
+            };
+            match preferred.get(&function.proccode) {
+                Some(existing) if existing != &destination => {
+                    preferred.remove(&function.proccode);
+                    break;
+                }
+                Some(_) => {}
+                None => {
+                    preferred.insert(function.proccode.clone(), destination);
+                }
+            }
+        }
+    }
+    preferred
+}
+
+/// The struct-variable type a struct-returning call writes into, if it is one whole-struct
+/// assignment (`call$N` copies, `__heddle_tmp_N` copies, then destination leaf writes).
+fn call_destination_type(
+    target: &Target,
+    call_id: &str,
+    leaves: &[FnLeaf],
+    owner: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut cursor = target.blocks.get(call_id)?.next.clone();
+    let mut call_temps: BTreeMap<String, ()> = BTreeMap::new();
+    for _ in 0..leaves.len() {
+        let id = cursor?;
+        let block = target.blocks.get(&id)?;
+        if block.opcode != "data_setvariableto" {
+            return None;
+        }
+        let var = field_text(block, "VARIABLE")?;
+        if !var.starts_with("call$") {
+            return None;
+        }
+        let value_id = block.inputs.get("VALUE").and_then(block_ref_id)?;
+        let read = target.blocks.get(value_id)?;
+        if read.opcode != "data_variable" {
+            return None;
+        }
+        let ret_name = field_text(read, "VARIABLE")?;
+        if !leaves.iter().any(|leaf| leaf.scratch == ret_name) {
+            return None;
+        }
+        call_temps.insert(var, ());
+        cursor = block.next.clone();
+    }
+    let mut temp_count = 0;
+    while temp_count < call_temps.len() {
+        let id = cursor.clone()?;
+        let block = target.blocks.get(&id)?;
+        if block.opcode != "data_setvariableto" {
+            return None;
+        }
+        let var = field_text(block, "VARIABLE")?;
+        if !var.starts_with("__heddle_tmp_") {
+            return None;
+        }
+        let value_id = block.inputs.get("VALUE").and_then(block_ref_id)?;
+        let read = target.blocks.get(value_id)?;
+        if read.opcode != "data_variable" {
+            return None;
+        }
+        let source = field_text(read, "VARIABLE")?;
+        if !call_temps.contains_key(&source) {
+            return None;
+        }
+        temp_count += 1;
+        cursor = block.next.clone();
+    }
+    let mut destination: Option<String> = None;
+    let mut dest_count = 0;
+    while dest_count < call_temps.len() {
+        let id = cursor.clone()?;
+        let block = target.blocks.get(&id)?;
+        if block.opcode != "data_setvariableto" {
+            return None;
+        }
+        let var = field_text(block, "VARIABLE")?;
+        let destination_type = owner.get(&var)?.clone();
+        match &destination {
+            Some(existing) if existing != &destination_type => return None,
+            Some(_) => {}
+            None => destination = Some(destination_type),
+        }
+        dest_count += 1;
+        cursor = block.next.clone();
+    }
+    destination
+}
+
+fn assign_fn_struct_type(
+    ident: &mut String,
+    fields: &mut Vec<StructField>,
+    prefix: &str,
+    used: &mut BTreeSet<String>,
+    types_by_shape: &mut BTreeMap<String, (String, Vec<StructField>)>,
+    type_fields: &mut BTreeMap<String, Vec<StructField>>,
+) {
+    canonicalize_struct_fields(fields);
+    let key = struct_shape_key(fields);
+    if let Some((existing_ident, existing_fields)) = types_by_shape.get(&key) {
+        *ident = existing_ident.clone();
+        *fields = existing_fields.clone();
+        return;
+    }
+    *ident = unique_struct_name(prefix, used);
+    assign_nested_var_names(fields, prefix, used);
+    insert_shape_type(ident, fields, types_by_shape, type_fields);
+}
+
+/// Records a type and its nested struct types for structural reuse by functions.
+fn insert_shape_type(
+    ident: &str,
+    fields: &[StructField],
+    types_by_shape: &mut BTreeMap<String, (String, Vec<StructField>)>,
+    type_fields: &mut BTreeMap<String, Vec<StructField>>,
+) {
+    if !ident.is_empty() {
+        type_fields.insert(ident.to_owned(), fields.to_vec());
+        types_by_shape
+            .entry(struct_shape_key(fields))
+            .or_insert_with(|| (ident.to_owned(), fields.to_vec()));
+    }
+    for field in fields {
+        if let StructTy::Struct { ident, fields } = &field.ty {
+            insert_shape_type(ident, fields, types_by_shape, type_fields);
+        }
+    }
+}
+
+/// Canonical field order for a reconstructed struct type: sorted by field name.
+fn canonicalize_struct_fields(fields: &mut [StructField]) {
+    fields.sort_by(|left, right| left.name.cmp(&right.name));
+    for field in fields.iter_mut() {
+        if let StructTy::Struct {
+            fields: children, ..
+        } = &mut field.ty
+        {
+            canonicalize_struct_fields(children);
+        }
+    }
+}
+
+/// An order-insensitive structural signature of a struct type.
+fn struct_shape_key(fields: &[StructField]) -> String {
+    let mut parts: Vec<String> = fields
+        .iter()
+        .map(|field| match &field.ty {
+            StructTy::Scalar(ty) => format!("{}:{ty}", field.name),
+            StructTy::Struct {
+                fields: children, ..
+            } => {
+                format!("{}:{{{}}}", field.name, struct_shape_key(children))
+            }
+        })
+        .collect();
+    parts.sort();
+    parts.join(",")
+}
+
+/// Actual Scratch copy-variable names for flattened struct parameters, mapped to their
+/// source field expression. Codegen renames duplicates with a `$N` suffix, so the copy is
+/// found through the argument reporter it reads from.
+fn fn_param_copy_names(target: &Target, fns: &[StructFn]) -> BTreeMap<String, String> {
+    let mut by_arg: BTreeMap<String, String> = BTreeMap::new();
+    for function in fns {
+        for param in &function.params {
+            if let FnParamTy::Struct { leaves, .. } = &param.ty {
+                let base = ident(&param.name);
+                for leaf in leaves {
+                    by_arg.insert(
+                        leaf.scratch.clone(),
+                        format!("{base}.{}", leaf.path.join(".")),
+                    );
+                }
+            }
+        }
+    }
+    let mut copies = BTreeMap::new();
+    for block in target.blocks.values() {
+        if block.opcode != "data_setvariableto" {
+            continue;
+        }
+        let Some(variable) = field_text(block, "VARIABLE") else {
+            continue;
+        };
+        let Some(value_id) = block.inputs.get("VALUE").and_then(block_ref_id) else {
+            continue;
+        };
+        let Some(value) = target.blocks.get(value_id) else {
+            continue;
+        };
+        if !matches!(
+            value.opcode.as_str(),
+            "argument_reporter_string_number" | "argument_reporter_boolean"
+        ) {
+            continue;
+        }
+        let Some(argument) = field_text(value, "VALUE") else {
+            continue;
+        };
+        let matches_variable = variable == argument
+            || variable
+                .strip_prefix(&argument)
+                .is_some_and(|rest| rest.starts_with('$'));
+        if matches_variable {
+            if let Some(expression) = by_arg.get(&argument) {
+                copies.insert(variable, expression.clone());
+            }
+        }
+    }
+    copies
+}
+
+fn apply_fn_names(names: &mut BTreeMap<String, String>, fns: &[StructFn]) {
+    for function in fns {
+        for param in &function.params {
+            if let FnParamTy::Struct { leaves, .. } = &param.ty {
+                let base = ident(&param.name);
+                for leaf in leaves {
+                    names.insert(
+                        leaf.scratch.clone(),
+                        format!("{base}.{}", leaf.path.join(".")),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Scalarised struct variables reconstructed from per-leaf Scratch variables.
 ///
 /// A group is reconstructed only when the evidence is unambiguous: every variable
@@ -1548,10 +2639,15 @@ fn is_scan_temp(name: &str) -> bool {
 /// set forms one valid struct tree. Anything else stays a set of separate variables.
 fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
     // A struct parameter's leaves are Scratch procedure arguments and the compiler's
-    // per-leaf copies. Their flattened argument names (`a.x`, `a.y`) mean the variables
-    // are not one source variable, so the copies stay separate.
+    // per-leaf copies. Those exact variables are not one source variable, so they stay
+    // out of struct-variable reconstruction; a local that happens to share the base
+    // (renamed by codegen with a `$N` suffix) still reconstructs.
+    let mut argument_names: BTreeSet<String> = BTreeSet::new();
     let mut parameter_bases: BTreeSet<String> = BTreeSet::new();
     for block in target.blocks.values() {
+        if block.opcode != "procedures_prototype" {
+            continue;
+        }
         let Some(names) = block
             .mutation
             .as_ref()
@@ -1567,6 +2663,38 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
             if let Some((base, _)) = name.split_once('.') {
                 parameter_bases.insert(base.to_owned());
             }
+            argument_names.insert(name);
+        }
+    }
+    let mut copy_vars: BTreeSet<String> = BTreeSet::new();
+    for block in target.blocks.values() {
+        if block.opcode != "data_setvariableto" {
+            continue;
+        }
+        let Some(variable) = field_text(block, "VARIABLE") else {
+            continue;
+        };
+        let Some(value_id) = block.inputs.get("VALUE").and_then(block_ref_id) else {
+            continue;
+        };
+        let Some(value) = target.blocks.get(value_id) else {
+            continue;
+        };
+        if !matches!(
+            value.opcode.as_str(),
+            "argument_reporter_string_number" | "argument_reporter_boolean"
+        ) {
+            continue;
+        }
+        let Some(argument) = field_text(value, "VALUE") else {
+            continue;
+        };
+        if variable == argument
+            || variable
+                .strip_prefix(&argument)
+                .is_some_and(|rest| rest.starts_with('$'))
+        {
+            copy_vars.insert(variable);
         }
     }
     let mut plain: BTreeSet<&str> = BTreeSet::new();
@@ -1577,7 +2705,7 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
     }
     let mut by_base: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for (name, _) in target.variables.values() {
-        if hidden(name) {
+        if hidden(name) || argument_names.contains(name) || copy_vars.contains(name) {
             continue;
         }
         let Some((base, leaf)) = name.split_once('.') else {
@@ -1586,7 +2714,11 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
         if base.is_empty() || leaf.is_empty() || base.contains('.') {
             continue;
         }
-        if hidden(base) || leaf.split('.').any(str::is_empty) {
+        if hidden(base) {
+            continue;
+        }
+        let leaf = strip_copy_suffix(leaf);
+        if leaf.split('.').any(str::is_empty) {
             continue;
         }
         by_base
@@ -1601,7 +2733,7 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
             continue; // a scalar variable already owns the base name: ambiguous
         }
         if parameter_bases.contains(&base) {
-            continue; // flattened struct parameter arguments, not one variable
+            continue; // shares a base with a flattened struct parameter: ambiguous
         }
         let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
         let mut parsed = Vec::with_capacity(columns.len());
@@ -1645,7 +2777,7 @@ fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
 
 /// The declared type of a Scratch variable, inferred from assignments and initial value.
 fn variable_type(target: &Target, name: &str) -> &'static str {
-    if variable_is_boolean(target, name, 4) {
+    if variable_is_boolean(target, name, 8) {
         return "bool";
     }
     let value = target
@@ -1718,7 +2850,7 @@ fn collect_bool_vars(target: &Target) -> BTreeSet<String> {
     }
     candidates
         .into_iter()
-        .filter(|name| !hidden(name) && variable_is_boolean(target, name, 4))
+        .filter(|name| !hidden(name) && variable_is_boolean(target, name, 8))
         .collect()
 }
 
@@ -2543,8 +3675,19 @@ fn list_is_text(target: &Target, name: &str) -> bool {
     })
 }
 
+/// Drops a codegen `$N` uniqueness suffix from a duplicated struct leaf name.
+fn strip_copy_suffix(text: &str) -> &str {
+    if let Some((head, tail)) = text.rsplit_once('$') {
+        if !tail.is_empty() && tail.chars().all(|character| character.is_ascii_digit()) {
+            return head;
+        }
+    }
+    text
+}
+
 fn hidden(name: &str) -> bool {
-    name.ends_with("$ret") || name.starts_with("call$")
+    let base = name.split('.').next().unwrap_or(name);
+    base.ends_with("$ret") || base.starts_with("call$")
 }
 
 /// A Scratch name as a Heddle identifier.
