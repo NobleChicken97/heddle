@@ -1,13 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `3113093`, working tree clean, CI run
->   [49509639153](https://github.com/NobleChicken97/heddle/actions/runs/49509639153) green
->   (8/8); 280 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `heddle check` rejects calls to unknown builtin names;
->   `self`, `pos`, `costume`, `keys` and `axis` were removed from `BUILTINS` (no Scratch
->   block), and the lowered math intrinsics stay accepted. Next slice lowers
->   `wait_until(condition)` to `control_wait_until` and decompiles it.
+> - **Safe state:** code state `5617d40`, working tree clean, CI run
+>   [49511191923](https://github.com/NobleChicken97/heddle/actions/runs/49511191923) green
+>   (8/8); 282 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `wait_until(condition)` lowers to `control_wait_until`,
+>   yields and mutates in HIR, decompiles back to itself, and the round-trip fixture proves
+>   in the real VM that Cat waits until Driver sets `ready` on the next frame. Next slice
+>   makes `std/math.hd` and `std/vec2.hd` buildable through `intrinsic::`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -93,7 +93,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49509639153](https://github.com/NobleChicken97/heddle/actions/runs/49509639153)
+- Latest green run: [49511191923](https://github.com/NobleChicken97/heddle/actions/runs/49511191923)
+  on `5617d40` (`wait_until` -> `control_wait_until`): 8/8, including MSRV 1.85, macOS,
+  Windows and the real-VM e2e job.
+- Earlier green run: [49509639153](https://github.com/NobleChicken97/heddle/actions/runs/49509639153)
   on `3113093` (unknown builtin names rejected by `check`): 8/8, including MSRV 1.85,
   macOS, Windows and the real-VM e2e job.
 - Earlier green run: [49504517107](https://github.com/NobleChicken97/heddle/actions/runs/49504517107)
