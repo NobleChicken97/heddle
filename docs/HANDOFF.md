@@ -1,9 +1,9 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `64941fa`, working tree clean, CI run
->   [49568372504](https://github.com/NobleChicken97/heddle/actions/runs/49568372504) green
->   (gate + build/determinism/real VM); 315 tests. Quick check: `cargo test --workspace`; the
+> - **Safe state:** code state `89eb1b0`, working tree clean, CI run
+>   [49569833682](https://github.com/NobleChicken97/heddle/actions/runs/49569833682) green
+>   (gate + build/determinism/real VM); 316 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** decompile declares a scalar variable whose stored value is
 >   the integer zero without an initialiser, so `hello`, `compare` and `optimize` keep their
@@ -102,10 +102,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49568372504](https://github.com/NobleChicken97/heddle/actions/runs/49568372504)
-  on `64941fa` (all-default struct variable initialiser omission): `gate` and `build,
+- Latest green run: [49569833682](https://github.com/NobleChicken97/heddle/actions/runs/49569833682)
+  on `89eb1b0` (default scalar variable initialiser omission): `gate` and `build,
   determinism, real VM` passed; weekly portability/macOS skipped as scheduled. The docs-only
-  commits `c22135f` and `7e4d34e` had no CI run because docs-only pushes are skipped.
+  commits `c22135f`, `7e4d34e` and `15552b5` had no CI run because docs-only pushes are skipped.
+- Earlier green run: [49568372504](https://github.com/NobleChicken97/heddle/actions/runs/49568372504)
+  on `64941fa` (all-default struct variable initialiser omission): `gate` and `build,
+  determinism, real VM` passed; weekly portability/macOS skipped as scheduled.
 - Earlier green run: [49566333908](https://github.com/NobleChicken97/heddle/actions/runs/49566333908)
   on `b91a158` (negated raw comparison decompile): `gate` and `build, determinism, real VM`
   passed; weekly portability/macOS skipped as scheduled.
