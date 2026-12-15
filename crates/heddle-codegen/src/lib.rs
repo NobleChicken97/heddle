@@ -513,6 +513,34 @@ impl Shape {
     }
 }
 
+fn shape_from_packed(fields: &[PackedField]) -> Shape {
+    fn build(fields: &[PackedField], prefix: &[String]) -> Shape {
+        let mut names: Vec<&str> = fields
+            .iter()
+            .filter_map(|field| field.path.get(prefix.len()).map(String::as_str))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut out = Vec::new();
+        for name in names {
+            let leaf = fields.iter().find(|field| {
+                field.path.len() == prefix.len() + 1 && field.path[prefix.len()] == name
+            });
+            let shape = match leaf {
+                Some(field) => Shape::Scalar(field.ty),
+                None => {
+                    let mut next = prefix.to_vec();
+                    next.push(name.to_owned());
+                    build(fields, &next)
+                }
+            };
+            out.push((name.to_owned(), shape));
+        }
+        Shape::Struct(out)
+    }
+    build(fields, &[])
+}
+
 fn collect_shape_leaves(
     shape: &Shape,
     path: &mut Vec<String>,
@@ -2817,17 +2845,18 @@ impl Compiler<'_> {
             self.report(file, expr, "`for` needs a loop variable");
             return;
         };
-        let Some(range) = expr
+        let Some(iterable) = expr
             .children()
-            .find(|child| child.kind() == SyntaxKind::BinaryExpr)
+            .find(|child| !matches!(child.kind(), SyntaxKind::Block | SyntaxKind::TypeRef))
         else {
-            self.report(
-                file,
-                expr,
-                "`for` over anything but a range is not lowered yet",
-            );
+            self.report(file, expr, "`for` needs a range or a list to iterate");
             return;
         };
+        if iterable.kind() != SyntaxKind::BinaryExpr {
+            self.emit_for_list(file, expr, &var_name, &iterable, chain);
+            return;
+        }
+        let range = iterable;
         if direct_token(&range, SyntaxKind::DotDot).is_none() {
             self.report(file, expr, "`for` needs a range like `0..10`");
             return;
@@ -2892,6 +2921,127 @@ impl Compiler<'_> {
             }
             self.set_input(&repeat_id, "SUBSTACK", as_block(first.clone()));
         }
+    }
+
+    /// Lowers `for name in list`: count the list length, read each element at a
+    /// zero-based temporary index, and bind the loop variable in a loop-local scope.
+    fn emit_for_list(
+        &mut self,
+        file: usize,
+        expr: &SyntaxNode,
+        var_name: &str,
+        iterable: &SyntaxNode,
+        chain: &mut Chain,
+    ) {
+        let Some(list) = self.list_ref(iterable) else {
+            self.report(
+                file,
+                iterable,
+                "`for` over anything but a range or a list variable is not lowered yet",
+            );
+            return;
+        };
+
+        let index = self.temp_var(ValTy::Num);
+        let mut set_index = Block::new("data_setvariableto");
+        set_index
+            .fields
+            .insert("VARIABLE".to_owned(), bound_field(&index.name, &index.id));
+        set_index.inputs.insert("VALUE".to_owned(), num_input(0.0));
+        self.push(chain, set_index);
+
+        let (length_name, length_id) = {
+            let (name, id) = list.primary();
+            (name.to_owned(), id.clone())
+        };
+        let mut length = Block::new("data_lengthoflist");
+        length
+            .fields
+            .insert("LIST".to_owned(), bound_field(&length_name, &length_id));
+        let length_id = self.push_block(length);
+
+        let mut repeat = Block::new("control_repeat");
+        repeat
+            .inputs
+            .insert("TIMES".to_owned(), ValTy::Num.wrap(&length_id));
+        let repeat_id = self.push(chain, repeat);
+
+        self.scopes.push(BTreeMap::new());
+        let mut body_chain = Chain::default();
+
+        if let Some(fields) = list.packed.clone() {
+            let shape = shape_from_packed(&fields);
+            let binding = self.allocate_struct_binding(var_name, &shape);
+            for field in &fields {
+                let Some(var) = binding_var_at(&binding, &field.path) else {
+                    continue;
+                };
+                let index_input = self.index_value_input(&index);
+                let item_id = self.item_block(&field.name, &field.id, index_input);
+                let mut set = Block::new("data_setvariableto");
+                set.fields
+                    .insert("VARIABLE".to_owned(), bound_field(&var.name, &var.id));
+                set.inputs
+                    .insert("VALUE".to_owned(), field.ty.wrap(&item_id));
+                self.push(&mut body_chain, set);
+            }
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(var_name.to_owned(), binding);
+            }
+        } else {
+            let info = self.allocate_var(var_name, list.elem);
+            let index_input = self.index_value_input(&index);
+            let item_id = self.item_block(&list.name, &list.id, index_input);
+            let mut set = Block::new("data_setvariableto");
+            set.fields
+                .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
+            set.inputs
+                .insert("VALUE".to_owned(), list.elem.wrap(&item_id));
+            self.push(&mut body_chain, set);
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(var_name.to_owned(), Binding::Var(info));
+            }
+        }
+
+        if let Some(body) = expr
+            .children()
+            .find(|child| child.kind() == SyntaxKind::Block)
+        {
+            self.emit_statements(file, &body, &mut body_chain, None);
+        }
+
+        let mut step = Block::new("data_changevariableby");
+        step.fields
+            .insert("VARIABLE".to_owned(), bound_field(&index.name, &index.id));
+        step.inputs.insert("VALUE".to_owned(), num_input(1.0));
+        self.push(&mut body_chain, step);
+        self.scopes.pop();
+
+        if let Some(first) = body_chain.first.clone() {
+            if let Some(target) = self.targets.get_mut(self.active) {
+                if let Some(block) = target.blocks.get_mut(&first) {
+                    block.parent = Some(repeat_id.clone());
+                }
+            }
+            self.set_input(&repeat_id, "SUBSTACK", as_block(first));
+        }
+    }
+
+    fn index_value_input(&mut self, index: &VarInfo) -> ValueRef {
+        let read_id = self.variable_block(index);
+        self.index_input(Lowered {
+            input: ValTy::Num.wrap(&read_id),
+            ty: ValTy::Num,
+        })
+    }
+
+    fn item_block(&mut self, name: &str, id: &Id, index: ValueRef) -> Id {
+        let mut block = Block::new("data_itemoflist");
+        block
+            .fields
+            .insert("LIST".to_owned(), bound_field(name, id));
+        block.inputs.insert("INDEX".to_owned(), index);
+        self.push_block(block)
     }
 
     fn loop_variable(&mut self, name: &str) -> VarInfo {
@@ -5061,6 +5211,12 @@ impl Compiler<'_> {
             return num_input(value + 1.0);
         }
         let lowered = self.lower_value(file, index);
+        self.index_input(lowered)
+    }
+
+    /// The one zero-based-to-one-based conversion at the Scratch boundary, for a lowered
+    /// index value.
+    fn index_input(&mut self, lowered: Lowered) -> ValueRef {
         let mut block = Block::new("operator_add");
         block.inputs.insert("NUM1".to_owned(), lowered.input);
         block.inputs.insert("NUM2".to_owned(), num_input(1.0));
@@ -8251,5 +8407,72 @@ sprite Dog {
         let parses: Vec<_> = sources.iter().map(|(_, text)| parse(text)).collect();
         let out = compile_with(&analysis.project, &parses, Options::default());
         assert!(out.ok(), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn lowers_for_over_a_scalar_list() {
+        let out = build(
+            "sprite Cat {\n    var xs: list<f64> = []\n    var total: f64 = 0.0\n    when flag {\n        for x in xs {\n            total += x\n        }\n    }\n}\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "control_repeat"),
+            "list iteration repeats once per element"
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "data_lengthoflist"),
+            "iteration count is the list length"
+        );
+        assert!(
+            blocks
+                .values()
+                .any(|block| block.opcode == "data_itemoflist"),
+            "each element is read by index"
+        );
+    }
+
+    #[test]
+    fn lowers_for_over_a_packed_struct_list() {
+        let out = build(
+            "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var pts: list<Vec2> = []\n    var total: f64 = 0.0\n    when flag {\n        add_to(pts, .{ x: 1.0, y: 2.0 })\n        for p in pts {\n            total += p.x + p.y\n        }\n    }\n}\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let reads = blocks
+            .values()
+            .filter(|block| block.opcode == "data_itemoflist")
+            .count();
+        assert!(reads >= 2, "both columns are copied each iteration");
+        let sets = blocks
+            .values()
+            .filter(|block| block.opcode == "data_setvariableto")
+            .filter(|block| {
+                block
+                    .fields
+                    .get("VARIABLE")
+                    .and_then(|value| value.get(0))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| name == "p.x" || name == "p.y")
+            })
+            .count();
+        assert_eq!(sets, 2, "the loop variable's leaves are assigned each row");
+    }
+
+    #[test]
+    fn rejects_for_over_a_non_list_value() {
+        let out = build("sprite Cat { when flag { for x in 5.0 { say(x) } } }");
+        assert!(!out.ok(), "a number is not iterable");
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("`for` over")),
+            "{:?}",
+            out.diagnostics
+        );
     }
 }

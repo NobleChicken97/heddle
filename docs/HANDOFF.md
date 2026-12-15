@@ -30,8 +30,8 @@ and what to do next. Keep it short enough to read first and specific enough to a
   progress. M3 covers handlers, procedures, `let` locals, recursive struct scalarisation
   (sprite variables, nested fields, parameters and returns),
   struct-of-arrays lists, zero-based list indexing, string joins/letter access,
-  value-returning functions, value-position `if` expressions, `for` ranges,
-  sensing/motion reporters, and source maps.
+  value-returning functions, value-position `if` expressions, `for` ranges and list
+  iteration, sensing/motion reporters, and source maps.
 - MIR is the build path: `heddle-ir` reads and writes a whole `project.json` as an
   id-addressed block graph with typed inputs, fields and script roots (ADR-0006). The
   emitter constructs those blocks directly, so a build runs `ProjectIr -> passes -> Sb3`
@@ -66,7 +66,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 293 tests: 42 syntax, 34 hir, 87 codegen (85 unit plus the 2 IR round-trip), 27 ir,
+- 296 tests: 42 syntax, 34 hir, 90 codegen (88 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -152,6 +152,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Codegen: `for` over a list.** `for x in xs` now lowers with a zero-based temporary
+  index, a list-length repeat count and fresh `item of list` reads each iteration; a packed
+  struct list binds the loop variable as a loop-local struct and copies every leaf column
+  each row. Each list read creates its own `index + 1` reporter (sharing one reporter block
+  across two inputs left the VM with a stale column), and a non-list iterable reports a
+  span. Codegen tests cover scalar, packed and rejected iterables, and `use_std.hd` now
+  VM-checks both loops in CI (296 tests).
 - **Codegen: `if` expressions in value position.** A value-position `if` now lowers to
   `control_if_else` blocks whose branches store into a shared temporary, and the expression
   reads that temporary through `pending` so it chains before its consumer. An `else if` chain
@@ -725,12 +732,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Codegen: lower `for` over a list.** `for x in xs` type-checks (HIR takes the element
-   type from `list<T>` and declares `x` in the loop scope), but `emit_for` only accepts a
-   range, so anything else reports `` `for` over anything but a range is not lowered yet ``.
-   Lower list iteration with an index temporary and an `item of list` read per iteration
-   (for a packed struct list, copy each leaf column into the loop variable's struct fields),
-   add codegen tests, and VM-verify a fixture.
+1. **Codegen: custom-block name collisions across modules.** `Compiler::fns` is keyed by
+   bare function name and `imported_functions` skips a function whose name is already in
+   `taken`, while `register_fn` emits the bare name as the Scratch proccode. Two modules
+   that each declare `fn helper` therefore collide: a call can bind to the wrong body and
+   both procedures share one proccode. Resolve calls by module identity or qualify the
+   proccode/name (and the return slot) per module, report a real collision with a span if
+   one is unsupported, add a multi-module codegen test, and VM-verify a fixture.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -774,7 +782,6 @@ it if asynchronous tests become supported.
   one `contains` call.
 - Module-level functions are copied into every sprite.
 - No LSP, no package manager, no MCP.
-- Codegen: `for` over a list is not lowered; `for` accepts only a range.
 - Custom-block name collisions across modules are not handled.
 
 ## Environment traps (also in AGENTS.md)

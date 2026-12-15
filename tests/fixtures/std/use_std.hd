@@ -10,6 +10,7 @@ sprite Cat {
     var product: f64 = 0.0
     var picked: f64 = 0.0
     var unit: f64 = 0.0
+    var looped: f64 = 0.0
 
     when flag {
         let v: Vec2 = new(3.0, 4.0)
@@ -20,5 +21,15 @@ sprite Cat {
         let w: Vec2 = normalized(new(0.0, 5.0))
         let z: Vec2 = normalized(new(0.0, 0.0))
         unit = w.y + z.x
+        let xs: list < f64 > = [1.0, 2.0, 3.0]
+        let pts: list < Vec2 > = []
+        add_to(pts, .{ x: 1.0, y: 2.0 })
+        add_to(pts, .{ x: 3.0, y: 4.0 })
+        for x in xs {
+            looped += x
+        }
+        for p in pts {
+            looped += p.x + p.y
+        }
     }
 }

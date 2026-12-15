@@ -26,7 +26,8 @@ and every build is byte-for-byte reproducible.
 > row equality across every field), lists
 > with zero-based indexing, string joins and letter access, value-returning functions,
 > value-position `if` expressions (including `else if` chains and struct-valued branches,
-> so `std/math.hd` and `std/vec2.hd` helpers build),
+> so `std/math.hd` and `std/vec2.hd` helpers build), `for` iteration over a list
+> (`for x in xs`, binding packed struct rows column by column),
 > motion/sensing/looks reporters including `size()` (lowered to `looks_size`) and
 > `mouse()` (lowered to `sensing_mousedown`), sound playback through `play_sound`
 > and blocking `play_sound_and_wait` (lowered to `sound_play` /
