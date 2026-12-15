@@ -71,6 +71,28 @@ sprite Cat {
             .{ lo: 3.0, hi: 4.0 }
         })
         r = r + widen(n)
+        r = r + if n < 0.0 {
+            r = r + 1.0;
+            -n
+        } else {
+            n
+        }
+        let bounded: f64 = if r > 20.0 {
+            r = r - 1.0
+            r
+        } else if r > 10.0 {
+            2.0
+        } else {
+            0.0
+        }
+        r = r + bounded
+        region = if n < 0.0 {
+            n = n + 1.0
+            .{ lo: n, hi: 0.0 }
+        } else {
+            .{ lo: 0.0, hi: n }
+        }
+        r = r + region.hi - region.lo
         say(s)
     }
 }

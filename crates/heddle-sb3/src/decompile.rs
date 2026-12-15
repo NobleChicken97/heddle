@@ -63,6 +63,16 @@ impl PackedColumn {
     }
 }
 
+/// The literal shape and column temporaries needed to render a packed value-`if` branch.
+struct PackedIfCtx<'a> {
+    /// Fields of the struct literal.
+    fields: &'a [StructField],
+    /// Columns of the collection, in declaration order.
+    columns: &'a [PackedColumn],
+    /// Temporaries that carry the literal's values, in column order.
+    raws: &'a [String],
+}
+
 /// A field of a reconstructed struct, scalar or a nested struct.
 #[derive(Debug, Clone)]
 struct StructField {
@@ -200,6 +210,15 @@ struct ValueIf {
 enum ValueIfBranch {
     /// Expressions stored into the shared temporaries, in store order.
     Store(Vec<(String, Value)>),
+    /// Ordinary statements followed by the shared temporary stores that tail the branch.
+    Block {
+        /// First block of the branch's leading statements.
+        start: Id,
+        /// First block of the trailing stores into the shared temporaries.
+        tail: Id,
+        /// Tail expressions stored into the shared temporaries, in store order.
+        stores: Vec<(String, Value)>,
+    },
     /// Conditional with an `else`; a nested `If` here is an `else if` arm.
     If {
         /// Condition input value.
@@ -998,7 +1017,8 @@ impl Emitter<'_> {
             {
                 if value_if.temps.len() == 1 {
                     let temp = value_if.temps[0].clone();
-                    let expression = self.render_value_if_branch(&value_if.branch, &temp);
+                    let level = self.indent;
+                    let expression = self.render_value_if_branch(&value_if.branch, &temp, level);
                     self.inline_values.insert(temp.clone(), expression);
                     self.hidden_temps.insert(temp);
                     cursor = value_if.after.clone();
@@ -1014,10 +1034,12 @@ impl Emitter<'_> {
                     let fields = self.struct_vars[assign.var_index].fields.clone();
                     let base = self.struct_vars[assign.var_index].base.clone();
                     let base = self.name(&base);
+                    let level = self.indent;
                     let expression = self.render_struct_value_if_branch(
                         &value_if.branch,
                         &fields,
                         &assign.entries,
+                        level,
                     );
                     self.line(&format!("{base} = {expression}"));
                     cursor = assign.after;
@@ -1941,36 +1963,156 @@ impl Emitter<'_> {
         })
     }
 
-    /// Renders a matched value-position `if` branch tree as one inline expression.
-    fn render_value_if_branch(&mut self, branch: &ValueIfBranch, temp: &str) -> String {
+    /// Renders a matched value-position `if` branch tree as one expression. A tree with
+    /// only plain stores and `else if` arms stays on one line; once a branch runs
+    /// statements before its tail, the expression becomes a block indented at `level`.
+    fn render_value_if_branch(
+        &mut self,
+        branch: &ValueIfBranch,
+        temp: &str,
+        level: usize,
+    ) -> String {
+        if !branch_has_block(branch) {
+            return self.render_value_if_inline(branch, temp);
+        }
         match branch {
-            ValueIfBranch::Store(stores) => {
-                let value = stores
-                    .iter()
-                    .find(|(name, _)| name == temp)
-                    .map_or(&Value::Null, |(_, value)| value);
-                if self.bool_vars.contains(temp) {
-                    literal_bool(value).map_or_else(|| self.value(value), |flag| flag.to_string())
-                } else {
-                    self.value(value)
-                }
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => self.render_value_if_multiline(condition, then_branch, else_branch, temp, level),
+            ValueIfBranch::Store(stores) => self.render_store_value(stores, temp),
+            ValueIfBranch::Block {
+                start,
+                tail,
+                stores,
+            } => {
+                let mut body = self.capture_branch_statements(start, tail, level);
+                let tail_value = self.render_store_value(stores, temp);
+                terminate_branch_statements(&mut body, &tail_value);
+                body.push_str(&pad(level));
+                body.push_str(&tail_value);
+                body
             }
+        }
+    }
+
+    /// Renders a value-position `if` branch with no statement blocks on one line.
+    fn render_value_if_inline(&mut self, branch: &ValueIfBranch, temp: &str) -> String {
+        match branch {
+            ValueIfBranch::Store(stores) => self.render_store_value(stores, temp),
+            ValueIfBranch::Block { stores, .. } => self.render_store_value(stores, temp),
             ValueIfBranch::If {
                 condition,
                 then_branch,
                 else_branch,
             } => {
                 let condition = self.value(condition);
-                let then_branch = self.render_value_if_branch(then_branch, temp);
+                let then_branch = self.render_value_if_inline(then_branch, temp);
                 if matches!(else_branch.as_ref(), ValueIfBranch::If { .. }) {
-                    let else_branch = self.render_value_if_branch(else_branch, temp);
+                    let else_branch = self.render_value_if_inline(else_branch, temp);
                     format!("if {condition} {{ {then_branch} }} else {else_branch}")
                 } else {
-                    let else_branch = self.render_value_if_branch(else_branch, temp);
+                    let else_branch = self.render_value_if_inline(else_branch, temp);
                     format!("if {condition} {{ {then_branch} }} else {{ {else_branch} }}")
                 }
             }
         }
+    }
+
+    /// The single expression stored into one shared temporary by a plain branch.
+    fn render_store_value(&mut self, stores: &[(String, Value)], temp: &str) -> String {
+        let value = stores
+            .iter()
+            .find(|(name, _)| name == temp)
+            .map_or(&Value::Null, |(_, value)| value);
+        if self.bool_vars.contains(temp) {
+            literal_bool(value).map_or_else(|| self.value(value), |flag| flag.to_string())
+        } else {
+            self.value(value)
+        }
+    }
+
+    /// Renders a value-position `if` with statement blocks over multiple lines.
+    fn render_value_if_multiline(
+        &mut self,
+        condition: &Value,
+        then_branch: &ValueIfBranch,
+        else_branch: &ValueIfBranch,
+        temp: &str,
+        level: usize,
+    ) -> String {
+        let condition = self.value(condition);
+        let then_body = self.render_value_if_body(then_branch, temp, level + 1);
+        let mut rendered = format!("if {condition} {{\n{then_body}\n{}}}", pad(level));
+        match else_branch {
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let nested = self.render_value_if_multiline(
+                    condition,
+                    then_branch,
+                    else_branch,
+                    temp,
+                    level,
+                );
+                rendered.push_str(" else ");
+                rendered.push_str(&nested);
+            }
+            _ => {
+                let else_body = self.render_value_if_body(else_branch, temp, level + 1);
+                rendered.push_str(&format!(" else {{\n{else_body}\n{}}}", pad(level)));
+            }
+        }
+        rendered
+    }
+
+    /// Renders one branch as the indented body lines of a block at `level`.
+    fn render_value_if_body(&mut self, branch: &ValueIfBranch, temp: &str, level: usize) -> String {
+        match branch {
+            ValueIfBranch::Store(stores) => {
+                let value = self.render_store_value(stores, temp);
+                format!("{}{value}", pad(level))
+            }
+            ValueIfBranch::Block {
+                start,
+                tail,
+                stores,
+            } => {
+                let mut body = self.capture_branch_statements(start, tail, level);
+                let tail_value = self.render_store_value(stores, temp);
+                terminate_branch_statements(&mut body, &tail_value);
+                body.push_str(&pad(level));
+                body.push_str(&tail_value);
+                body
+            }
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let rendered = if branch_has_block(branch) {
+                    self.render_value_if_multiline(condition, then_branch, else_branch, temp, level)
+                } else {
+                    self.render_value_if_inline(branch, temp)
+                };
+                format!("{}{rendered}", pad(level))
+            }
+        }
+    }
+
+    /// Renders the leading statements of a branch into their own buffer at `level`.
+    fn capture_branch_statements(&mut self, start: &str, tail: &str, level: usize) -> String {
+        let saved_out = std::mem::take(&mut self.out);
+        let saved_indent = self.indent;
+        self.indent = level;
+        self.depth += 1;
+        self.body_until(Some(start.to_owned()), false, Some(tail));
+        self.depth -= 1;
+        self.indent = saved_indent;
+        std::mem::replace(&mut self.out, saved_out)
     }
 
     /// Matches the copy-then-field-store sequence a struct-valued `if` becomes when it is
@@ -2172,27 +2314,49 @@ impl Emitter<'_> {
         branch: &ValueIfBranch,
         fields: &[StructField],
         entries: &[(Vec<String>, &'static str, String)],
+        level: usize,
+    ) -> String {
+        if !branch_has_block(branch) {
+            return self.render_struct_value_if_inline(branch, fields, entries);
+        }
+        match branch {
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => self.render_struct_value_if_multiline(
+                condition,
+                then_branch,
+                else_branch,
+                fields,
+                entries,
+                level,
+            ),
+            ValueIfBranch::Store(stores) => self.render_struct_store(stores, fields, entries),
+            ValueIfBranch::Block {
+                start,
+                tail,
+                stores,
+            } => {
+                let mut body = self.capture_branch_statements(start, tail, level);
+                let literal = self.render_struct_store(stores, fields, entries);
+                terminate_branch_statements(&mut body, &literal);
+                body.push_str(&pad(level));
+                body.push_str(&literal);
+                body
+            }
+        }
+    }
+
+    fn render_struct_value_if_inline(
+        &mut self,
+        branch: &ValueIfBranch,
+        fields: &[StructField],
+        entries: &[(Vec<String>, &'static str, String)],
     ) -> String {
         match branch {
-            ValueIfBranch::Store(stores) => {
-                let by_temp: BTreeMap<&str, &Value> = stores
-                    .iter()
-                    .map(|(temp, value)| (temp.as_str(), value))
-                    .collect();
-                let mut values = BTreeMap::new();
-                for (path, ty, temp) in entries {
-                    let Some(value) = by_temp.get(temp.as_str()) else {
-                        continue;
-                    };
-                    let rendered = if *ty == "bool" {
-                        literal_bool(value)
-                            .map_or_else(|| self.value(value), |flag| flag.to_string())
-                    } else {
-                        self.value(value)
-                    };
-                    values.insert(path.clone(), rendered);
-                }
-                render_struct_var_literal(fields, &values, &mut Vec::new())
+            ValueIfBranch::Store(stores) | ValueIfBranch::Block { stores, .. } => {
+                self.render_struct_store(stores, fields, entries)
             }
             ValueIfBranch::If {
                 condition,
@@ -2200,9 +2364,9 @@ impl Emitter<'_> {
                 else_branch,
             } => {
                 let condition = self.value(condition);
-                let then_branch = self.render_struct_value_if_branch(then_branch, fields, entries);
+                let then_branch = self.render_struct_value_if_inline(then_branch, fields, entries);
                 let is_chain = matches!(else_branch.as_ref(), ValueIfBranch::If { .. });
-                let else_branch = self.render_struct_value_if_branch(else_branch, fields, entries);
+                let else_branch = self.render_struct_value_if_inline(else_branch, fields, entries);
                 if is_chain {
                     format!("if {condition} {{ {then_branch} }} else {else_branch}")
                 } else {
@@ -2212,35 +2376,160 @@ impl Emitter<'_> {
         }
     }
 
-    fn render_packed_value_if_branch(
+    fn render_struct_store(
+        &mut self,
+        stores: &[(String, Value)],
+        fields: &[StructField],
+        entries: &[(Vec<String>, &'static str, String)],
+    ) -> String {
+        let by_temp: BTreeMap<&str, &Value> = stores
+            .iter()
+            .map(|(temp, value)| (temp.as_str(), value))
+            .collect();
+        let mut values = BTreeMap::new();
+        for (path, ty, temp) in entries {
+            let Some(value) = by_temp.get(temp.as_str()) else {
+                continue;
+            };
+            let rendered = if *ty == "bool" {
+                literal_bool(value).map_or_else(|| self.value(value), |flag| flag.to_string())
+            } else {
+                self.value(value)
+            };
+            values.insert(path.clone(), rendered);
+        }
+        render_struct_var_literal(fields, &values, &mut Vec::new())
+    }
+
+    fn render_struct_value_if_multiline(
+        &mut self,
+        condition: &Value,
+        then_branch: &ValueIfBranch,
+        else_branch: &ValueIfBranch,
+        fields: &[StructField],
+        entries: &[(Vec<String>, &'static str, String)],
+        level: usize,
+    ) -> String {
+        let condition = self.value(condition);
+        let then_body = self.render_struct_value_if_body(then_branch, fields, entries, level + 1);
+        let mut rendered = format!("if {condition} {{\n{then_body}\n{}}}", pad(level));
+        match else_branch {
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let nested = self.render_struct_value_if_multiline(
+                    condition,
+                    then_branch,
+                    else_branch,
+                    fields,
+                    entries,
+                    level,
+                );
+                rendered.push_str(" else ");
+                rendered.push_str(&nested);
+            }
+            _ => {
+                let else_body =
+                    self.render_struct_value_if_body(else_branch, fields, entries, level + 1);
+                rendered.push_str(&format!(" else {{\n{else_body}\n{}}}", pad(level)));
+            }
+        }
+        rendered
+    }
+
+    fn render_struct_value_if_body(
         &mut self,
         branch: &ValueIfBranch,
         fields: &[StructField],
-        columns: &[PackedColumn],
-        raws: &[String],
+        entries: &[(Vec<String>, &'static str, String)],
+        level: usize,
     ) -> String {
         match branch {
             ValueIfBranch::Store(stores) => {
-                let by_temp: BTreeMap<&str, &Value> = stores
-                    .iter()
-                    .map(|(temp, value)| (temp.as_str(), value))
-                    .collect();
-                let values: Vec<String> = raws
-                    .iter()
-                    .zip(columns)
-                    .map(|(raw, column)| {
-                        let Some(value) = by_temp.get(raw.as_str()) else {
-                            return "0".to_owned();
-                        };
-                        if column.ty == "bool" {
-                            literal_bool(value)
-                                .map_or_else(|| self.value(value), |flag| flag.to_string())
-                        } else {
-                            self.value(value)
-                        }
-                    })
-                    .collect();
-                render_struct_literal(fields, columns, &values, &mut Vec::new())
+                let literal = self.render_struct_store(stores, fields, entries);
+                format!("{}{literal}", pad(level))
+            }
+            ValueIfBranch::Block {
+                start,
+                tail,
+                stores,
+            } => {
+                let mut body = self.capture_branch_statements(start, tail, level);
+                let literal = self.render_struct_store(stores, fields, entries);
+                terminate_branch_statements(&mut body, &literal);
+                body.push_str(&pad(level));
+                body.push_str(&literal);
+                body
+            }
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let rendered = if branch_has_block(branch) {
+                    self.render_struct_value_if_multiline(
+                        condition,
+                        then_branch,
+                        else_branch,
+                        fields,
+                        entries,
+                        level,
+                    )
+                } else {
+                    self.render_struct_value_if_inline(branch, fields, entries)
+                };
+                format!("{}{rendered}", pad(level))
+            }
+        }
+    }
+
+    fn render_packed_value_if_branch(
+        &mut self,
+        branch: &ValueIfBranch,
+        ctx: &PackedIfCtx<'_>,
+        level: usize,
+    ) -> String {
+        if !branch_has_block(branch) {
+            return self.render_packed_value_if_inline(branch, ctx);
+        }
+        match branch {
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => self.render_packed_value_if_multiline(
+                condition,
+                then_branch,
+                else_branch,
+                ctx,
+                level,
+            ),
+            ValueIfBranch::Store(stores) => self.render_packed_store(stores, ctx),
+            ValueIfBranch::Block {
+                start,
+                tail,
+                stores,
+            } => {
+                let mut body = self.capture_branch_statements(start, tail, level);
+                let literal = self.render_packed_store(stores, ctx);
+                terminate_branch_statements(&mut body, &literal);
+                body.push_str(&pad(level));
+                body.push_str(&literal);
+                body
+            }
+        }
+    }
+
+    fn render_packed_value_if_inline(
+        &mut self,
+        branch: &ValueIfBranch,
+        ctx: &PackedIfCtx<'_>,
+    ) -> String {
+        match branch {
+            ValueIfBranch::Store(stores) | ValueIfBranch::Block { stores, .. } => {
+                self.render_packed_store(stores, ctx)
             }
             ValueIfBranch::If {
                 condition,
@@ -2248,16 +2537,116 @@ impl Emitter<'_> {
                 else_branch,
             } => {
                 let condition = self.value(condition);
-                let then_branch =
-                    self.render_packed_value_if_branch(then_branch, fields, columns, raws);
+                let then_branch = self.render_packed_value_if_inline(then_branch, ctx);
                 let is_chain = matches!(else_branch.as_ref(), ValueIfBranch::If { .. });
-                let else_branch =
-                    self.render_packed_value_if_branch(else_branch, fields, columns, raws);
+                let else_branch = self.render_packed_value_if_inline(else_branch, ctx);
                 if is_chain {
                     format!("if {condition} {{ {then_branch} }} else {else_branch}")
                 } else {
                     format!("if {condition} {{ {then_branch} }} else {{ {else_branch} }}")
                 }
+            }
+        }
+    }
+
+    fn render_packed_store(&mut self, stores: &[(String, Value)], ctx: &PackedIfCtx<'_>) -> String {
+        let by_temp: BTreeMap<&str, &Value> = stores
+            .iter()
+            .map(|(temp, value)| (temp.as_str(), value))
+            .collect();
+        let values: Vec<String> = ctx
+            .raws
+            .iter()
+            .zip(ctx.columns)
+            .map(|(raw, column)| {
+                let Some(value) = by_temp.get(raw.as_str()) else {
+                    return "0".to_owned();
+                };
+                if column.ty == "bool" {
+                    literal_bool(value).map_or_else(|| self.value(value), |flag| flag.to_string())
+                } else {
+                    self.value(value)
+                }
+            })
+            .collect();
+        render_struct_literal(ctx.fields, ctx.columns, &values, &mut Vec::new())
+    }
+
+    fn render_packed_value_if_multiline(
+        &mut self,
+        condition: &Value,
+        then_branch: &ValueIfBranch,
+        else_branch: &ValueIfBranch,
+        ctx: &PackedIfCtx<'_>,
+        level: usize,
+    ) -> String {
+        let condition = self.value(condition);
+        let then_body = self.render_packed_value_if_body(then_branch, ctx, level + 1);
+        let mut rendered = format!("if {condition} {{\n{then_body}\n{}}}", pad(level));
+        match else_branch {
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let nested = self.render_packed_value_if_multiline(
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ctx,
+                    level,
+                );
+                rendered.push_str(" else ");
+                rendered.push_str(&nested);
+            }
+            _ => {
+                let else_body = self.render_packed_value_if_body(else_branch, ctx, level + 1);
+                rendered.push_str(&format!(" else {{\n{else_body}\n{}}}", pad(level)));
+            }
+        }
+        rendered
+    }
+
+    fn render_packed_value_if_body(
+        &mut self,
+        branch: &ValueIfBranch,
+        ctx: &PackedIfCtx<'_>,
+        level: usize,
+    ) -> String {
+        match branch {
+            ValueIfBranch::Store(stores) => {
+                let literal = self.render_packed_store(stores, ctx);
+                format!("{}{literal}", pad(level))
+            }
+            ValueIfBranch::Block {
+                start,
+                tail,
+                stores,
+            } => {
+                let mut body = self.capture_branch_statements(start, tail, level);
+                let literal = self.render_packed_store(stores, ctx);
+                terminate_branch_statements(&mut body, &literal);
+                body.push_str(&pad(level));
+                body.push_str(&literal);
+                body
+            }
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let rendered = if branch_has_block(branch) {
+                    self.render_packed_value_if_multiline(
+                        condition,
+                        then_branch,
+                        else_branch,
+                        ctx,
+                        level,
+                    )
+                } else {
+                    self.render_packed_value_if_inline(branch, ctx)
+                };
+                format!("{}{rendered}", pad(level))
             }
         }
     }
@@ -2528,10 +2917,12 @@ impl Emitter<'_> {
                                 .zip(raws)
                                 .map(|(leaf, raw)| (leaf.path.clone(), leaf.ty, raw))
                                 .collect();
+                            let level = self.indent;
                             args.push(self.render_struct_value_if_branch(
                                 &value_if.branch,
                                 fields,
                                 &entries,
+                                level,
                             ));
                             continue;
                         }
@@ -2698,7 +3089,13 @@ impl Emitter<'_> {
             .as_ref()
             .and_then(|raws| self.struct_value_if_for(raws));
         let literal = if let (Some(raws), Some(value_if)) = (raws.as_ref(), value_if) {
-            self.render_packed_value_if_branch(&value_if.branch, &fields, &columns, raws)
+            let level = self.indent;
+            let ctx = PackedIfCtx {
+                fields: &fields,
+                columns: &columns,
+                raws,
+            };
+            self.render_packed_value_if_branch(&value_if.branch, &ctx, level)
         } else {
             let mut values = Vec::with_capacity(width);
             for (index, (block, _column)) in chain.iter().zip(&columns).enumerate() {
@@ -2855,9 +3252,9 @@ fn detect_value_ifs(target: &Target) -> Vec<ValueIf> {
     found
 }
 
-/// Matches one `control_if_else` chain: every branch is a single store into the same
-/// temporary, either directly or through an `else if` chain, and exactly one statement
-/// outside the construct reads that temporary.
+/// Matches one `control_if_else` chain: every branch ends in stores into the same
+/// temporaries, either directly, through an `else if` chain, or after leading statements,
+/// and exactly one statement outside the construct reads each temporary.
 fn match_value_if(target: &Target, start: &str) -> Option<ValueIf> {
     let block = target.blocks.get(start)?;
     if block.opcode != "control_if_else" {
@@ -2925,6 +3322,9 @@ fn match_value_if_chain(
     })
 }
 
+/// Matches one branch of a value-position `if`: either a plain store chain into the
+/// shared temporaries (or a nested `else if` chain), or ordinary statements followed by
+/// the shared stores. A branch without the trailing stores is not a value branch.
 fn match_value_if_branch(
     target: &Target,
     input: &Value,
@@ -2934,34 +3334,53 @@ fn match_value_if_branch(
 ) -> Option<ValueIfBranch> {
     let first = value_block_id(input)?;
     let block = target.blocks.get(&first)?.clone();
-    if block.opcode == "control_if_else" {
-        if block.next.is_some() {
-            return None;
-        }
+    if block.opcode == "control_if_else" && block.next.is_none() {
         return match_value_if_chain(target, &first, temps, construct, depth + 1);
     }
-    if block.opcode != "data_setvariableto" {
+    let mut chain: Vec<(Id, Block)> = Vec::new();
+    let mut cursor = Some(first.clone());
+    while let Some(id) = cursor {
+        if chain.len() >= 4096 {
+            return None;
+        }
+        let block = target.blocks.get(&id)?.clone();
+        cursor = block.next.clone();
+        chain.push((id, block));
+    }
+    // The branch tail is the trailing run of stores into compiler temporaries.
+    let mut store_start = chain.len();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    while store_start > 0 {
+        let (_, block) = &chain[store_start - 1];
+        if block.opcode != "data_setvariableto" {
+            break;
+        }
+        let Some(raw) = field_text(block, "VARIABLE") else {
+            break;
+        };
+        if !raw.starts_with("__heddle_tmp_") || !seen.insert(raw) {
+            break;
+        }
+        store_start -= 1;
+    }
+    if store_start == chain.len() {
+        // A branch with no tail expression has no shared store; keep the statement form.
         return None;
     }
-    let mut stores = Vec::new();
-    let mut cursor = Some(first);
-    while let Some(id) = cursor {
-        let block = target.blocks.get(&id)?.clone();
-        if block.opcode != "data_setvariableto" {
-            return None;
+    for (_, block) in &chain[..store_start] {
+        if block.opcode == "data_setvariableto" {
+            if let Some(raw) = field_text(block, "VARIABLE") {
+                if seen.contains(&raw) {
+                    return None;
+                }
+            }
         }
-        let raw = field_text(&block, "VARIABLE")?;
-        if !raw.starts_with("__heddle_tmp_") {
-            return None;
-        }
+    }
+    let mut stores = Vec::with_capacity(chain.len() - store_start);
+    for (_, block) in &chain[store_start..] {
+        let raw = field_text(block, "VARIABLE")?;
         let value = block.inputs.get("VALUE")?.clone();
-        if stores.iter().any(|(seen, _)| *seen == raw) {
-            return None;
-        }
-        construct.insert(id.clone());
-        collect_reporters(target, Some(&value), construct);
         stores.push((raw, value));
-        cursor = block.next.clone();
     }
     let names: Vec<String> = stores.iter().map(|(raw, _)| raw.clone()).collect();
     match temps {
@@ -2969,7 +3388,48 @@ fn match_value_if_branch(
         Some(_) => {}
         None => *temps = Some(names),
     }
-    Some(ValueIfBranch::Store(stores))
+    collect_chain(target, &first, construct);
+    if store_start == 0 {
+        return Some(ValueIfBranch::Store(stores));
+    }
+    Some(ValueIfBranch::Block {
+        start: first,
+        tail: chain[store_start].0.clone(),
+        stores,
+    })
+}
+
+/// Whether a branch tree contains a statement block before its tail expression.
+fn branch_has_block(branch: &ValueIfBranch) -> bool {
+    match branch {
+        ValueIfBranch::Store(_) => false,
+        ValueIfBranch::Block { .. } => true,
+        ValueIfBranch::If {
+            then_branch,
+            else_branch,
+            ..
+        } => branch_has_block(then_branch) || branch_has_block(else_branch),
+    }
+}
+
+/// Leading spaces for indentation level `level`.
+fn pad(level: usize) -> String {
+    "    ".repeat(level)
+}
+
+/// Inserts a statement separator when a branch tail starts with a token that would
+/// otherwise continue the last statement as a call or index expression.
+fn terminate_branch_statements(body: &mut String, tail: &str) {
+    if body.is_empty() || !(tail.starts_with('(') || tail.starts_with('[')) {
+        return;
+    }
+    if body.ends_with('\n') {
+        body.pop();
+    }
+    if !body.ends_with(';') {
+        body.push(';');
+    }
+    body.push('\n');
 }
 
 /// Whether a block subtree (following reporter inputs) reads a Scratch variable.

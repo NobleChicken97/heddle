@@ -8078,15 +8078,70 @@ mod tests {
     }
 
     #[test]
-    fn decompiled_if_expression_with_extra_statements_stays_flat() {
-        let src = "sprite Cat {\n    var n: f64 = 0.0\n    var y: f64 = 0.0\n    when flag {\n        let x: f64 = if n < 0.0 {\n            n = 1.0\n            n\n        } else {\n            n\n        }\n        y = x\n    }\n}\n";
+    fn decompiled_if_expressions_with_statements_reconstruct_inline() {
+        let src = "struct Span {\n    lo: f64\n    hi: f64\n}\nsprite Cat {\n    var n: f64 = 0.0\n    var r: f64 = 0.0\n    var y: f64 = 0.0\n    var region: Span = .{ lo: 0.0, hi: 0.0 }\n    when flag {\n        let x: f64 = if n < 0.0 {\n            n = 1.0\n            n\n        } else {\n            n\n        }\n        y = x\n        let inner: f64 = if n < 0.0 {\n            let z: f64 = if r > 10.0 {\n                r = r + 1.0\n                r\n            } else {\n                2.0\n            }\n            y = z\n            n + y\n        } else if n > 5.0 {\n            n = 3.0\n            4.0\n        } else {\n            n\n        }\n        r = inner\n        region = if n < 0.0 {\n            n = 4.0\n            .{ lo: n, hi: 0.0 }\n        } else {\n            .{ lo: 0.0, hi: n }\n        }\n        r = r + region.hi\n    }\n}\n";
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
         let bytes = out.sb3().to_bytes().expect("bytes");
         let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
         let source = &decompiled.source;
+        assert!(!source.contains("__heddle_tmp_"), "{source}");
+        assert!(
+            source.contains(
+                "x = if (n < 0) {\n            n = 1\n            n\n        } else {\n            n\n        }"
+            ),
+            "{source}"
+        );
+        assert!(
+            source.contains(
+                "inner = if (n < 0) {\n            z = if (r > 10) {\n                r = (r + 1)\n                r\n            } else {\n                2\n            }\n            y = z;\n            (n + y)\n        } else if (n > 5) {\n            n = 3\n            4\n        } else {\n            n\n        }"
+            ),
+            "{source}"
+        );
+        assert!(
+            source.contains(
+                "region = if (n < 0) {\n            n = 4\n            .{ hi: 0, lo: n }\n        } else {\n            .{ hi: n, lo: 0 }\n        }"
+            ),
+            "{source}"
+        );
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-if-expr-stmts.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
+    fn decompiled_if_expression_without_a_tail_keeps_the_statement_form() {
+        let src = "sprite Cat {\n    var n: f64 = 0.0\n    var y: f64 = 0.0\n    when flag {\n        let x: f64 = if n < 0.0 {\n            n = 1.0;\n        } else {\n            n\n        }\n        y = x\n    }\n}\n";
+        let out = build(src);
+        assert!(!out.ok(), "a branch without a value is a diagnostic");
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
         assert!(source.contains("__heddle_tmp_1"), "{source}");
-        assert!(source.contains("if (n < 0) {"), "{source}");
+        assert!(source.contains("x = __heddle_tmp_1"), "{source}");
+        assert!(source.contains("n = 1"), "{source}");
         let parsed = parse(source);
         assert!(
             parsed.errors().is_empty(),

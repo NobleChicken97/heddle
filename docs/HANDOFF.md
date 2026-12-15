@@ -1,15 +1,18 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `96b8d97`, working tree clean, CI run
->   [49542104504](https://github.com/NobleChicken97/heddle/actions/runs/49542104504) green
->   (8/8); 305 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** decompile reconstructs value-position `if` expressions
->   inline (scalar temporaries hidden, including `else if` chains and missing-else
->   defaults; struct-valued ifs consumed by packed `add_to`, a struct procedure call, or a
->   struct variable assignment); codegen tests and `tests/fixtures/roundtrip/if_expr.hd`
->   cover every shape. Next slice reconstructs value-position `if` branches that contain
->   statements before their tail expression.
+> - **Safe state:** working tree clean, 306 tests; this slice's feature commit was pushed and
+>   its CI run is recorded under "Latest green run" (the docs commit that records it follows).
+>   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** decompile reconstructs value-position `if` branches that run
+>   statements before their tail as indented blocks (`if c { stmt; tail } else { tail }`),
+>   for scalar, struct-variable-assignment, packed `add_to` and struct-call consumers,
+>   including nested value-ifs inside those statements and a `;` separator when a
+>   parenthesised tail would otherwise continue the last statement. A branch with no tail
+>   keeps the whole construct in statement form. Codegen tests cover the reconstructed and
+>   no-tail cases; `tests/fixtures/roundtrip/if_expr.hd` adds scalar, else-if and struct
+>   statement branches and VM-diffs in CI. Next slice reconstructs packed struct appends
+>   whose column order differs from declaration order.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -67,7 +70,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 305 tests: 42 syntax, 34 hir, 99 codegen (97 unit plus the 2 IR round-trip), 27 ir,
+- 306 tests: 42 syntax, 34 hir, 100 codegen (98 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -186,6 +189,18 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: value-position `if` branches with statements reconstruct as blocks.**
+  Codegen's `emit_if_value_block` emits ordinary statements into a branch chain before the
+  shared temporary stores. `match_value_if_branch` now walks the whole chain, takes the
+  trailing run of stores into the shared temporaries as the branch tail (a branch with no
+  tail keeps the whole construct in statement form), and marks every block in the branch as
+  part of the construct. Rendering emits an indented multi-line block
+  (`if c { stmt; tail } else { tail }`) for scalar, struct-variable-assignment, packed
+  `add_to` and struct-call consumers; statements render through the existing statement
+  path so nested value-ifs and loops reconstruct inside them, and a `;` is inserted when a
+  parenthesised tail would otherwise continue the last statement as a call. Codegen tests
+  cover the reconstructed and no-tail shapes, and `tests/fixtures/roundtrip/if_expr.hd`
+  adds statement branches (scalar, `else if`, struct) through a VM diff in CI (306 tests).
 - **Decompiler: struct-valued `if` assigned to a struct variable reconstructs inline.**
   After a matched struct-valued value-if, `assign_struct_expr` emits one copy temporary per
   leaf (`__heddle_tmp_M = leaf_temp`) and one destination leaf store per field
@@ -832,16 +847,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct value-position `if` branches that contain statements.** A
-   value `if` branch may run statements before its tail expression (`emit_if_value_block`
-   emits them into the branch chain before the shared temporary store); the current matcher
-   accepts only branches whose chain is exactly the temporary stores, so any branch with a
-   leading statement leaves the whole `if` statement plus temporary flat. Recognize a branch
-   chain that starts with ordinary statements and ends with the shared store(s), render the
-   inline expression with a block body (`if c { stmt; tail } else { tail }`, preserving
-   indentation and any nested value-if already reconstructed inside those statements), or
-   keep the statement form when a branch has no tail; add codegen tests for the reconstructed
-   and no-tail cases and extend `tests/fixtures/roundtrip/if_expr.hd` through a VM diff in CI.
+1. **Decompiler: reconstruct packed struct appends in a different column order.**
+   `fused_add` pairs a run of `data_addtolist` blocks with the packed group's columns in
+   declaration order, so a record whose appends arrive in a different order (same complete
+   set of columns, same row) stays as separate column appends. Accept a complete run in any
+   order: map each block's `fields.LIST` to its column, render one
+   `add_to(base, .{ ... })` literal with values in declaration order, and keep partial,
+   duplicated or conflicting runs flat (and the existing codegen-shaped `contains` scan
+   unaffected). Add a codegen decompile test for the reordered case and a partial-run
+   negative case, and extend a packed roundtrip fixture through a VM diff in CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
