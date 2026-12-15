@@ -1523,11 +1523,15 @@ impl Emitter<'_> {
                 let right = self.input(&block, "NUM2");
                 format!("({left} {operator} {right})")
             }
-            "operator_equals" | "operator_lt" | "operator_gt" => {
+            "operator_equals" | "operator_lt" | "operator_gt" | "operator_not_equal"
+            | "operator_le" | "operator_ge" => {
                 let operator = match block.opcode.as_str() {
                     "operator_equals" => "==",
                     "operator_lt" => "<",
-                    _ => ">",
+                    "operator_gt" => ">",
+                    "operator_not_equal" => "!=",
+                    "operator_le" => "<=",
+                    _ => ">=",
                 };
                 let left = self.input(&block, "OPERAND1");
                 let right = self.input(&block, "OPERAND2");
@@ -5362,6 +5366,9 @@ fn block_is_boolean(target: &Target, id: &str, depth: usize) -> bool {
         "operator_equals"
         | "operator_lt"
         | "operator_gt"
+        | "operator_not_equal"
+        | "operator_le"
+        | "operator_ge"
         | "operator_not"
         | "operator_and"
         | "operator_or"
@@ -6966,6 +6973,69 @@ mod tests {
         assert!(!source.contains("struct Query"), "{source}");
         assert!(source.contains("var query_x: f64 = 1"), "{source}");
         assert!(source.contains("var query_x_y: f64 = 2"), "{source}");
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn raw_comparison_reporters_decompile_to_operators() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("flag".to_owned(), json!("false")));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+        hat.next = Some("s1".to_owned());
+
+        let cases = [
+            ("s1", "s2", "c1", "operator_not_equal", 1.0, 2.0),
+            ("s2", "s3", "c2", "operator_le", 1.0, 2.0),
+            ("s3", "y", "c3", "operator_ge", 3.0, 2.0),
+        ];
+        for (id, next, cond_id, opcode, left, right) in cases {
+            let mut set = Block::new("data_setvariableto");
+            set.fields
+                .insert("VARIABLE".to_owned(), json!(["flag", "v1"]));
+            set.inputs
+                .insert("VALUE".to_owned(), json!([3, cond_id, [10, "false"]]));
+            set.parent = Some("h".to_owned());
+            set.next = Some(next.to_owned());
+
+            let mut cond = Block::new(opcode);
+            cond.inputs
+                .insert("OPERAND1".to_owned(), input::number(left));
+            cond.inputs
+                .insert("OPERAND2".to_owned(), input::number(right));
+            cond.parent = Some(id.to_owned());
+
+            sprite.blocks.insert(id.to_owned(), set);
+            sprite.blocks.insert(cond_id.to_owned(), cond);
+        }
+
+        let mut say = Block::new("looks_say");
+        say.inputs
+            .insert("MESSAGE".to_owned(), input::over_text("read"));
+        say.parent = Some("s3".to_owned());
+        let mut read = Block::new("data_variable");
+        read.fields
+            .insert("VARIABLE".to_owned(), json!(["flag", "v1"]));
+        read.parent = Some("y".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("y".to_owned(), say);
+        sprite.blocks.insert("read".to_owned(), read);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(source.contains("flag = (1 != 2)"), "{source}");
+        assert!(source.contains("flag = (1 <= 2)"), "{source}");
+        assert!(source.contains("flag = (3 >= 2)"), "{source}");
         let parsed = heddle_syntax::parse(source);
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
     }

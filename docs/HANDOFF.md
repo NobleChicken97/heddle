@@ -4,12 +4,12 @@
 > - **Safe state:** code state `40fa3e1`, working tree clean, CI run
 >   [49559798742](https://github.com/NobleChicken97/heddle/actions/runs/49559798742) green
 >   (8/8); 312 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** decompile reconstructs codegen's composed `!=`, `<=` and `>=`
->   comparisons back to operators while leaving an `operator_not` around any other reporter
->   as `!(...)`. A codegen test covers all three and a negated boolean read, and
->   `tests/fixtures/roundtrip/comparisons.hd` adds composed comparisons through a VM diff in CI.
->   Next slice reconstructs raw Scratch `operator_not_equal`, `operator_le` and `operator_ge`
->   reporters.
+> - **Shipped in this slice:** decompile reconstructs raw Scratch `operator_not_equal`,
+>   `operator_le` and `operator_ge` reporters as `!=`, `<=` and `>=` in the `(left op right)`
+>   form and treats them as boolean reporters; a decompile unit test builds all three and
+>   checks the source parses. Next slice folds `operator_not` around a raw comparison
+>   (`not(not_equal) -> ==`, `not(le) -> >`, `not(ge) -> <`) while leaving Heddle's composed
+>   path unchanged.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -72,8 +72,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 312 tests: 42 syntax, 34 hir, 105 codegen (103 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 33 sb3, 11 vmt, 7 driver, 5 pkg.
+- 313 tests: 42 syntax, 34 hir, 105 codegen (103 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 34 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -212,6 +212,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: raw Scratch comparison reporters reconstruct as operators.** `block_expression`
+  maps `operator_not_equal` -> `!=`, `operator_le` -> `<=` and `operator_ge` -> `>=` in the
+  same `(left op right)` form as equals/lt/gt, and `block_is_boolean` counts them as boolean
+  reporters; Heddle's composed `operator_not` path is unchanged. A decompile unit test builds
+  all three and asserts the decompiled source parses (313 tests).
 - **Decompiler: composed comparisons reconstruct as operators.** `operator_not` now inspects
   its operand reporter and maps codegen's exact composition back to the missing Scratch
   operators: `not(equals(a, b))` -> `a != b`, `not(gt(a, b))` -> `a <= b`, and
@@ -905,14 +910,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct raw Scratch comparison reporters.** Scratch itself has
-   `operator_not_equal`, `operator_le` and `operator_ge` blocks that Heddle codegen only
-   composes from `operator_not` + `equals`/`gt`/`lt`. `block_expression` currently has arms
-   only for `operator_equals`, `operator_lt` and `operator_gt`, so an external `.sb3` using
-   those raw reporters warns "unsupported expression". Add `operator_not_equal` -> `!=`,
-   `operator_le` -> `<=` and `operator_ge` -> `>=` in the same `(left op right)` form, add a
-   decompile unit test constructing a project with those reporters (and maybe a check that
-   the decompiled source parses), and leave Heddle's composed path unchanged.
+1. **Decompiler: fold `operator_not` around a raw comparison.** `operator_not` currently
+   maps only codegen's composed `operator_equals`/`operator_gt`/`operator_lt` operands to
+   `!=`/`<=`/`>=`. An external `.sb3` may also wrap the raw `operator_not_equal`,
+   `operator_le` or `operator_ge` reporters in `operator_not`; rewrite those to the negated
+   operator (`==`, `>`, `<`) in the same `(left op right)` form, add a decompile unit test
+   covering all three and asserting the source parses, and leave Heddle's composed path
+   unchanged.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
