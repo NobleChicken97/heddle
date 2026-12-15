@@ -1,0 +1,71 @@
+module app
+
+struct Span {
+    lo: f64
+    hi: f64
+}
+
+sprite Cat {
+    var n: f64 = 0.0
+    var r: f64 = 0.0
+    var b: bool = false
+    var s: str = ""
+    var spans: list < Span > = []
+
+    fn widen(n: f64) -> f64 {
+        if n < 0.0 {
+            -n
+        } else {
+            n
+        }
+    }
+
+    fn width(span: Span) -> f64 {
+        span.hi - span.lo
+    }
+
+    when flag {
+        n = -3.0
+        let abs_n: f64 = if n < 0.0 {
+            -n
+        } else {
+            n
+        }
+        r = abs_n
+        r = r + if n < 0.0 {
+            10.0
+        } else if n > 0.0 {
+            20.0
+        } else {
+            30.0
+        }
+        let flag_now: bool = if r > 0.0 {
+            true
+        } else {
+            false
+        }
+        b = flag_now
+        let label: str = if b {
+            "pos"
+        } else {
+            "neg"
+        }
+        s = label
+        let fallback: f64 = if n > 0.0 {
+            5.0
+        }
+        r = r + fallback
+        add_to(spans, if n < 0.0 {
+            .{ lo: n, hi: 0.0 }
+        } else {
+            .{ lo: 0.0, hi: n }
+        })
+        r = r + width(if b {
+            .{ lo: 1.0, hi: 2.0 }
+        } else {
+            .{ lo: 3.0, hi: 4.0 }
+        })
+        r = r + widen(n)
+        say(s)
+    }
+}

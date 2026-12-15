@@ -8003,6 +8003,95 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_if_expressions_reconstruct_inline() {
+        let src = "module app\nstruct Span {\n    lo: f64\n    hi: f64\n}\nsprite Cat {\n    var n: f64 = 0.0\n    var r: f64 = 0.0\n    var b: bool = false\n    var s: str = \"\"\n    var spans: list<Span> = []\n    fn widen(n: f64) -> f64 {\n        if n < 0.0 { -n } else { n }\n    }\n    fn width(span: Span) -> f64 {\n        span.hi - span.lo\n    }\n    when flag {\n        n = -3.0\n        let abs_n: f64 = if n < 0.0 { -n } else { n }\n        r = abs_n\n        r = r + if n < 0.0 { 10.0 } else if n > 0.0 { 20.0 } else { 30.0 }\n        let flag_now: bool = if r > 0.0 { true } else { false }\n        b = flag_now\n        let label: str = if b { \"pos\" } else { \"neg\" }\n        s = label\n        let fallback: f64 = if n > 0.0 { 5.0 }\n        r = r + fallback\n        add_to(spans, if n < 0.0 { .{ lo: n, hi: 0.0 } } else { .{ lo: 0.0, hi: n } })\n        r = r + width(if b { .{ lo: 1.0, hi: 2.0 } } else { .{ lo: 3.0, hi: 4.0 } })\n        r = r + widen(n)\n        say(s)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(!source.contains("__heddle_tmp_"), "{source}");
+        assert!(
+            source.contains("abs_n = if (n < 0) { (0 - n) } else { n }"),
+            "{source}"
+        );
+        assert!(
+            source.contains("r = (r + if (n < 0) { 10 } else if (n > 0) { 20 } else { 30 })"),
+            "{source}"
+        );
+        assert!(
+            source.contains("flag_now = if (r > 0) { true } else { false }"),
+            "{source}"
+        );
+        assert!(
+            source.contains("label = if b { \"pos\" } else { \"neg\" }"),
+            "{source}"
+        );
+        assert!(
+            source.contains("fallback = if (n > 0) { 5 } else { 0 }"),
+            "{source}"
+        );
+        assert!(
+            source.contains("if (n < 0) { (0 - n) } else { n }"),
+            "{source}"
+        );
+        assert!(
+            source.contains(
+                "add_to(spans, if (n < 0) { .{ lo: n, hi: 0 } } else { .{ lo: 0, hi: n } })"
+            ),
+            "{source}"
+        );
+        assert!(
+            source.contains("width(if b { .{ lo: 1, hi: 2 } } else { .{ lo: 3, hi: 4 } })"),
+            "{source}"
+        );
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-if-expr.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
+    fn decompiled_if_expression_with_extra_statements_stays_flat() {
+        let src = "sprite Cat {\n    var n: f64 = 0.0\n    var y: f64 = 0.0\n    when flag {\n        let x: f64 = if n < 0.0 {\n            n = 1.0\n            n\n        } else {\n            n\n        }\n        y = x\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(source.contains("__heddle_tmp_1"), "{source}");
+        assert!(source.contains("if (n < 0) {"), "{source}");
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+    }
+
+    #[test]
     fn decompiled_range_loop_keeps_its_outer_shadowed_variable() {
         let src = "sprite Cat {\n    when flag {\n        let i: f64 = 7\n        for i in 0..3 {\n            say(i)\n        }\n        say(i)\n    }\n}\n";
         let out = build(src);

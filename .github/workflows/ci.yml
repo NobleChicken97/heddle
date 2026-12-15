@@ -554,6 +554,20 @@ jobs:
           grep -q "round(2.6)" dist/rt-math.hd
           cargo run -q -p heddle-cli -- build dist/rt-math.hd --out dist/rt-math-2.sb3
           node tools/vm-probe/diff.js dist/rt-math.sb3 dist/rt-math-2.sb3 --steps 40 --normalise
+          # Value-position if expressions decompile inline, hiding the temporary, and
+          # scalar and struct-valued forms behave the same after rebuilding.
+          cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/if_expr.hd --out dist/rt-if-expr.sb3
+          cargo run -q -p heddle-cli -- decompile dist/rt-if-expr.sb3 --out dist/rt-if-expr.hd
+          grep -qF "abs_n = if (n < 0) { (0 - n) } else { n }" dist/rt-if-expr.hd
+          grep -qF "else if (n > 0) { 20 } else { 30 }" dist/rt-if-expr.hd
+          grep -qF "add_to(spans, if (n < 0) { .{ lo: n, hi: 0 } } else { .{ lo: 0, hi: n } })" dist/rt-if-expr.hd
+          grep -qF "width(if b { .{ lo: 1, hi: 2 } } else { .{ lo: 3, hi: 4 } })" dist/rt-if-expr.hd
+          if grep -q "__heddle_tmp_" dist/rt-if-expr.hd; then
+            echo "if-expression temporaries leaked into decompiled source"
+            exit 1
+          fi
+          cargo run -q -p heddle-cli -- build dist/rt-if-expr.hd --out dist/rt-if-expr-2.sb3
+          node tools/vm-probe/diff.js dist/rt-if-expr.sb3 dist/rt-if-expr-2.sb3 --steps 40 --normalise
 
       - name: structural diff finds the optimiser's changes
         run: |

@@ -180,6 +180,37 @@ struct FnLeaf {
     ty: &'static str,
 }
 
+/// A lowered value-position `if` that matches codegen's exact shape: every branch stores
+/// its result into the same compiler temporaries (one for a scalar, one per leaf for a
+/// struct) and the following statement consumes them once.
+#[derive(Debug, Clone)]
+struct ValueIf {
+    /// First block of the construct (the outer `control_if_else`).
+    start: Id,
+    /// Statement that follows the construct.
+    after: Option<Id>,
+    /// Scratch temporaries the branches write, in branch store order.
+    temps: Vec<String>,
+    /// Branch tree, ready to render as an inline `if ... else ...` expression.
+    branch: ValueIfBranch,
+}
+
+/// One branch of a matched value-position `if`.
+#[derive(Debug, Clone)]
+enum ValueIfBranch {
+    /// Expressions stored into the shared temporaries, in store order.
+    Store(Vec<(String, Value)>),
+    /// Conditional with an `else`; a nested `If` here is an `else if` arm.
+    If {
+        /// Condition input value.
+        condition: Value,
+        /// Taken branch.
+        then_branch: Box<ValueIfBranch>,
+        /// Else branch.
+        else_branch: Box<ValueIfBranch>,
+    },
+}
+
 /// A lowered `contains` row scan that matches codegen's exact shape.
 #[derive(Debug, Clone)]
 struct RowScan {
@@ -323,7 +354,8 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             .enumerate()
             .map(|(index, scan)| (scan.start.clone(), index))
             .collect();
-        let hidden_temps = row_scans
+        let value_ifs = detect_value_ifs(target);
+        let hidden_temps: BTreeSet<String> = row_scans
             .iter()
             .flat_map(|scan| [scan.found.clone(), scan.index.clone()])
             .collect();
@@ -348,16 +380,19 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             row_scans,
             scan_starts,
             active_scans: BTreeMap::new(),
+            value_ifs,
+            inline_values: BTreeMap::new(),
+            struct_value_ifs: Vec::new(),
             hidden_temps,
             ret_var: None,
             ret_struct: None,
             depth: 0,
         };
+        emitter.target();
         if target.is_stage {
             let globals = emitter.global_declarations();
             target_source.push_str(&globals);
         }
-        emitter.target();
         hidden_structs.extend(emitter.hidden_structs);
         target_source.push_str(&emitter.out);
         target_source.push('\n');
@@ -456,6 +491,12 @@ struct Emitter<'a> {
     scan_starts: BTreeMap<Id, usize>,
     /// Row scans already executed in traversal order, by result variable.
     active_scans: BTreeMap<String, usize>,
+    /// Value-position `if` constructs reconstructed from codegen's temporary shape.
+    value_ifs: Vec<ValueIf>,
+    /// Compiler temporaries whose reads render an inline `if` expression instead.
+    inline_values: BTreeMap<String, String>,
+    /// Struct-valued `if` constructs already consumed by a following struct literal.
+    struct_value_ifs: Vec<ValueIf>,
     /// Compiler temporaries consumed by reconstructed row scans.
     hidden_temps: BTreeSet<String>,
     ret_var: Option<String>,
@@ -932,6 +973,33 @@ impl Emitter<'_> {
                 }
             }
 
+            // A value-position `if` is a `control_if_else` writing one shared temporary
+            // that the next statement consumes; render the expression inline at that read
+            // and hide the temporary.
+            if let Some(value_if) = self
+                .value_ifs
+                .iter()
+                .find(|value_if| value_if.start == id)
+                .cloned()
+            {
+                if value_if.temps.len() == 1 {
+                    let temp = value_if.temps[0].clone();
+                    let expression = self.render_value_if_branch(&value_if.branch, &temp);
+                    self.inline_values.insert(temp.clone(), expression);
+                    self.hidden_temps.insert(temp);
+                    cursor = value_if.after.clone();
+                    continue;
+                }
+                if self.struct_value_if_consumer_supported(&value_if) {
+                    for temp in &value_if.temps {
+                        self.hidden_temps.insert(temp.clone());
+                    }
+                    cursor = value_if.after.clone();
+                    self.struct_value_ifs.push(value_if);
+                    continue;
+                }
+            }
+
             // A lowered `contains` row scan is one init/loop sequence at statement
             // level; hide it and let the result read render `contains(base, .{ ... })`.
             if let Some(&scan_index) = self.scan_starts.get(&id) {
@@ -1322,7 +1390,9 @@ impl Emitter<'_> {
             ),
             Some(11) => {
                 let name = parts.get(1).and_then(Value::as_str).unwrap_or("");
-                if let Some(&scan_index) = self.active_scans.get(name) {
+                if let Some(expression) = self.inline_values.get(name) {
+                    expression.clone()
+                } else if let Some(&scan_index) = self.active_scans.get(name) {
                     self.render_contains(scan_index)
                 } else {
                     self.name(name)
@@ -1349,7 +1419,9 @@ impl Emitter<'_> {
             ),
             "data_variable" => {
                 let name = self.field(&block, "VARIABLE").unwrap_or_default();
-                if let Some(&scan_index) = self.active_scans.get(&name) {
+                if let Some(expression) = self.inline_values.get(&name) {
+                    expression.clone()
+                } else if let Some(&scan_index) = self.active_scans.get(&name) {
                     self.render_contains(scan_index)
                 } else {
                     self.name(&name)
@@ -1836,6 +1908,250 @@ impl Emitter<'_> {
         })
     }
 
+    /// Renders a matched value-position `if` branch tree as one inline expression.
+    fn render_value_if_branch(&mut self, branch: &ValueIfBranch, temp: &str) -> String {
+        match branch {
+            ValueIfBranch::Store(stores) => {
+                let value = stores
+                    .iter()
+                    .find(|(name, _)| name == temp)
+                    .map_or(&Value::Null, |(_, value)| value);
+                if self.bool_vars.contains(temp) {
+                    literal_bool(value).map_or_else(|| self.value(value), |flag| flag.to_string())
+                } else {
+                    self.value(value)
+                }
+            }
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let condition = self.value(condition);
+                let then_branch = self.render_value_if_branch(then_branch, temp);
+                if matches!(else_branch.as_ref(), ValueIfBranch::If { .. }) {
+                    let else_branch = self.render_value_if_branch(else_branch, temp);
+                    format!("if {condition} {{ {then_branch} }} else {else_branch}")
+                } else {
+                    let else_branch = self.render_value_if_branch(else_branch, temp);
+                    format!("if {condition} {{ {then_branch} }} else {{ {else_branch} }}")
+                }
+            }
+        }
+    }
+
+    /// Whether the statement after a struct-valued `if` consumes every leaf temporary in
+    /// one struct literal we can render inline.
+    fn struct_value_if_consumer_supported(&self, value_if: &ValueIf) -> bool {
+        self.packed_value_if_consumer(value_if).is_some()
+            || self.struct_call_value_if_consumer(value_if)
+    }
+
+    /// Matches a packed `add_to` run whose column items are exactly the leaf temporaries.
+    fn packed_value_if_consumer(&self, value_if: &ValueIf) -> Option<(usize, Vec<String>)> {
+        let after = value_if.after.as_deref()?;
+        let first = self.target.blocks.get(after)?;
+        if first.opcode != "data_addtolist" {
+            return None;
+        }
+        let group = self.packed_group(first)?;
+        let width = self.groups[group].columns.len();
+        if width != value_if.temps.len() {
+            return None;
+        }
+        let mut cursor = Some(after.to_owned());
+        let mut raws = Vec::with_capacity(width);
+        for _ in 0..width {
+            let id = cursor?;
+            let block = self.target.blocks.get(&id)?;
+            if block.opcode != "data_addtolist" || self.packed_group(block) != Some(group) {
+                return None;
+            }
+            raws.push(value_variable_name(self.target, block.inputs.get("ITEM")?)?);
+            cursor = block.next.clone();
+        }
+        let seen: BTreeSet<&str> = raws.iter().map(String::as_str).collect();
+        let expected: BTreeSet<&str> = value_if.temps.iter().map(String::as_str).collect();
+        (seen.len() == raws.len() && seen == expected).then_some((group, raws))
+    }
+
+    /// Matches a struct-returning call argument whose leaf inputs are exactly the temporary
+    /// set of one struct-valued `if`.
+    fn struct_call_value_if_consumer(&self, value_if: &ValueIf) -> bool {
+        let Some(after) = value_if.after.as_deref() else {
+            return false;
+        };
+        let Some(block) = self.target.blocks.get(after) else {
+            return false;
+        };
+        if block.opcode != "procedures_call" {
+            return false;
+        }
+        let Some(function) = block
+            .mutation
+            .as_ref()
+            .and_then(|mutation| mutation.get("proccode"))
+            .and_then(Value::as_str)
+            .and_then(|proccode| {
+                self.struct_fns
+                    .iter()
+                    .find(|function| function.proccode == proccode)
+            })
+        else {
+            return false;
+        };
+        let ids: Vec<String> = block
+            .mutation
+            .as_ref()
+            .and_then(|mutation| mutation.get("argumentids"))
+            .and_then(Value::as_str)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default();
+        let expected: BTreeSet<&str> = value_if.temps.iter().map(String::as_str).collect();
+        let mut cursor = 0;
+        let mut matched = 0;
+        for param in &function.params {
+            match &param.ty {
+                FnParamTy::Scalar(_) => cursor += 1,
+                FnParamTy::Struct { leaves, .. } => {
+                    let mut raws = Vec::with_capacity(leaves.len());
+                    let mut all_vars = true;
+                    for _ in leaves {
+                        let raw = ids
+                            .get(cursor)
+                            .and_then(|id| block.inputs.get(id))
+                            .and_then(|value| value_variable_name(self.target, value));
+                        match raw {
+                            Some(raw) => raws.push(raw),
+                            None => all_vars = false,
+                        }
+                        cursor += 1;
+                    }
+                    if all_vars {
+                        let seen: BTreeSet<&str> = raws.iter().map(String::as_str).collect();
+                        if raws.len() == value_if.temps.len() && seen == expected {
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+        }
+        matched == 1
+    }
+
+    /// The matched struct-valued `if` whose leaf temporaries are exactly `raws`.
+    fn struct_value_if_for(&self, raws: &[String]) -> Option<ValueIf> {
+        let set: BTreeSet<&str> = raws.iter().map(String::as_str).collect();
+        if set.len() != raws.len() {
+            return None;
+        }
+        self.struct_value_ifs
+            .iter()
+            .find(|value_if| {
+                value_if.temps.len() == raws.len()
+                    && value_if
+                        .temps
+                        .iter()
+                        .all(|temp| set.contains(temp.as_str()))
+            })
+            .cloned()
+    }
+
+    fn render_struct_value_if_branch(
+        &mut self,
+        branch: &ValueIfBranch,
+        fields: &[StructField],
+        entries: &[(Vec<String>, &'static str, String)],
+    ) -> String {
+        match branch {
+            ValueIfBranch::Store(stores) => {
+                let by_temp: BTreeMap<&str, &Value> = stores
+                    .iter()
+                    .map(|(temp, value)| (temp.as_str(), value))
+                    .collect();
+                let mut values = BTreeMap::new();
+                for (path, ty, temp) in entries {
+                    let Some(value) = by_temp.get(temp.as_str()) else {
+                        continue;
+                    };
+                    let rendered = if *ty == "bool" {
+                        literal_bool(value)
+                            .map_or_else(|| self.value(value), |flag| flag.to_string())
+                    } else {
+                        self.value(value)
+                    };
+                    values.insert(path.clone(), rendered);
+                }
+                render_struct_var_literal(fields, &values, &mut Vec::new())
+            }
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let condition = self.value(condition);
+                let then_branch = self.render_struct_value_if_branch(then_branch, fields, entries);
+                let is_chain = matches!(else_branch.as_ref(), ValueIfBranch::If { .. });
+                let else_branch = self.render_struct_value_if_branch(else_branch, fields, entries);
+                if is_chain {
+                    format!("if {condition} {{ {then_branch} }} else {else_branch}")
+                } else {
+                    format!("if {condition} {{ {then_branch} }} else {{ {else_branch} }}")
+                }
+            }
+        }
+    }
+
+    fn render_packed_value_if_branch(
+        &mut self,
+        branch: &ValueIfBranch,
+        fields: &[StructField],
+        columns: &[PackedColumn],
+        raws: &[String],
+    ) -> String {
+        match branch {
+            ValueIfBranch::Store(stores) => {
+                let by_temp: BTreeMap<&str, &Value> = stores
+                    .iter()
+                    .map(|(temp, value)| (temp.as_str(), value))
+                    .collect();
+                let values: Vec<String> = raws
+                    .iter()
+                    .zip(columns)
+                    .map(|(raw, column)| {
+                        let Some(value) = by_temp.get(raw.as_str()) else {
+                            return "0".to_owned();
+                        };
+                        if column.ty == "bool" {
+                            literal_bool(value)
+                                .map_or_else(|| self.value(value), |flag| flag.to_string())
+                        } else {
+                            self.value(value)
+                        }
+                    })
+                    .collect();
+                render_struct_literal(fields, columns, &values, &mut Vec::new())
+            }
+            ValueIfBranch::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let condition = self.value(condition);
+                let then_branch =
+                    self.render_packed_value_if_branch(then_branch, fields, columns, raws);
+                let is_chain = matches!(else_branch.as_ref(), ValueIfBranch::If { .. });
+                let else_branch =
+                    self.render_packed_value_if_branch(else_branch, fields, columns, raws);
+                if is_chain {
+                    format!("if {condition} {{ {then_branch} }} else {else_branch}")
+                } else {
+                    format!("if {condition} {{ {then_branch} }} else {{ {else_branch} }}")
+                }
+            }
+        }
+    }
+
     fn while_condition(&mut self, block: &Block) -> String {
         // `while c` is lowered as `repeat until (not c)`; undo that here.
         let condition = block.inputs.get("CONDITION").cloned();
@@ -2081,9 +2397,38 @@ impl Emitter<'_> {
                     args.push(value);
                 }
                 FnParamTy::Struct { fields, leaves, .. } => {
-                    let mut values = BTreeMap::new();
+                    let mut leaf_inputs = Vec::with_capacity(leaves.len());
                     for leaf in leaves {
-                        let value = ids.get(cursor).map_or_else(
+                        let input = ids.get(cursor).and_then(|id| block.inputs.get(id)).cloned();
+                        leaf_inputs.push((leaf, cursor, input));
+                        cursor += 1;
+                    }
+                    let raws: Option<Vec<String>> = leaf_inputs
+                        .iter()
+                        .map(|(_, _, input)| {
+                            input
+                                .as_ref()
+                                .and_then(|value| value_variable_name(self.target, value))
+                        })
+                        .collect();
+                    if let Some(raws) = raws {
+                        if let Some(value_if) = self.struct_value_if_for(&raws) {
+                            let entries: Vec<(Vec<String>, &'static str, String)> = leaves
+                                .iter()
+                                .zip(raws)
+                                .map(|(leaf, raw)| (leaf.path.clone(), leaf.ty, raw))
+                                .collect();
+                            args.push(self.render_struct_value_if_branch(
+                                &value_if.branch,
+                                fields,
+                                &entries,
+                            ));
+                            continue;
+                        }
+                    }
+                    let mut values = BTreeMap::new();
+                    for (leaf, index, _) in &leaf_inputs {
+                        let value = ids.get(*index).map_or_else(
                             || "0.0".to_owned(),
                             |id| {
                                 if leaf.ty == "bool" {
@@ -2097,7 +2442,6 @@ impl Emitter<'_> {
                             },
                         );
                         values.insert(leaf.path.clone(), value);
-                        cursor += 1;
                     }
                     args.push(render_struct_var_literal(fields, &values, &mut Vec::new()));
                 }
@@ -2225,16 +2569,33 @@ impl Emitter<'_> {
             chain.push(block.clone());
             next = block.next.clone();
         }
-        let mut values = Vec::with_capacity(width);
-        for (index, (block, column)) in chain.iter().zip(&columns).enumerate() {
+        for (block, column) in chain.iter().zip(&columns) {
             if field_text(block, "LIST").as_deref() != Some(column.scratch.as_str()) {
                 return None;
             }
-            values.push(self.packed_column_item(group, index, block, "ITEM"));
         }
         let fields = self.groups[group].fields.clone();
-        let mut prefix = Vec::new();
-        let literal = render_struct_literal(&fields, &columns, &values, &mut prefix);
+        let raws: Option<Vec<String>> = chain
+            .iter()
+            .map(|block| {
+                block
+                    .inputs
+                    .get("ITEM")
+                    .and_then(|value| value_variable_name(self.target, value))
+            })
+            .collect();
+        let value_if = raws
+            .as_ref()
+            .and_then(|raws| self.struct_value_if_for(raws));
+        let literal = if let (Some(raws), Some(value_if)) = (raws.as_ref(), value_if) {
+            self.render_packed_value_if_branch(&value_if.branch, &fields, &columns, raws)
+        } else {
+            let mut values = Vec::with_capacity(width);
+            for (index, (block, _column)) in chain.iter().zip(&columns).enumerate() {
+                values.push(self.packed_column_item(group, index, block, "ITEM"));
+            }
+            render_struct_literal(&fields, &columns, &values, &mut Vec::new())
+        };
         let base = self.groups[group].base.clone();
         let base = self.name(&base);
         Some((format!("add_to({base}, {literal})"), next))
@@ -2364,6 +2725,193 @@ impl Emitter<'_> {
             self.warnings.push(message);
         }
     }
+}
+
+/// Finds lowered scalar value-position `if` expressions that match codegen's exact shape.
+fn detect_value_ifs(target: &Target) -> Vec<ValueIf> {
+    let mut found = Vec::new();
+    for id in target.blocks.keys() {
+        if target
+            .blocks
+            .get(id)
+            .is_some_and(|block| block.opcode == "control_if_else")
+        {
+            if let Some(value_if) = match_value_if(target, id) {
+                found.push(value_if);
+            }
+        }
+    }
+    found.sort_by(|left, right| left.start.cmp(&right.start));
+    found
+}
+
+/// Matches one `control_if_else` chain: every branch is a single store into the same
+/// temporary, either directly or through an `else if` chain, and exactly one statement
+/// outside the construct reads that temporary.
+fn match_value_if(target: &Target, start: &str) -> Option<ValueIf> {
+    let block = target.blocks.get(start)?;
+    if block.opcode != "control_if_else" {
+        return None;
+    }
+    let mut construct = BTreeSet::new();
+    let mut temps = None;
+    let branch = match_value_if_chain(target, start, &mut temps, &mut construct, 0)?;
+    let temps = temps?;
+    let after = block.next.clone()?;
+    for temp in &temps {
+        let outside = target
+            .blocks
+            .iter()
+            .filter(|(id, block)| {
+                !construct.contains(*id) && block_references_variable(block, temp)
+            })
+            .count();
+        if outside != 1 || !chain_reads_variable(target, &after, temp, 8) {
+            return None;
+        }
+    }
+    Some(ValueIf {
+        start: start.to_owned(),
+        after: Some(after),
+        temps,
+        branch,
+    })
+}
+
+fn match_value_if_chain(
+    target: &Target,
+    id: &str,
+    temps: &mut Option<Vec<String>>,
+    construct: &mut BTreeSet<Id>,
+    depth: usize,
+) -> Option<ValueIfBranch> {
+    if depth > 32 {
+        return None;
+    }
+    let block = target.blocks.get(id)?.clone();
+    if block.opcode != "control_if_else" || !construct.insert(id.to_owned()) {
+        return None;
+    }
+    let condition = block.inputs.get("CONDITION")?.clone();
+    collect_reporters(target, Some(&condition), construct);
+    let then_branch = match_value_if_branch(
+        target,
+        block.inputs.get("SUBSTACK")?,
+        temps,
+        construct,
+        depth,
+    )?;
+    let else_branch = match_value_if_branch(
+        target,
+        block.inputs.get("SUBSTACK2")?,
+        temps,
+        construct,
+        depth,
+    )?;
+    Some(ValueIfBranch::If {
+        condition,
+        then_branch: Box::new(then_branch),
+        else_branch: Box::new(else_branch),
+    })
+}
+
+fn match_value_if_branch(
+    target: &Target,
+    input: &Value,
+    temps: &mut Option<Vec<String>>,
+    construct: &mut BTreeSet<Id>,
+    depth: usize,
+) -> Option<ValueIfBranch> {
+    let first = value_block_id(input)?;
+    let block = target.blocks.get(&first)?.clone();
+    if block.opcode == "control_if_else" {
+        if block.next.is_some() {
+            return None;
+        }
+        return match_value_if_chain(target, &first, temps, construct, depth + 1);
+    }
+    if block.opcode != "data_setvariableto" {
+        return None;
+    }
+    let mut stores = Vec::new();
+    let mut cursor = Some(first);
+    while let Some(id) = cursor {
+        let block = target.blocks.get(&id)?.clone();
+        if block.opcode != "data_setvariableto" {
+            return None;
+        }
+        let raw = field_text(&block, "VARIABLE")?;
+        if !raw.starts_with("__heddle_tmp_") {
+            return None;
+        }
+        let value = block.inputs.get("VALUE")?.clone();
+        if stores.iter().any(|(seen, _)| *seen == raw) {
+            return None;
+        }
+        construct.insert(id.clone());
+        collect_reporters(target, Some(&value), construct);
+        stores.push((raw, value));
+        cursor = block.next.clone();
+    }
+    let names: Vec<String> = stores.iter().map(|(raw, _)| raw.clone()).collect();
+    match temps {
+        Some(expected) if *expected != names => return None,
+        Some(_) => {}
+        None => *temps = Some(names),
+    }
+    Some(ValueIfBranch::Store(stores))
+}
+
+/// Whether a block subtree (following reporter inputs) reads a Scratch variable.
+fn block_reads_variable(target: &Target, block: &Block, raw: &str, depth: usize) -> bool {
+    if field_text(block, "VARIABLE").as_deref() == Some(raw) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    block
+        .inputs
+        .values()
+        .any(|value| value_reads_variable_deep(target, value, raw, depth - 1))
+}
+
+/// Whether a statement chain starting at `first` reads a Scratch variable.
+fn chain_reads_variable(target: &Target, first: &str, raw: &str, depth: usize) -> bool {
+    let mut cursor = Some(first.to_owned());
+    for _ in 0..4096 {
+        let Some(id) = cursor else {
+            return false;
+        };
+        let Some(block) = target.blocks.get(&id) else {
+            return false;
+        };
+        if block_reads_variable(target, block, raw, depth) {
+            return true;
+        }
+        cursor = block.next.clone();
+    }
+    false
+}
+
+fn value_reads_variable_deep(target: &Target, value: &Value, raw: &str, depth: usize) -> bool {
+    if value_references_variable(value, raw) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let Some(parts) = value.as_array() else {
+        return false;
+    };
+    if !matches!(parts.first().and_then(Value::as_u64), Some(1..=3)) {
+        return false;
+    }
+    parts
+        .get(1)
+        .and_then(Value::as_str)
+        .and_then(|id| target.blocks.get(id))
+        .is_some_and(|block| block_reads_variable(target, block, raw, depth - 1))
 }
 
 /// Finds lowered `contains` row scans that match codegen's exact shape.
@@ -4393,6 +4941,16 @@ fn value_block_id(value: &Value) -> Option<Id> {
 
 fn substack_start_id(block: &Block) -> Option<Id> {
     value_block_id(block.inputs.get("SUBSTACK")?)
+}
+
+/// The Scratch variable name when an input is a plain variable reporter, else `None`.
+fn value_variable_name(target: &Target, value: &Value) -> Option<String> {
+    let id = value_block_id(value)?;
+    let block = target.blocks.get(&id)?;
+    if block.opcode != "data_variable" {
+        return None;
+    }
+    field_text(block, "VARIABLE")
 }
 
 fn last_in_chain(target: &Target, first: &str) -> Option<Id> {

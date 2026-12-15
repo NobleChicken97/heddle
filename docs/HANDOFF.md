@@ -65,7 +65,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 303 tests: 42 syntax, 34 hir, 97 codegen (95 unit plus the 2 IR round-trip), 27 ir,
+- 305 tests: 42 syntax, 34 hir, 99 codegen (97 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -175,6 +175,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: value-position `if` expressions reconstruct inline.** A matched
+  `control_if_else` chain whose branches store one shared `__heddle_tmp_N` and whose next
+  statement reads it once becomes an inline `if c { a } else { b }` expression (`else if`
+  chains included, a missing `else` renders its type default), with the temporary hidden;
+  struct-valued ifs whose leaf temporaries are consumed directly by a packed `add_to` or a
+  struct procedure call rebuild as one struct-valued inline `if` with per-branch `.{ ... }`
+  literals, while extra branch statements or struct-variable assignment copies stay flat.
+  Two codegen tests pin both reconstructed and flat shapes, and
+  `tests/fixtures/roundtrip/if_expr.hd` round-trips through a VM diff in CI (305 tests).
 - **Decompiler: dead struct definitions for hidden loop variables are dropped.** Struct
   definitions are now collected after scripts render, skipping struct variables whose
   declaration the emitter hid (fused packed loop variables) and the nested helper types
@@ -803,15 +812,17 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct value-position `if` expressions.** Codegen lowers a value
-   `if` to a `control_if_else` whose branches assign a shared `__heddle_tmp_N` (a missing
-   else writes the type's default) and consumers read that temporary; decompile currently
-   emits the temporary declaration, the `if` statement and a separate assignment. Recognize
-   codegen's exact shape (one shared temporary assigned on every branch, consumed in an
-   expression or assignment, no other reads, and `else if` chains still writing the same
-   temporary), render the expression inline as `if c { a } else { b }` (and struct-valued
-   leaves if the shape is unambiguous), hide the temporary, add a codegen test, and
-   round-trip an `if`-expression fixture through a VM diff in CI.
+1. **Decompiler: reconstruct a struct-valued `if` assigned to a struct variable.** A
+   matched struct-valued value-if whose leaves feed `let w: Vec2 = if c { .{...} } else
+   { .{...} }` is lowered by `assign_struct_expr` into leaf temporaries, then
+   `__heddle_tmp_M = __heddle_tmp_N` copies per leaf in field order, then one store per
+   destination leaf (`w.x = __heddle_tmp_M`, `w.y = ...`); the current slice handles only
+   direct struct-literal consumers (packed `add_to` and struct call arguments), so this
+   shape stays flat with temporaries declared. Recognize the exact copy-then-field-store
+   sequence after a matched struct-valued value-if when every leaf temporary is consumed
+   once and the destination paths line up with the branch literal fields, fuse it into one
+   `w = if c { .{ ... } } else { .{ ... } }` assignment, hide the copy temporaries, add a
+   codegen test, and round-trip a fixture through a VM diff in CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
