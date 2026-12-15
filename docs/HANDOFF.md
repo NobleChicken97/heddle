@@ -1,14 +1,16 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** `main` at `a7205bd`, working tree clean, CI run
->   [49488729676](https://github.com/NobleChicken97/heddle/actions/runs/49488729676) green (8/8).
+> - **Safe state:** `main` at `913860e`, working tree clean, CI run
+>   [49489402931](https://github.com/NobleChicken97/heddle/actions/runs/49489402931) green (8/8).
 >   266 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `heddle-pkg` parses `heddle.json` manifests marking target
 >   variables private; `heddle-opt` prunes only marked-private variables no block or monitor
 >   references; unmarked unused variables survive and a build with no manifest is unchanged;
 >   `--manifest PATH` overrides discovery in the first source root; marks naming unknown
->   targets or variables now fail the build; CI covers the fixture end to end; ADR-0014.
+>   targets or variables now fail `build`/`run`/`test`/`bench`; `heddle bench` measures the
+>   same manifest-aware build and reports `pruned`; CI covers the fixture end to end;
+>   ADR-0014.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -94,9 +96,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49488729676](https://github.com/NobleChicken97/heddle/actions/runs/49488729676)
-  on `a7205bd` (manifest unknown-mark diagnostics): 8/8, including MSRV 1.85, macOS,
-  Windows and the real-VM e2e job.
+- Latest green run: [49489402931](https://github.com/NobleChicken97/heddle/actions/runs/49489402931)
+  on `913860e` (manifest-aware `heddle bench`): 8/8, including MSRV 1.85, macOS, Windows and
+  the real-VM e2e job.
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
