@@ -1558,6 +1558,9 @@ impl Emitter<'_> {
                         "operator_equals" => Some("!="),
                         "operator_gt" => Some("<="),
                         "operator_lt" => Some(">="),
+                        "operator_not_equal" => Some("=="),
+                        "operator_le" => Some(">"),
+                        "operator_ge" => Some("<"),
                         _ => None,
                     } {
                         let left = self.input(&inner, "OPERAND1");
@@ -6989,16 +6992,24 @@ mod tests {
         hat.next = Some("s1".to_owned());
 
         let cases = [
-            ("s1", "s2", "c1", "operator_not_equal", 1.0, 2.0),
-            ("s2", "s3", "c2", "operator_le", 1.0, 2.0),
-            ("s3", "y", "c3", "operator_ge", 3.0, 2.0),
+            ("s1", "s2", "c1", "operator_not_equal", 1.0, 2.0, false),
+            ("s2", "s3", "c2", "operator_le", 1.0, 2.0, false),
+            ("s3", "s4", "c3", "operator_ge", 3.0, 2.0, false),
+            ("s4", "s5", "c4", "operator_not_equal", 1.0, 2.0, true),
+            ("s5", "s6", "c5", "operator_le", 1.0, 2.0, true),
+            ("s6", "y", "c6", "operator_ge", 3.0, 2.0, true),
         ];
-        for (id, next, cond_id, opcode, left, right) in cases {
+        for (id, next, cond_id, opcode, left, right, negated) in cases {
+            let value_id = if negated {
+                format!("{cond_id}_not")
+            } else {
+                cond_id.to_owned()
+            };
             let mut set = Block::new("data_setvariableto");
             set.fields
                 .insert("VARIABLE".to_owned(), json!(["flag", "v1"]));
             set.inputs
-                .insert("VALUE".to_owned(), json!([3, cond_id, [10, "false"]]));
+                .insert("VALUE".to_owned(), json!([3, value_id, [10, "false"]]));
             set.parent = Some("h".to_owned());
             set.next = Some(next.to_owned());
 
@@ -7007,16 +7018,28 @@ mod tests {
                 .insert("OPERAND1".to_owned(), input::number(left));
             cond.inputs
                 .insert("OPERAND2".to_owned(), input::number(right));
-            cond.parent = Some(id.to_owned());
+            cond.parent = Some(if negated {
+                format!("{cond_id}_not")
+            } else {
+                id.to_owned()
+            });
 
             sprite.blocks.insert(id.to_owned(), set);
             sprite.blocks.insert(cond_id.to_owned(), cond);
+
+            if negated {
+                let mut not = Block::new("operator_not");
+                not.inputs
+                    .insert("OPERAND".to_owned(), input::block(cond_id));
+                not.parent = Some(id.to_owned());
+                sprite.blocks.insert(format!("{cond_id}_not"), not);
+            }
         }
 
         let mut say = Block::new("looks_say");
         say.inputs
             .insert("MESSAGE".to_owned(), input::over_text("read"));
-        say.parent = Some("s3".to_owned());
+        say.parent = Some("s6".to_owned());
         let mut read = Block::new("data_variable");
         read.fields
             .insert("VARIABLE".to_owned(), json!(["flag", "v1"]));
@@ -7036,6 +7059,9 @@ mod tests {
         assert!(source.contains("flag = (1 != 2)"), "{source}");
         assert!(source.contains("flag = (1 <= 2)"), "{source}");
         assert!(source.contains("flag = (3 >= 2)"), "{source}");
+        assert!(source.contains("flag = (1 == 2)"), "{source}");
+        assert!(source.contains("flag = (1 > 2)"), "{source}");
+        assert!(source.contains("flag = (3 < 2)"), "{source}");
         let parsed = heddle_syntax::parse(source);
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
     }

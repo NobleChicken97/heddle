@@ -56,7 +56,8 @@ and every build is byte-for-byte reproducible.
 > loop variables are dropped),
 > sound statements and their menus, math intrinsics (`sqrt`, `floor`, `round`, ...),
 > composed `!=`, `<=` and `>=` comparisons plus raw Scratch `operator_not_equal`,
-> `operator_le` and `operator_ge` reporters back to their operators,
+> `operator_le` and `operator_ge` reporters back to their operators (with `operator_not`
+> around either form folded to the negated operator),
 > scalarised struct variables (sprite, global and local, with stage variables emitted as
 > `global` declarations), struct procedure parameters and returns as typed struct
 > signatures with call results rendered as one assignment or dotted field access, scalar

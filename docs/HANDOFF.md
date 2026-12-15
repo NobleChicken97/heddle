@@ -6,11 +6,11 @@
 >   (gate + build/determinism/real VM); 313 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** decompile reconstructs raw Scratch `operator_not_equal`,
->   `operator_le` and `operator_ge` reporters as `!=`, `<=` and `>=` in the `(left op right)`
->   form and treats them as boolean reporters; a decompile unit test builds all three and
->   checks the source parses. Next slice folds `operator_not` around a raw comparison
->   (`not(not_equal) -> ==`, `not(le) -> >`, `not(ge) -> <`) while leaving Heddle's composed
->   path unchanged.
+>   `operator_le` and `operator_ge` reporters as `!=`, `<=` and `>=` (and folds `operator_not`
+>   around them to `==`, `>`, `<`) in the `(left op right)` form, counting them as boolean
+>   reporters; a decompile unit test builds all six cases and checks the source parses.
+>   Next slice makes the `bounce` example rebuild structurally identical by preserving stored
+>   initial-value formatting (`0` vs `0.0` for `step.x`/`step.y`).
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -216,6 +216,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: negated raw comparisons fold to the negated operator.** `operator_not` now
+  maps a raw `operator_not_equal` operand to `==`, `operator_le` to `>` and `operator_ge` to
+  `<`, in the same `(left op right)` form; the decompile unit test extends to all six raw and
+  negated raw cases and still checks the source parses (313 tests).
 - **Decompiler: raw Scratch comparison reporters reconstruct as operators.** `block_expression`
   maps `operator_not_equal` -> `!=`, `operator_le` -> `<=` and `operator_ge` -> `>=` in the
   same `(left op right)` form as equals/lt/gt, and `block_is_boolean` counts them as boolean
@@ -914,13 +918,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: fold `operator_not` around a raw comparison.** `operator_not` currently
-   maps only codegen's composed `operator_equals`/`operator_gt`/`operator_lt` operands to
-   `!=`/`<=`/`>=`. An external `.sb3` may also wrap the raw `operator_not_equal`,
-   `operator_le` or `operator_ge` reporters in `operator_not`; rewrite those to the negated
-   operator (`==`, `>`, `<`) in the same `(left op right)` form, add a decompile unit test
-   covering all three and asserting the source parses, and leave Heddle's composed path
-   unchanged.
+1. **Decompiler: make the `bounce` example rebuild structurally identical.** The aggregate
+   round trip notes that `bounce` differs only in stored initial-value formatting (`0` vs `0.0`
+   for `step.x`/`step.y`). Find what the decompiler writes for a numeric stored initialiser
+   versus what codegen stores, preserve the original literal shape (or normalise both sides)
+   so decompile -> build has no structural difference, and keep the VM trace unchanged.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
