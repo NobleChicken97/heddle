@@ -1526,18 +1526,21 @@ impl Emitter<'_> {
                 let value = self.input(&block, "NUM");
                 format!("{name}({value})")
             }
-            "operator_add" | "operator_subtract" | "operator_multiply" | "operator_divide"
-            | "operator_mod" => {
+            "operator_add" | "operator_subtract" | "operator_multiply" | "operator_divide" => {
                 let operator = match block.opcode.as_str() {
                     "operator_add" => "+",
                     "operator_subtract" => "-",
                     "operator_multiply" => "*",
-                    "operator_divide" => "/",
-                    _ => "%",
+                    _ => "/",
                 };
                 let left = self.input(&block, "NUM1");
                 let right = self.input(&block, "NUM2");
                 format!("({left} {operator} {right})")
+            }
+            "operator_mod" => {
+                let left = self.input(&block, "NUM1");
+                let right = self.input(&block, "NUM2");
+                format!("intrinsic::modulo({left}, {right})")
             }
             "operator_equals" | "operator_lt" | "operator_gt" | "operator_not_equal"
             | "operator_le" | "operator_ge" => {
@@ -6528,6 +6531,47 @@ mod tests {
         assert!(source.contains("sqrt(16)"), "{source}");
         assert!(source.contains("round(2.6)"), "{source}");
 
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn decompiles_operator_mod_as_intrinsic_modulo() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("n".to_owned(), json!(0)));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+        hat.next = Some("s".to_owned());
+
+        let mut set = Block::new("data_setvariableto");
+        set.fields.insert("VARIABLE".to_owned(), json!(["n", "v1"]));
+        set.inputs
+            .insert("VALUE".to_owned(), json!([3, "mod", [4, "0"]]));
+        set.parent = Some("h".to_owned());
+
+        let mut modulo = Block::new("operator_mod");
+        modulo.inputs.insert("NUM1".to_owned(), input::number(5.0));
+        modulo.inputs.insert("NUM2".to_owned(), input::number(2.0));
+        modulo.parent = Some("s".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("s".to_owned(), set);
+        sprite.blocks.insert("mod".to_owned(), modulo);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(
+            source.contains("intrinsic::modulo(5, 2)"),
+            "operator_mod must decompile to the intrinsic call: {source}"
+        );
         let parsed = heddle_syntax::parse(source);
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
     }

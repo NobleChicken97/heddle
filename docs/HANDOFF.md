@@ -5,12 +5,12 @@
 >   [49569833682](https://github.com/NobleChicken97/heddle/actions/runs/49569833682) green
 >   (gate + build/determinism/real VM); 316 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** decompile declares a scalar variable whose stored value is
->   the integer zero without an initialiser, so `hello`, `compare` and `optimize` keep their
->   default integer zero; every example and the aggregate now rebuild with no structural
->   differences, and CI asserts `heddle diff` before each VM diff. Next slice decompiles
->   `operator_mod` as `intrinsic::modulo(a, b)` so `math.hd` rebuilds structurally identical
->   instead of folding `7 % 4`.
+> - **Shipped in this slice:** decompile renders `operator_mod` as
+>   `intrinsic::modulo(a, b)` instead of `(a % b)`, so rebuilding no longer constant-folds
+>   `7 % 4` away and `math.hd` rebuilds structurally identical; a decompile unit test covers
+>   the call and CI asserts `heddle diff` for `math.hd`. Next slice makes `struct_fn.hd`
+>   rebuild structurally identical by hiding the extra `call_N` temporary and `control_stop`
+>   block seen in its round trip.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -73,8 +73,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 316 tests: 42 syntax, 34 hir, 106 codegen (104 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 36 sb3, 11 vmt, 7 driver, 5 pkg.
+- 317 tests: 42 syntax, 34 hir, 106 codegen (104 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -226,6 +226,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: `operator_mod` reconstructs as `intrinsic::modulo`.** The mod operator now
+  renders as `intrinsic::modulo(a, b)` instead of `(a % b)`, so rebuilding keeps
+  `operator_mod` rather than constant-folding `7 % 4` away; a decompile unit test covers the
+  call and `tests/fixtures/roundtrip/math.hd` now reports no structural differences in CI
+  (`heddle diff`) while its VM diff still matches (317 tests).
 - **Decompiler: default scalar variables omit their initialiser.** A scalar Scratch variable
   whose stored value is the integer zero (a default or hoisted-local variable) is declared
   without `= 0`, `= ""` or `= false`, so rebuilding keeps the default integer zero instead of
@@ -941,13 +946,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct `operator_mod` as `intrinsic::modulo`.** `math.hd` compiles
-   `intrinsic::modulo(7.0, 4.0)` to `operator_mod`, but the decompiler renders `operator_mod`
-   as `(7 % 4)`, which rebuild folds to `3`, so the `math` fixture still differs structurally
-   (`operator_mod: 1 -> 0`). Render `operator_mod` as `intrinsic::modulo(a, b)` (matching the
-   source form and preserving the opcode), add/update a decompile unit test, and assert
-   `heddle diff` reports no structural differences for `math.hd` in CI while the VM trace
-   still matches.
+1. **Decompiler: make the `struct_fn` round-trip fixture rebuild structurally identical.**
+   `tests/fixtures/roundtrip/struct_fn.hd` rebuilds with 4 structural differences: an extra
+   `call_N` variable (0), a `control_stop` count of 2 -> 1, and one extra `data_setvariableto`
+   and `data_variable`. Find why the decompiled struct-returning function leaves an extra
+   call temporary / stop block, reconstruct the shape (or hide the temporary/stop when it is
+   codegen's return-slot plumbing) without changing Heddle's semantics, add a codegen or
+   decompile test, and add `heddle diff dist/rt-struct-fn.sb3 dist/rt-struct-fn-2.sb3` to CI
+   while its VM diff still matches.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -962,9 +968,9 @@ it if asynchronous tests become supported.
   --calibrate` on the machine that matters, and treat a change in the arithmetic/read ratio
   as a reason to re-check the hoisting break-even.
 - A decompiled aggregate is behaviourally equal and structurally identical, and every
-  example rebuilds with no structural differences (`heddle diff` asserts this in CI). The
-  `struct_fn` round-trip fixture still differs structurally (an extra `call_N` temporary and
-  `control_stop` block); its VM trace matches (principle 6: the VM is the oracle).
+  example rebuilds with no structural differences (`heddle diff` asserts this in CI).
+  `tests/fixtures/roundtrip/struct_fn.hd` still differs structurally (an extra `call_N`
+  temporary and `control_stop` block); its VM trace matches (principle 6: the VM is the oracle).
 - Decompiler: a group whose appends are partial or reordered (or whose field path
   conflicts) stays flat.
 - Hoisting: dead-declaration elimination (variables and lists) exists only behind a

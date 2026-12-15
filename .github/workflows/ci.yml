@@ -572,7 +572,9 @@ jobs:
           grep -q "floor(1.9)" dist/rt-math.hd
           grep -q "ceil(1.2)" dist/rt-math.hd
           grep -q "round(2.6)" dist/rt-math.hd
+          grep -q "intrinsic::modulo(7, 4)" dist/rt-math.hd
           cargo run -q -p heddle-cli -- build dist/rt-math.hd --out dist/rt-math-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-math.sb3 dist/rt-math-2.sb3
           node tools/vm-probe/diff.js dist/rt-math.sb3 dist/rt-math-2.sb3 --steps 40 --normalise
           # Value-position if expressions decompile inline, hiding the temporary, and
           # scalar and struct-valued forms behave the same after rebuilding.

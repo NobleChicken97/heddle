@@ -54,7 +54,8 @@ and every build is byte-for-byte reproducible.
 > name reused by a second loop; lowered heads fuse back with the loop variable or its leaf
 > variables and the index temporary hidden, and struct definitions used only by hidden
 > loop variables are dropped),
-> sound statements and their menus, math intrinsics (`sqrt`, `floor`, `round`, ...),
+> sound statements and their menus, math intrinsics (`sqrt`, `floor`, `round`,
+> `intrinsic::modulo`, ...),
 > composed `!=`, `<=` and `>=` comparisons plus raw Scratch `operator_not_equal`,
 > `operator_le` and `operator_ge` reporters back to their operators (with `operator_not`
 > around either form folded to the negated operator),
