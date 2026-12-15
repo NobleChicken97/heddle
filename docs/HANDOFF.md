@@ -1,16 +1,16 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `40c7eb3`, working tree clean, CI run
->   [49590327592](https://github.com/NobleChicken97/heddle/actions/runs/49590327592) green
->   (gate + build/determinism/real VM); 319 tests. Quick check: `cargo test --workspace`; the
+> - **Safe state:** code state `8e78815`, working tree clean, CI run
+>   [49596503174](https://github.com/NobleChicken97/heddle/actions/runs/49596503174) green
+>   (gate + build/determinism/real VM); 332 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** CI now runs `heddle diff` before the VM diff for every
->   round-trip fixture step, so all 17 fixtures under `tests/fixtures/roundtrip` enforce
->   structural equality on top of behaviour (all report no structural differences). Next
->   slice starts M8 with a minimal `heddle-lsp` stdio JSON-RPC server: initialize/shutdown
->   plus `publishDiagnostics` on open/change using `heddle-driver` analysis, with a framing
->   test and no completions yet.
+> - **Shipped in this slice:** `heddle-lsp` is now a minimal stdio JSON-RPC server:
+>   Content-Length framing, `initialize`/`initialized`/`shutdown`/`exit`, and
+>   `textDocument/publishDiagnostics` on `didOpen`/`didChange` from
+>   `heddle-driver::check_text`, with framing, server and real-process stdio tests.
+>   Next slice moves workspace analysis (collect + `heddle-hir` analyze) into
+>   `heddle-driver` and publishes those diagnostics from the LSP.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -251,6 +251,15 @@ heddle-lsp                                # stdio JSON-RPC: lifecycle + diagnost
 
 ## What just landed
 
+- **M8: minimal `heddle-lsp` stdio diagnostics server.** `heddle-driver` exposes
+  `check_text(path, text)` over its parse diagnostics so unsaved buffers never touch disk.
+  `heddle-lsp` has a Content-Length framed transport (case-insensitive headers, split and
+  batched messages, errors on a missing `Content-Length`), a serve loop handling
+  `initialize`/`initialized`/`shutdown`/`exit` plus `didOpen`/`didChange` publishing
+  `publishDiagnostics` with zero-based UTF-16 positions, and a `heddle-lsp` binary. Framing
+  and server unit tests cover partial/multiple messages, lifecycle exit codes, diagnostics,
+  unknown methods and UTF-16 positions; `crates/heddle-lsp/tests/stdio.rs` drives the real
+  binary over pipes, and the e2e CI job runs it. No completions, hover, symbols or salsa yet.
 - **CI: every round-trip fixture enforces structural equality.** The decompile step now runs
   `heddle diff` before the VM diff for the remaining fixture steps (`nested_packed`,
   `packed_contains`, `struct_vars`, `size`, `mouse`, `sound`, `menus`, `wait`, `for_packed`,
