@@ -1,14 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `40fb94e`, working tree clean, CI run
->   [49517578454](https://github.com/NobleChicken97/heddle/actions/runs/49517578454) green
->   (8/8); 293 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** value-position `if` expressions lower to a temporary and
->   `control_if_else` (else-if reuses it, missing else writes the default, struct branches
->   get one temporary per leaf), so `std/math.hd`'s `abs`/`min`/`max`/`sign` and
->   `std/vec2.hd`'s `normalized` build; `use_std.hd` VM-verifies them in CI.
->   Next slice lowers `for` over a list.
+> - **Safe state:** code state `e045b22`, working tree clean, CI run
+>   [49519217703](https://github.com/NobleChicken97/heddle/actions/runs/49519217703) green
+>   (8/8); 296 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `for x in xs` iterates a list with a zero-based temporary
+>   index (scalar elements or a packed struct row copied column by column into a fresh
+>   loop-local struct variable); `use_std.hd` VM-verifies scalar and packed loops in CI.
+>   Next slice handles custom-block name collisions across modules.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -95,7 +94,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49517578454](https://github.com/NobleChicken97/heddle/actions/runs/49517578454)
+- Latest green run: [49519217703](https://github.com/NobleChicken97/heddle/actions/runs/49519217703)
+  on `e045b22` (`for` over a list): 8/8, including MSRV 1.85, macOS, Windows and
+  the real-VM e2e job.
+- Earlier green run: [49517578454](https://github.com/NobleChicken97/heddle/actions/runs/49517578454)
   on `40fb94e` (value-position `if`): 8/8, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
 - Earlier green run: [49514662883](https://github.com/NobleChicken97/heddle/actions/runs/49514662883)
