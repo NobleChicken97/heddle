@@ -932,6 +932,7 @@ impl Emitter<'_> {
             return;
         }
 
+        let body_start = self.out.len();
         let mut cursor = start;
         while let Some(id) = cursor {
             if stop == Some(id.as_str()) {
@@ -1112,7 +1113,7 @@ impl Emitter<'_> {
                                 self.fused_struct_return(&fields, &leaves, &id)
                             {
                                 if tail && after.is_none() {
-                                    self.line(&literal);
+                                    self.tail_line(&literal, body_start);
                                 } else {
                                     self.line(&format!("return {literal}"));
                                 }
@@ -1142,7 +1143,7 @@ impl Emitter<'_> {
                         }
                     }
                     if tail && after.is_none() {
-                        self.line(&value);
+                        self.tail_line(&value, body_start);
                     } else {
                         self.line(&format!("return {value}"));
                     }
@@ -1989,7 +1990,7 @@ impl Emitter<'_> {
             } => {
                 let mut body = self.capture_branch_statements(start, tail, level);
                 let tail_value = self.render_store_value(stores, temp);
-                terminate_branch_statements(&mut body, &tail_value);
+                terminate_before_tail(&mut body, &tail_value);
                 body.push_str(&pad(level));
                 body.push_str(&tail_value);
                 body
@@ -2083,7 +2084,7 @@ impl Emitter<'_> {
             } => {
                 let mut body = self.capture_branch_statements(start, tail, level);
                 let tail_value = self.render_store_value(stores, temp);
-                terminate_branch_statements(&mut body, &tail_value);
+                terminate_before_tail(&mut body, &tail_value);
                 body.push_str(&pad(level));
                 body.push_str(&tail_value);
                 body
@@ -2340,7 +2341,7 @@ impl Emitter<'_> {
             } => {
                 let mut body = self.capture_branch_statements(start, tail, level);
                 let literal = self.render_struct_store(stores, fields, entries);
-                terminate_branch_statements(&mut body, &literal);
+                terminate_before_tail(&mut body, &literal);
                 body.push_str(&pad(level));
                 body.push_str(&literal);
                 body
@@ -2458,7 +2459,7 @@ impl Emitter<'_> {
             } => {
                 let mut body = self.capture_branch_statements(start, tail, level);
                 let literal = self.render_struct_store(stores, fields, entries);
-                terminate_branch_statements(&mut body, &literal);
+                terminate_before_tail(&mut body, &literal);
                 body.push_str(&pad(level));
                 body.push_str(&literal);
                 body
@@ -2514,7 +2515,7 @@ impl Emitter<'_> {
             } => {
                 let mut body = self.capture_branch_statements(start, tail, level);
                 let literal = self.render_packed_store(stores, ctx);
-                terminate_branch_statements(&mut body, &literal);
+                terminate_before_tail(&mut body, &literal);
                 body.push_str(&pad(level));
                 body.push_str(&literal);
                 body
@@ -2625,7 +2626,7 @@ impl Emitter<'_> {
             } => {
                 let mut body = self.capture_branch_statements(start, tail, level);
                 let literal = self.render_packed_store(stores, ctx);
-                terminate_branch_statements(&mut body, &literal);
+                terminate_before_tail(&mut body, &literal);
                 body.push_str(&pad(level));
                 body.push_str(&literal);
                 body
@@ -3223,6 +3224,15 @@ impl Emitter<'_> {
         self.out.push('\n');
     }
 
+    /// Emits a tail expression as the last line of a block, separating it from the
+    /// statement before it when the two would otherwise parse as one expression.
+    fn tail_line(&mut self, text: &str, body_start: usize) {
+        if self.out.len() > body_start {
+            terminate_before_tail(&mut self.out, text);
+        }
+        self.line(text);
+    }
+
     fn blank(&mut self) {
         if !self.out.is_empty() && !self.out.ends_with("\n\n") {
             self.out.push('\n');
@@ -3420,19 +3430,56 @@ fn pad(level: usize) -> String {
     "    ".repeat(level)
 }
 
-/// Inserts a statement separator when a branch tail starts with a token that would
-/// otherwise continue the last statement as a call or index expression.
-fn terminate_branch_statements(body: &mut String, tail: &str) {
-    if body.is_empty() || !(tail.starts_with('(') || tail.starts_with('[')) {
+/// Inserts a statement separator when a tail rendered on its own line starts with a
+/// token that would otherwise continue the previous statement: a call or index
+/// postfix, or a binary operator. Leaves the buffer unchanged when the previous
+/// line cannot be continued by that token.
+fn terminate_before_tail(buffer: &mut String, tail: &str) {
+    let tail = tail.trim_start();
+    let postfix = tail.starts_with('(') || tail.starts_with('[');
+    if !postfix && !starts_with_continuation_operator(tail) {
         return;
     }
-    if body.ends_with('\n') {
-        body.pop();
+    let Some(last) = buffer.lines().last() else {
+        return;
+    };
+    let last = last.trim_end();
+    if last.is_empty() || last.ends_with(';') || last.ends_with('{') {
+        return;
     }
-    if !body.ends_with(';') {
-        body.push(';');
+    let Some(end) = last.chars().last() else {
+        return;
+    };
+    let expression_end = end.is_alphanumeric() || matches!(end, '_' | ')' | ']' | '}' | '"');
+    if !expression_end {
+        return;
     }
-    body.push('\n');
+    // A lone `}` closes a block expression, which accepts an operator but not a
+    // call or index postfix.
+    if postfix && last == "}" {
+        return;
+    }
+    if buffer.ends_with('\n') {
+        buffer.pop();
+    }
+    buffer.push(';');
+    buffer.push('\n');
+}
+
+/// Whether an expression beginning with `tail` would continue a preceding binary or
+/// type-cast expression if no separator stood between them.
+fn starts_with_continuation_operator(tail: &str) -> bool {
+    const OPERATORS: [&str; 14] = [
+        "..", "||", "&&", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%",
+    ];
+    if OPERATORS.iter().any(|operator| tail.starts_with(operator)) {
+        return true;
+    }
+    tail.strip_prefix("as").is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_none_or(|character| !(character.is_alphanumeric() || character == '_'))
+    })
 }
 
 /// Whether a block subtree (following reporter inputs) reads a Scratch variable.

@@ -1,15 +1,15 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `cc3c2de`, working tree clean, CI run
->   [49550768378](https://github.com/NobleChicken97/heddle/actions/runs/49550768378) green
->   (8/8); 308 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** decompile reconstructs a packed struct append whose column
->   blocks arrive in any order as one `add_to(base, .{ ... })` literal with values in
->   declaration order; partial or duplicated runs stay flat. A codegen test covers the
->   reordered and partial-run cases, and `tests/fixtures/roundtrip/nested_packed.hd` adds a
->   reordered-field record through a VM diff in CI. Next slice generalises the statement
->   separator before parenthesised tails to procedure and block tails.
+> - **Safe state:** working tree clean, 309 tests; this slice's feature commit was pushed and
+>   its CI run is recorded under "Latest green run" (the docs commit that records it follows).
+>   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** decompile inserts a `;` between a statement and a block tail
+>   whose first token would otherwise continue it (`(`, `[`, or a binary operator), leaving
+>   output unchanged when the previous line or tail cannot continue; a codegen test covers a
+>   parenthesised function tail after an assignment, and `tests/fixtures/roundtrip/if_expr.hd`
+>   adds an `adjusted` function through a VM diff in CI. Next slice reconstructs scalar call
+>   temporaries inline.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -67,7 +67,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 308 tests: 42 syntax, 34 hir, 102 codegen (100 unit plus the 2 IR round-trip), 27 ir,
+- 309 tests: 42 syntax, 34 hir, 103 codegen (101 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -192,6 +192,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: a tail expression cannot continue the statement before it.** `body_until`
+  now tracks where a block body starts and emits function tails (scalar return values and
+  struct return literals) through `tail_line`, which calls `terminate_before_tail` when the
+  body emitted a statement; the same helper replaces `terminate_branch_statements` for
+  value-if branch blocks. It inserts `;` when the tail's first token is a postfix or binary
+  operator continuation (`(`, `[`, `..`, `&&`, `||`, comparisons, `+ - * / %`, `as`) and the
+  previous line ends in an expression (identifier, number, string, `)`, `]`, `}`), skips a
+  lone block-closing `}` before a postfix, and leaves output unchanged when nothing could
+  continue. A codegen test covers a parenthesised function tail after an assignment, and
+  `tests/fixtures/roundtrip/if_expr.hd` adds `adjusted` through a VM diff in CI (309 tests).
 - **Decompiler: packed struct appends in any column order reconstruct.** `add_order` now
   accepts a complete append run whose columns arrive in a different order from the first
   run (each record still needs every column exactly once, so partial or duplicated runs
@@ -858,16 +868,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: keep a parenthesised tail from continuing the statement before it.**
-   Heddle's parser is newline-insensitive, so a statement ending in an identifier or `)`
-   followed by a line starting with `(` parses as a call on that expression. Value-if
-   branches already insert `;` before such a tail (`terminate_branch_statements`), but
-   procedure and ordinary block tails (`body(..., tail: true)`) still rely on the source
-   form. Extend the separator rule to any tail expression rendered as the last line of a
-   block: when the previous emitted statement could be continued by the tail's first token
-   (`(`, `[`, or an operator), end that statement with `;`, and keep existing output
-   unchanged when it cannot. Add a codegen decompile test whose function tail is
-   parenthesised after an assignment, and a roundtrip fixture/VM diff extension.
+1. **Decompiler: reconstruct scalar call temporaries inline.** Codegen stores a
+   scalar-returning call's `{fn}$ret` into a per-call-site `call$N` temporary, and the
+   decompiler emits `let call_N: T = fn(...)` followed by reads of `call_N`. That keeps the
+   aggregate `function` example structurally different after a round trip because the
+   optimiser cannot re-inline a procedure called through a variable. When a call temporary
+   is assigned from one `procedures_call` expression and consumed once, hide its declaration
+   and render the call expression at the read (keeping evaluation order safe when
+   intervening statements have effects); leave multi-use or reordered temporaries in the
+   existing `let` form. Add a codegen decompile test and extend a roundtrip fixture through
+   a VM diff in CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

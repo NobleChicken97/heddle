@@ -23,6 +23,11 @@ sprite Cat {
         span.hi - span.lo
     }
 
+    fn adjusted(n: f64) -> f64 {
+        r = n + 1.0
+        r * 2.0
+    }
+
     when flag {
         n = -3.0
         let abs_n: f64 = if n < 0.0 {
@@ -93,6 +98,7 @@ sprite Cat {
             .{ lo: 0.0, hi: n }
         }
         r = r + region.hi - region.lo
+        r = adjusted(n)
         say(s)
     }
 }

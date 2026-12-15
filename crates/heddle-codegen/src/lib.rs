@@ -8244,6 +8244,46 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_function_tail_parenthesised_after_assignment_terminates_statement() {
+        let src = "sprite Cat {\n    var r: f64 = 0.0\n    fn scaled(x: f64) -> f64 {\n        r = x + 1.0\n        r * 2.0\n    }\n    when flag {\n        say(scaled(3.0))\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(
+            source.contains("r = (x + 1);\n        (r * 2)"),
+            "a parenthesised tail must not continue the assignment: {source}"
+        );
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-fn-tail.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
     fn decompiled_if_expression_without_a_tail_keeps_the_statement_form() {
         let src = "sprite Cat {\n    var n: f64 = 0.0\n    var y: f64 = 0.0\n    when flag {\n        let x: f64 = if n < 0.0 {\n            n = 1.0;\n        } else {\n            n\n        }\n        y = x\n    }\n}\n";
         let out = build(src);

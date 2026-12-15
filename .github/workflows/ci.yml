@@ -564,6 +564,8 @@ jobs:
           grep -qF "region = if (n < 0) { .{ hi: 0, lo: n } } else { .{ hi: n, lo: 0 } }" dist/rt-if-expr.hd
           grep -qF "add_to(spans, if (n < 0) { .{ lo: n, hi: 0 } } else { .{ lo: 0, hi: n } })" dist/rt-if-expr.hd
           grep -qF "width(if b { .{ lo: 1, hi: 2 } } else { .{ lo: 3, hi: 4 } })" dist/rt-if-expr.hd
+          # A function tail after a statement gets a separator so it does not continue it.
+          grep -qF "r = (n + 1);" dist/rt-if-expr.hd
           # Branches that run statements before their tail render as indented blocks.
           grep -qF "r = (r + if (n < 0) {" dist/rt-if-expr.hd
           grep -qF "bounded = if (r > 20) {" dist/rt-if-expr.hd

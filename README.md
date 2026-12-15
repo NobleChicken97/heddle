@@ -47,8 +47,9 @@ and every build is byte-for-byte reproducible.
 > value-position `if` expressions rendered inline (scalar temporaries hidden, `else if`
 > chains and missing-else defaults preserved, struct-valued `if`s consumed by a packed
 > `add_to`, a struct procedure call, or a struct variable assignment rebuilt as one inline
-> expression, and branches that run statements before their tail rendered as indented
-> blocks, with a branch that has no tail left in statement form), `for` loops over
+> expression, branches that run statements before their tail rendered as indented
+> blocks, with a branch that has no tail left in statement form, and a tail expression
+> that would otherwise continue the statement before it separated with `;`), `for` loops over
 > ranges, scalar lists and packed struct lists (including a loop variable
 > name reused by a second loop; lowered heads fuse back with the loop variable or its leaf
 > variables and the index temporary hidden, and struct definitions used only by hidden
