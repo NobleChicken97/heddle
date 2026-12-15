@@ -13,7 +13,8 @@ and every build is byte-for-byte reproducible.
 > **Status: M3 — code generation, plus a headless runner and source-level tests.**
 > Lexer, parser, and canonical formatter (M1), module
 > import plus type resolution (M2), and a working `.sb3` pipeline (M3) are in. `heddle
-> check` resolves modules, imports, declared types, and names across files; `heddle fmt`
+> check` resolves modules, imports, declared types, and names across files and rejects calls
+> to names that are neither declared functions nor lowered builtins; `heddle fmt`
 > rewrites source canonically; `heddle build` emits a Scratch project that runs in the
 > real VM, with procedures, `let` locals, structs scalarised to one Scratch variable per
 > leaf (nested `a.b.c` access, sprite-level and `global` struct variables like `var v:

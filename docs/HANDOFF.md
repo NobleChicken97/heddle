@@ -65,7 +65,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 278 tests: 42 syntax, 31 hir, 77 codegen (including the 2 IR round-trip), 27 ir,
+- 280 tests: 42 syntax, 33 hir, 77 codegen (including the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 30 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -136,6 +136,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Builtins: `check` rejects names with no codegen lowering.** Removed `self`, `pos`,
+  `costume`, `keys` and `axis` from `heddle_hir::BUILTINS` (none has a Scratch block:
+  `x`/`y` and `costume_number`/`costume_name` already cover the real mappings, `costume` is
+  a declaration keyword, and `self`/`keys`/`axis` have no reporter), added the lowered math
+  intrinsics to `BUILTINS`, and made `call_ty` report `cannot find \`name\` in this scope`
+  for unknown bare calls instead of returning `_`. HIR tests pin the rejection and that
+  `sqrt`/`floor`/`abs` still pass. 280 tests.
 - **CI: the VM harness runs on Node 24.** The e2e job's `actions/setup-node` version moved
   from the end-of-life Node 20 to Node 24; the local harness already runs on Node 26, so the
   probe, diff and map checks are unchanged. 278 tests.
@@ -672,11 +679,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Builtins: decide the remaining unlowered names.** `self`, `pos`, `costume`, `keys` and
-   `axis` are accepted by `heddle check` but no build can lower them. Determine whether each
-   has a Scratch block (and a defensible Heddle spelling); implement the ones that do, and
-   remove the rest from `heddle_hir::BUILTINS` with a diagnostic test so `check` rejects them
-   instead of letting a build fail later. Record the decision in HANDOFF and PLAN.
+1. **Builtins: lower `wait_until(condition)`.** `heddle_hir::builtin_effects` already treats
+   `wait_until` as `yield + mutate` and `heddle-opt` lists `control_wait_until` as a barrier,
+   but no codegen arm emits it and it is not in `BUILTINS`. Add `wait_until` to `BUILTINS`,
+   lower the statement to `control_wait_until` with the condition in `CONDITION`, decompile
+   `control_wait_until` back to `wait_until(...)`, and cover it with codegen/decompiler tests
+   plus a real-VM test where another script flips the condition.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -720,9 +728,10 @@ it if asynchronous tests become supported.
   one `contains` call.
 - Module-level functions are copied into every sprite.
 - No LSP, no package manager, no MCP.
-- `axis()` and the other remaining unlowered builtin call names (`self`, `pos`, `costume`,
-  `keys`) are still in `heddle_hir::BUILTINS` with no codegen lowering, so a build reports
-  `call to `<name>` is not lowered yet`.
+- Qualified calls such as `intrinsic::sqrt(...)` still pass `check` but codegen reports
+  `only named calls are lowered`; the math intrinsics lower under bare names (`sqrt(...)`,
+  `floor(...)`, `abs(...)`). `std/math.hd` and `std/vec2.hd` use the qualified form, so
+  building a program that calls them fails.
 - Custom-block name collisions across modules are not handled.
 
 ## Environment traps (also in AGENTS.md)

@@ -309,20 +309,15 @@ pub struct Analysis {
 
 /// Names the language provides without declaring them.
 pub const BUILTINS: &[&str] = &[
-    "self",
-    "pos",
     "direction",
-    "costume",
     "size",
     "mouse",
     "timer",
     "stage",
-    "keys",
     "answer",
     "loudness",
     "touching",
     "random",
-    "axis",
     "wait",
     "broadcast",
     "broadcast_and_wait",
@@ -367,6 +362,19 @@ pub const BUILTINS: &[&str] = &[
     "assert",
     "assert_eq",
     "assert_ne",
+    "sqrt",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "ln",
+    "log",
+    "floor",
+    "ceil",
+    "abs",
+    "round",
 ];
 
 /// Analyses every source, resolving modules, items, imports, and names.
@@ -1257,6 +1265,35 @@ mod tests {
             found.iter().any(|m| m.contains("cannot find `zzz`")),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn rejects_removed_builtin_names() {
+        for name in ["self", "pos", "costume", "keys", "axis"] {
+            assert!(
+                !super::BUILTINS.contains(&name),
+                "`{name}` should not be a builtin"
+            );
+        }
+        for name in ["self", "pos", "keys", "axis"] {
+            let source = format!("module a\nfn f() -> f64 {{\n    let v = {name}()\n    0.0\n}}\n");
+            let found = messages(&[("a.hd", &source)]);
+            assert!(
+                found
+                    .iter()
+                    .any(|m| m.contains(&format!("cannot find `{name}` in this scope"))),
+                "{name}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_math_intrinsic_calls() {
+        let found = messages(&[(
+            "a.hd",
+            "module a\nfn f() -> f64 {\n    sqrt(4.0) + floor(1.5) + abs(-2.0)\n}\n",
+        )]);
+        assert_eq!(found, Vec::<String>::new());
     }
 
     #[test]

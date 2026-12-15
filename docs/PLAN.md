@@ -12,6 +12,7 @@ Status: accepted 2026-12-12. Phase: M3 in progress.
 | M2 type checking | done | bidirectional expression typing; 9 dedicated tests, including assignment to a variable inferred from a struct literal |
 | M2 effects | done | `pure / yield / mutate / volatile / spawn` inferred from bodies and propagated over the call graph with a fixpoint; `heddle check --effects` prints them |
 | M3 codegen | in progress | handlers, procedures, locals, struct scalarisation, struct-of-arrays lists (row delete, row-equality contains, nested leaf columns), string ops, returning functions, motion/sensing/looks reporters including `size()` -> `looks_size` and `mouse()` -> `sensing_mousedown`, sound playback (`play_sound` -> `sound_play`, blocking `play_sound_and_wait` -> `sound_playuntildone`), source maps, `!=`/`<=`/`>=` and `as` casts; VM-verified |
+| M3 builtin names | done | `heddle_hir::BUILTINS` is the set of callable builtins codegen lowers; `heddle check` rejects calls to unknown names (including the removed `self`, `pos`, `costume`, `keys`, `axis`, none of which has a Scratch block) with a span, while the lowered math intrinsics (`sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `ln`, `log`, `floor`, `ceil`, `abs`, `round`) stay accepted |
 | M3 struct lowering | done | structs scalarise recursively to one Scratch variable per leaf: sprite-level `var v: Vec2` and `global g: Vec2` declarations allocate `v.x`/`v.y` (and `g.x`/`g.y` on the Stage) with constant initialiser expressions folded and baked into `project.json` while non-constant initialisers stay at zero until assignment (including struct field initialisers), `a.b.c` reads and writes through any depth, struct parameters flatten to one Scratch argument per leaf, struct returns get one slot per leaf, and a variable inferred from a struct literal may be assigned; `tests/fixtures/pass/structs.hd`, `packed.hd` and `initialisers.hd` exercise every shape in the real VM, and a codegen test asserts the baked values |
 | M5 optimizer, step 1 | done | constant folding, algebraic identities, constant-branch elimination; `heddle bench` reports 9.2% fewer blocks on the example corpus; optimised and unoptimised builds are differentially tested in the VM |
 | M5 optimizer, step 2 | done | inlines unit, non-warp, non-recursive procedures with no `return`, then prunes uncalled definitions and their prototypes; see ADR-0005 |
@@ -78,6 +79,15 @@ Heddle indexes lists from zero; Scratch indexes from one. The emitter adds one a
 boundary, folding the addition into the literal when the index is a constant. A runtime
 index costs one `operator_add`. Recorded here because it is a language decision, not an
 emitter detail: `xs[0]` is the first element everywhere in Heddle source.
+
+### M3 builtin names
+
+Only names with a codegen lowering stay in `heddle_hir::BUILTINS`. `self`, `pos`, `costume`,
+`keys` and `axis` were reserved names with no Scratch block: position and costume already
+have `x()`/`y()` and `costume_number()`/`costume_name()`, `keys` has no any-key reporter
+(`key_pressed` takes one key), `axis` has no block, `self` has no sprite-reference block, and
+`costume` is literally a declaration keyword. They were removed, and `heddle check` now
+reports an unknown call name instead of letting a build fail later.
 
 ### M3 scope note
 

@@ -581,6 +581,12 @@ impl<'a> Checker<'a> {
         }
 
         let Some(id) = signature else {
+            if let Some(name) = callee_name.as_deref() {
+                if !BUILTINS.contains(&name) {
+                    let span = callee.as_ref().map_or_else(|| span_of(node), span_of);
+                    self.error(span, format!("cannot find `{name}` in this scope"));
+                }
+            }
             for argument in &arguments {
                 self.expr_ty(argument, None);
             }
