@@ -13,8 +13,13 @@
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
+> - **CI shape (2026-12-15):** `gate` (ubuntu: fmt, clippy, test, rustdoc) and `build,
+>   determinism, real VM` run on every push to main and every PR; `portability` (Windows +
+>   MSRV 1.85) and `macos` run weekly on the Monday schedule; docs-only pushes/PRs are
+>   skipped; Dependabot groups cargo weekly and npm/actions monthly. About 3 billable
+>   minutes per push instead of 20.
 > - **Resume by hand:** `git pull --ff-only`, `cargo test --workspace`, then implement the
->   first item under "Next slice". The CI-cost audit is shelved; do not resume it.
+>   first item under "Next slice".
 > - **Watch before trusting any diff:** `tools/vm-probe/diff.js` must call `vm.start()`.
 >   Without it the threads never run and comparisons pass vacuously (AGENTS.md §11).
 

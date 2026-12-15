@@ -113,12 +113,15 @@ and `git commit -F`. PowerShell here-strings write a BOM that corrupts the first
 
 | Job | Proves |
 |---|---|
-| `rustfmt` | formatting is canonical |
-| `clippy` | no warnings under `-D warnings` |
-| `test` | Linux, macOS, Windows on stable, plus MSRV 1.85 |
-| `build, determinism, real VM` | repo sources check, examples build, source map exists, two builds are identical, output runs in `scratch-vm` |
-| `rustdoc` | documentation builds |
+| `gate` (ubuntu, every push to main and PR) | rustfmt, clippy, workspace tests, rustdoc |
+| `build, determinism, real VM` (ubuntu, push to main, PR, weekly) | repo sources check, examples build, source map exists, two builds are identical, output runs in `scratch-vm`, the test harness, optimiser/hoisting/decompile diffs |
+| `portability` (weekly) | Windows stable and MSRV 1.85 |
+| `macos` (weekly) | macOS stable |
 | `release` (tags) | tagged build ships the CLI + examples with checksums |
+
+Scheduling is multiplier-aware: macOS bills 10x and Windows 2x, so they run weekly, never on
+every push; docs-only changes (`**/*.md`, `docs/**`) are skipped. Dependabot: cargo weekly
+grouped; npm and actions monthly, one grouped PR each.
 
 Rules:
 

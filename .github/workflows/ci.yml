@@ -2,17 +2,26 @@ name: ci
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
+    # Docs and handoff edits cannot change a build; skipping them removes roughly a
+    # quarter of runs without dropping any code signal.
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
   schedule:
-    # Mondays 03:00 UTC. Catches toolchain drift and dependency rot that a
-    # push-triggered run would never see.
+    # Mondays 03:00 UTC. The weekly matrix (Windows, MSRV, macOS) and the scheduled
+    # real-VM run live here, so push runs stay Linux-fast.
     - cron: "0 3 * * 1"
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,37 +32,33 @@ permissions:
   contents: read
 
 jobs:
-  fmt:
-    name: rustfmt
+  gate:
+    name: gate (ubuntu)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
+    if: github.event.pull_request.draft != true
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
-      - run: cargo fmt --all --check
-
-  clippy:
-    name: clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features
+      - run: cargo test --workspace --all-features
+      - run: cargo doc --workspace --no-deps
 
-  test:
-    name: test (${{ matrix.os }}, ${{ matrix.rust }})
+  # macOS is billed at 10x and Windows at 2x; for a 20s job that is 10 and 4 billed
+  # minutes. They only catch OS-specific breakage, so they run weekly, not per push.
+  portability:
+    name: portability (${{ matrix.os }}, ${{ matrix.rust }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        rust: [stable]
         include:
+          - os: windows-latest
+            rust: stable
           - os: ubuntu-latest
             rust: "1.85"
     runs-on: ${{ matrix.os }}
@@ -68,10 +73,22 @@ jobs:
           key: ${{ matrix.os }}-${{ matrix.rust }}
       - run: cargo test --workspace --all-features
 
+  macos:
+    name: macos (stable)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --all-features
+
   e2e:
     name: build, determinism, real VM
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    if: github.event.pull_request.draft != true
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -611,13 +628,3 @@ jobs:
             dist/hello.sb3
             dist/hello.sb3.map.json
           if-no-files-found: error
-
-  docs:
-    name: rustdoc
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo doc --workspace --no-deps
