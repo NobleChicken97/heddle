@@ -7835,6 +7835,62 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_range_loop_reconstructs_for_head() {
+        let src = "sprite Cat {\n    var total: f64 = 0\n    when flag {\n        for i in 0..4 {\n            for i in 0..3 {\n                total += i\n            }\n            total += 100\n        }\n        for n in 2..5 {\n            total += n\n        }\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(source.contains("for i in 0..4 {"), "{source}");
+        assert!(source.contains("for i_2 in 0..3 {"), "{source}");
+        assert!(source.contains("for n in 2..5 {"), "{source}");
+        assert!(!source.contains("var i:"), "{source}");
+        assert!(!source.contains("var i_2:"), "{source}");
+        assert!(!source.contains("var n:"), "{source}");
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-for-range.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
+    fn decompiled_range_loop_keeps_its_outer_shadowed_variable() {
+        let src = "sprite Cat {\n    when flag {\n        let i: f64 = 7\n        for i in 0..3 {\n            say(i)\n        }\n        say(i)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(source.contains("var i: f64 = 0"), "{source}");
+        assert!(source.contains("i = 7"), "{source}");
+        assert!(source.contains("for i_2 in 0..3 {"), "{source}");
+        assert!(!source.contains("var i_2:"), "{source}");
+    }
+
+    #[test]
     fn decompiled_source_parses_and_recompiles() {
         let src = "sprite Cat { var n: f64 = 0 when flag { repeat 3 { n += 1.0 } if n > 2.0 { say(\"big\") } } }";
         let out = build(src);

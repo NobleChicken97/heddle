@@ -65,7 +65,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 298 tests: 42 syntax, 34 hir, 92 codegen (90 unit plus the 2 IR round-trip), 27 ir,
+- 300 tests: 42 syntax, 34 hir, 94 codegen (92 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -160,6 +160,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: range loops reconstruct as `for` heads.** `for i in a..b` lowers to
+  `set i to a`, `repeat (b - i)` ending in `change i by 1`; decompile now recognizes that
+  exact shape (only when the loop variable appears nowhere outside the construct and
+  neither bound names it) and emits `for i in a..b { ... }` with the step hidden and the
+  loop-variable declaration dropped. Nested and shadowed loops keep distinct names; a
+  codegen test pins both, and `tests/fixtures/roundtrip/for_range.hd` round-trips through a
+  VM diff in CI (300 tests).
 - **Codegen: `for` range loop variables are loop-local.** The range path of `emit_for` now
   allocates a fresh variable and binds it in a pushed loop scope around the body and the
   step, instead of reusing an outer variable of the same name and mutating the enclosing
@@ -752,15 +759,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct `for` range loops.** Codegen lowers `for i in a..b { body }`
-   to a `set i to a`, a `repeat (b - i)` whose body ends in `change i by 1`; decompile
-   currently emits those statements separately. Recognize codegen's exact shape — a
-   `data_setvariableto` of a variable to a start value followed by a `control_repeat` whose
-   `TIMES` is `end - <read of that variable>` and whose last body block is a
-   `data_changevariableby` of the same variable by 1 — and emit
-   `for i in start..end { body }` with the step hidden. Anything that does not match stays
-   as the three statements. Add a decompiler test and a `tests/fixtures/roundtrip/for_range.hd`
-   round trip with a VM diff step in CI.
+1. **Decompiler: reconstruct `for x in xs` list loops.** Codegen lowers `for x in xs` (a
+   scalar list) to `__heddle_tmp_N = 0`, a `repeat length(xs)` whose body starts by
+   assigning `x = xs[__heddle_tmp_N]` and ends with `change __heddle_tmp_N by 1`; decompile
+   currently emits those statements separately. Recognize codegen's exact shape (temporary
+   index set to 0, repeat whose `TIMES` is `data_lengthoflist` of the list, body's first
+   block stores `data_itemoflist` at the temporary index into the loop variable, body's last
+   block increments that temporary by 1, and neither the loop variable nor the temporary is
+   used outside the construct), emit `for x in xs { body }` with both hidden and the
+   preference for packed struct lists left to its existing reconstruction, add a codegen
+   test, and round-trip `tests/fixtures/roundtrip/for_list.hd` with a VM diff step in CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

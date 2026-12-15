@@ -1,0 +1,17 @@
+//! Range loops decompile back into `for` heads instead of the lowered set/repeat/step
+//! statements, and behave the same in the real VM.
+
+sprite Cat {
+    var total: f64 = 0
+    when flag {
+        for i in 0..4 {
+            for i in 0..3 {
+                total += i
+            }
+            total += 100
+        }
+        for n in 2..5 {
+            total += n
+        }
+    }
+}

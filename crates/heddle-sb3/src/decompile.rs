@@ -405,6 +405,15 @@ pub fn decompile_project(project: &Project) -> Decompiled {
     }
 }
 
+/// Codegen's `for i in a..b` lowered shape, reconstructed back into a range loop.
+struct RangeLoop {
+    name: String,
+    start: String,
+    end: String,
+    first: Id,
+    last: Id,
+}
+
 struct Emitter<'a> {
     target: &'a Target,
     out: String,
@@ -813,6 +822,10 @@ impl Emitter<'_> {
     // ---- statements -----------------------------------------------------------
 
     fn body(&mut self, start: Option<Id>, tail: bool) {
+        self.body_until(start, tail, None);
+    }
+
+    fn body_until(&mut self, start: Option<Id>, tail: bool, stop: Option<&str>) {
         if self.depth > 64 {
             self.warn("nesting too deep; stopped");
             return;
@@ -820,10 +833,37 @@ impl Emitter<'_> {
 
         let mut cursor = start;
         while let Some(id) = cursor {
+            if stop == Some(id.as_str()) {
+                break;
+            }
             let Some(block) = self.target.blocks.get(&id).cloned() else {
                 break;
             };
             cursor = block.next.clone();
+
+            // `for i in a..b` lowers to `set i to a`, then a `repeat (b - i)` whose body
+            // ends in `change i by 1`; fuse that exact shape back into a range loop.
+            if block.opcode == "data_setvariableto" {
+                if let Some(repeat_id) = block.next.clone() {
+                    if let Some(loop_shape) = self.range_loop(&id, &block, &repeat_id) {
+                        let repeat = self.target.blocks.get(&repeat_id).cloned();
+                        if let Some(repeat) = repeat {
+                            self.line(&format!(
+                                "for {} in {}..{} {{",
+                                loop_shape.name, loop_shape.start, loop_shape.end
+                            ));
+                            self.indent += 1;
+                            self.depth += 1;
+                            self.body_until(Some(loop_shape.first), false, Some(&loop_shape.last));
+                            self.depth -= 1;
+                            self.indent = self.indent.saturating_sub(1);
+                            self.line("}");
+                            cursor = repeat.next.clone();
+                            continue;
+                        }
+                    }
+                }
+            }
 
             // A lowered `contains` row scan is one init/loop sequence at statement
             // level; hide it and let the result read render `contains(base, .{ ... })`.
@@ -1406,6 +1446,84 @@ impl Emitter<'_> {
                 "0.0".to_owned()
             }
         }
+    }
+
+    /// Matches codegen's lowered range loop: `set i to a` followed by
+    /// `repeat (b - i) { ...; change i by 1 }`, where `i` appears nowhere outside that
+    /// construct and neither bound names it. Fusing is only faithful in that case because
+    /// the rebuilt `for` introduces a loop-local variable.
+    fn range_loop(&mut self, set_id: &str, set: &Block, repeat_id: &str) -> Option<RangeLoop> {
+        let raw = self.field(set, "VARIABLE")?;
+        let repeat = self.target.blocks.get(repeat_id).cloned()?;
+        if repeat.opcode != "control_repeat" {
+            return None;
+        }
+        let subtract_id = value_block_id(repeat.inputs.get("TIMES")?)?;
+        let subtract = self.target.blocks.get(&subtract_id).cloned()?;
+        if subtract.opcode != "operator_subtract" {
+            return None;
+        }
+        let current_id = value_block_id(subtract.inputs.get("NUM2")?)?;
+        let current = self.target.blocks.get(&current_id).cloned()?;
+        if current.opcode != "data_variable"
+            || self.field(&current, "VARIABLE").as_deref() != Some(raw.as_str())
+        {
+            return None;
+        }
+        let first = substack_start_id(&repeat)?;
+        let last = last_in_chain(self.target, &first)?;
+        let change = self.target.blocks.get(&last).cloned()?;
+        if change.opcode != "data_changevariableby"
+            || self.field(&change, "VARIABLE").as_deref() != Some(raw.as_str())
+            || !is_literal_one(change.inputs.get("VALUE")?)
+        {
+            return None;
+        }
+
+        let mut construct = BTreeSet::new();
+        construct.insert(set_id.to_owned());
+        collect_reporters(self.target, set.inputs.get("VALUE"), &mut construct);
+        construct.insert(repeat_id.to_owned());
+        for (name, value) in &repeat.inputs {
+            if matches!(name.as_str(), "SUBSTACK" | "SUBSTACK2") {
+                if let Some(first_id) = value_block_id(value) {
+                    collect_chain(self.target, &first_id, &mut construct);
+                }
+            } else {
+                collect_reporters(self.target, Some(value), &mut construct);
+            }
+        }
+
+        let mut bounds = BTreeSet::new();
+        collect_reporters(self.target, set.inputs.get("VALUE"), &mut bounds);
+        collect_reporters(self.target, subtract.inputs.get("NUM1"), &mut bounds);
+        if bounds
+            .iter()
+            .filter_map(|id| self.target.blocks.get(id))
+            .any(|block| block_references_variable(block, &raw))
+        {
+            return None;
+        }
+        if self
+            .target
+            .blocks
+            .iter()
+            .any(|(id, block)| !construct.contains(id) && block_references_variable(block, &raw))
+        {
+            return None;
+        }
+
+        let name = self.name(&raw);
+        let start = self.input(set, "VALUE");
+        let end = self.input(&subtract, "NUM1");
+        self.hidden_vars.insert(raw);
+        Some(RangeLoop {
+            name,
+            start,
+            end,
+            first,
+            last,
+        })
     }
 
     fn while_condition(&mut self, block: &Block) -> String {
@@ -3916,6 +4034,126 @@ fn strip_copy_suffix(text: &str) -> &str {
         }
     }
     text
+}
+
+fn value_block_id(value: &Value) -> Option<Id> {
+    let parts = value.as_array()?;
+    match parts.first().and_then(Value::as_u64) {
+        Some(1..=3) => parts.get(1).and_then(Value::as_str).map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn substack_start_id(block: &Block) -> Option<Id> {
+    value_block_id(block.inputs.get("SUBSTACK")?)
+}
+
+fn last_in_chain(target: &Target, first: &str) -> Option<Id> {
+    let mut current = first.to_owned();
+    for _ in 0..4096 {
+        let next = target.blocks.get(&current)?.next.clone();
+        match next {
+            Some(next) => current = next,
+            None => return Some(current),
+        }
+    }
+    None
+}
+
+fn is_literal_one(value: &Value) -> bool {
+    let Some(parts) = value.as_array() else {
+        return false;
+    };
+    if parts.first().and_then(Value::as_u64) != Some(1) {
+        return false;
+    }
+    let Some(primitive) = parts.get(1).and_then(Value::as_array) else {
+        return false;
+    };
+    if primitive.first().and_then(Value::as_u64) != Some(4) {
+        return false;
+    }
+    primitive
+        .get(1)
+        .and_then(Value::as_str)
+        .is_some_and(|text| text.parse::<f64>().is_ok_and(|number| number == 1.0))
+}
+
+fn block_references_variable(block: &Block, raw: &str) -> bool {
+    if block
+        .fields
+        .get("VARIABLE")
+        .and_then(Value::as_array)
+        .and_then(|parts| parts.first())
+        .and_then(Value::as_str)
+        == Some(raw)
+    {
+        return true;
+    }
+    block
+        .inputs
+        .values()
+        .any(|value| value_references_variable(value, raw))
+}
+
+fn value_references_variable(value: &Value, raw: &str) -> bool {
+    let Some(parts) = value.as_array() else {
+        return false;
+    };
+    if parts.first().and_then(Value::as_u64) == Some(12)
+        && parts.get(1).and_then(Value::as_str) == Some(raw)
+    {
+        return true;
+    }
+    parts
+        .iter()
+        .any(|part| value_references_variable(part, raw))
+}
+
+fn collect_reporters(target: &Target, value: Option<&Value>, out: &mut BTreeSet<Id>) {
+    let Some(value) = value else {
+        return;
+    };
+    let Some(parts) = value.as_array() else {
+        return;
+    };
+    if matches!(parts.first().and_then(Value::as_u64), Some(1..=3)) {
+        if let Some(id) = parts.get(1).and_then(Value::as_str) {
+            if out.insert(id.to_owned()) {
+                if let Some(block) = target.blocks.get(id) {
+                    for inner in block.inputs.values() {
+                        collect_reporters(target, Some(inner), out);
+                    }
+                }
+            }
+        }
+    }
+    for part in parts {
+        collect_reporters(target, Some(part), out);
+    }
+}
+
+fn collect_chain(target: &Target, first: &str, out: &mut BTreeSet<Id>) {
+    let mut cursor = Some(first.to_owned());
+    for _ in 0..4096 {
+        let Some(id) = cursor else {
+            return;
+        };
+        out.insert(id.clone());
+        let Some(block) = target.blocks.get(&id) else {
+            return;
+        };
+        for (name, value) in &block.inputs {
+            if matches!(name.as_str(), "SUBSTACK" | "SUBSTACK2") {
+                if let Some(first_id) = value_block_id(value) {
+                    collect_chain(target, &first_id, out);
+                }
+            } else {
+                collect_reporters(target, Some(value), out);
+            }
+        }
+        cursor = block.next.clone();
+    }
 }
 
 fn hidden(name: &str) -> bool {
