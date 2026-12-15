@@ -1,8 +1,8 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `c34230b`, working tree clean, CI run
->   [49565058898](https://github.com/NobleChicken97/heddle/actions/runs/49565058898) green
+> - **Safe state:** code state `b91a158`, working tree clean, CI run
+>   [49566333908](https://github.com/NobleChicken97/heddle/actions/runs/49566333908) green
 >   (gate + build/determinism/real VM); 313 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** decompile reconstructs raw Scratch `operator_not_equal`,
@@ -102,7 +102,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49565058898](https://github.com/NobleChicken97/heddle/actions/runs/49565058898)
+- Latest green run: [49566333908](https://github.com/NobleChicken97/heddle/actions/runs/49566333908)
+  on `b91a158` (negated raw comparison decompile): `gate` and `build, determinism, real VM`
+  passed; weekly portability/macOS skipped as scheduled. The docs-only commit `c22135f` had
+  no CI run because docs-only pushes are skipped.
+- Earlier green run: [49565058898](https://github.com/NobleChicken97/heddle/actions/runs/49565058898)
   on `c34230b` (raw Scratch comparison reporter decompile): `gate` and `build, determinism,
   real VM` passed; weekly portability/macOS skipped as scheduled.
 - Earlier green run: [49559798742](https://github.com/NobleChicken97/heddle/actions/runs/49559798742)
