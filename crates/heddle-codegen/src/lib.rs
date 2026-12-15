@@ -7359,8 +7359,12 @@ mod tests {
             "a string struct parameter field must keep its type: {source}"
         );
         assert!(
-            source.contains("let call_") && source.contains("greet("),
-            "a scalar returning call stays a let: {source}"
+            source.contains("length(greet(\"hi\",") && source.contains("say(label("),
+            "scalar returning calls inline into their consumers: {source}"
+        );
+        assert!(
+            !source.contains("let call_") && !source.contains("call_1"),
+            "call temporaries must not leak into the reconstruction: {source}"
         );
 
         let parsed = parse(source);
@@ -7371,6 +7375,54 @@ mod tests {
         );
         let analysis = analyze(&[Source {
             path: "rt-struct-fn-types.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
+    fn decompiled_scalar_call_temporaries_inline() {
+        let src = "sprite Cat {\n    var result: f64 = 0.0\n    fn double(n: f64) -> f64 {\n        n * 2.0\n    }\n    fn clamp_low(n: f64) -> f64 {\n        if n < 0.0 {\n            return 0.0\n        }\n        n\n    }\n    when flag {\n        result = double(21.0) + clamp_low(-5.0)\n        say(double(result))\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(
+            source.contains("result = (double(21) + clamp_low(-5))"),
+            "scalar calls in one expression must inline in order: {source}"
+        );
+        assert!(
+            source.contains("say(double(result))"),
+            "a call consumed by a statement must inline there: {source}"
+        );
+        assert!(
+            !source.contains("let call_") && !source.contains("call_1"),
+            "call temporaries must be hidden: {source}"
+        );
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-call-inline.hd",
             text: source,
         }]);
         assert!(

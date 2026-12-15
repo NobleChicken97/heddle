@@ -8,7 +8,8 @@
 //! Two pieces of compiler machinery are hidden in the block graph and are reconstructed
 //! here: value-returning functions (a `{fn}$ret` variable plus `stop this script`) become
 //! `return` statements, and the `procedures_call` + `call$N = {fn}$ret` pair becomes
-//! `let call_N = f(...)`, so a returning call inside an expression survives a round trip.
+//! `let call_N = f(...)` (or is inlined into the expression that reads the temporary
+//! once), so a returning call inside an expression survives a round trip.
 //!
 //! Struct-of-arrays collections are reconstructed too. A `list<Struct>` lowers to one
 //! Scratch list per field (`bullets.x`, `bullets.y`); a group of empty, index-aligned
@@ -1186,6 +1187,10 @@ impl Emitter<'_> {
                     .and_then(|next| self.field(next, "VARIABLE"))
                     .filter(|name| name.starts_with("call$"));
                 if let Some(temp) = temp {
+                    if let Some(after) = self.try_inline_scalar_call_run(&id) {
+                        cursor = Some(after);
+                        continue;
+                    }
                     let call_proccode = block
                         .mutation
                         .as_ref()
@@ -3233,6 +3238,87 @@ impl Emitter<'_> {
         self.line(text);
     }
 
+    /// Inlines a contiguous run of scalar call temporaries into the expressions that read
+    /// them when each temporary is read exactly once in a later call in the run or in the
+    /// consumer block that follows it. Returns the block after the run. Rejects runs whose
+    /// temporaries are read elsewhere, twice, or inside a consumer substack so evaluation
+    /// order is preserved and the existing `let` form stays for those.
+    fn try_inline_scalar_call_run(&mut self, first_call: &str) -> Option<Id> {
+        let mut calls: Vec<(String, String)> = Vec::new();
+        let mut call_id = first_call.to_owned();
+        let consumer;
+        loop {
+            if calls.len() >= 64 {
+                return None;
+            }
+            let call = self.target.blocks.get(&call_id)?.clone();
+            if call.opcode != "procedures_call" || self.call_returns_struct(&call) {
+                return None;
+            }
+            let copy_id = call.next.clone()?;
+            let copy = self.target.blocks.get(&copy_id)?;
+            if copy.opcode != "data_setvariableto" {
+                return None;
+            }
+            let temp = self.field(copy, "VARIABLE")?;
+            if !temp.starts_with("call$") {
+                return None;
+            }
+            let after = copy.next.clone()?;
+            calls.push((call_id.clone(), temp));
+            let next = self.target.blocks.get(&after)?;
+            let pair = next.opcode == "procedures_call"
+                && next
+                    .next
+                    .as_ref()
+                    .and_then(|id| self.target.blocks.get(id))
+                    .is_some_and(|copy| {
+                        copy.opcode == "data_setvariableto"
+                            && self
+                                .field(copy, "VARIABLE")
+                                .is_some_and(|name| name.starts_with("call$"))
+                    });
+            if pair {
+                call_id = after;
+                continue;
+            }
+            consumer = after;
+            break;
+        }
+        let consumer_block = self.target.blocks.get(&consumer)?.clone();
+        for (index, (_, temp)) in calls.iter().enumerate() {
+            if count_variable_reads(self.target, temp) != 1 {
+                return None;
+            }
+            let mut reads = block_expression_variable_reads(self.target, &consumer_block, temp, 16);
+            for (later_id, _) in calls.iter().skip(index + 1) {
+                let later = self.target.blocks.get(later_id)?;
+                reads += block_expression_variable_reads(self.target, later, temp, 16);
+            }
+            if reads != 1 {
+                return None;
+            }
+        }
+        for (call_id, temp) in &calls {
+            let call_block = self.target.blocks.get(call_id)?.clone();
+            let expression = self.call_expression(&call_block);
+            self.inline_values.insert(temp.clone(), expression);
+        }
+        Some(consumer)
+    }
+
+    fn call_returns_struct(&self, block: &Block) -> bool {
+        let proccode = block
+            .mutation
+            .as_ref()
+            .and_then(|mutation| mutation.get("proccode"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.struct_fns.iter().any(|function| {
+            function.proccode == proccode && matches!(function.ret, Some(FnReturn::Struct { .. }))
+        })
+    }
+
     fn blank(&mut self) {
         if !self.out.is_empty() && !self.out.ends_with("\n\n") {
             self.out.push('\n');
@@ -3480,6 +3566,66 @@ fn starts_with_continuation_operator(tail: &str) -> bool {
             .next()
             .is_none_or(|character| !(character.is_alphanumeric() || character == '_'))
     })
+}
+
+/// Number of `data_variable` reporter blocks that read a Scratch variable.
+fn count_variable_reads(target: &Target, raw: &str) -> usize {
+    target
+        .blocks
+        .values()
+        .filter(|block| {
+            block.opcode == "data_variable" && field_text(block, "VARIABLE").as_deref() == Some(raw)
+        })
+        .count()
+}
+
+/// Number of expression inputs of `block` that read `raw`, skipping statement substacks.
+fn block_expression_variable_reads(
+    target: &Target,
+    block: &Block,
+    raw: &str,
+    depth: usize,
+) -> usize {
+    if depth == 0 {
+        return 0;
+    }
+    block
+        .inputs
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "SUBSTACK" | "SUBSTACK2"))
+        .map(|(_, value)| value_expression_variable_reads(target, value, raw, depth - 1))
+        .sum()
+}
+
+fn value_expression_variable_reads(
+    target: &Target,
+    value: &Value,
+    raw: &str,
+    depth: usize,
+) -> usize {
+    let Some(parts) = value.as_array() else {
+        return 0;
+    };
+    let mut reads = 0;
+    if parts.first().and_then(Value::as_u64) == Some(12)
+        && parts.get(1).and_then(Value::as_str) == Some(raw)
+    {
+        reads += 1;
+    }
+    if matches!(parts.first().and_then(Value::as_u64), Some(1..=3)) {
+        if let Some(id) = parts.get(1).and_then(Value::as_str) {
+            if let Some(block) = target.blocks.get(id) {
+                if block.opcode == "data_variable"
+                    && field_text(block, "VARIABLE").as_deref() == Some(raw)
+                {
+                    reads += 1;
+                } else {
+                    reads += block_expression_variable_reads(target, block, raw, depth);
+                }
+            }
+        }
+    }
+    reads
 }
 
 /// Whether a block subtree (following reporter inputs) reads a Scratch variable.
@@ -5846,6 +5992,76 @@ mod tests {
         assert!(decompiled.source.contains("n = 2"), "{}", decompiled.source);
         assert!(
             decompiled.source.contains("say(\"hello\")"),
+            "{}",
+            decompiled.source
+        );
+    }
+
+    #[test]
+    fn a_call_temporary_read_twice_stays_a_let() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("call$1".to_owned(), Value::from(0)));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+
+        let mut call = Block::new("procedures_call");
+        call.mutation = Some(json!({
+            "proccode": "f",
+            "argumentids": "[]",
+            "warp": "false"
+        }));
+
+        let mut copy = Block::new("data_setvariableto");
+        copy.fields
+            .insert("VARIABLE".to_owned(), json!(["call$1", "v1"]));
+
+        let mut read_one = Block::new("data_variable");
+        read_one
+            .fields
+            .insert("VARIABLE".to_owned(), json!(["call$1", "v1"]));
+        let mut say_one = Block::new("looks_say");
+        say_one
+            .inputs
+            .insert("MESSAGE".to_owned(), json!([3, "r1", [10, ""]]));
+
+        let mut read_two = Block::new("data_variable");
+        read_two
+            .fields
+            .insert("VARIABLE".to_owned(), json!(["call$1", "v1"]));
+        let mut say_two = Block::new("looks_say");
+        say_two
+            .inputs
+            .insert("MESSAGE".to_owned(), json!([3, "r2", [10, ""]]));
+
+        hat.next = Some("c".to_owned());
+        call.next = Some("cp".to_owned());
+        copy.next = Some("s1".to_owned());
+        say_one.next = Some("s2".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("c".to_owned(), call);
+        sprite.blocks.insert("cp".to_owned(), copy);
+        sprite.blocks.insert("r1".to_owned(), read_one);
+        sprite.blocks.insert("s1".to_owned(), say_one);
+        sprite.blocks.insert("r2".to_owned(), read_two);
+        sprite.blocks.insert("s2".to_owned(), say_two);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        assert!(
+            decompiled.source.contains("let call_1: f64 = f()"),
+            "{}",
+            decompiled.source
+        );
+        assert_eq!(
+            decompiled.source.matches("say(call_1)").count(),
+            2,
             "{}",
             decompiled.source
         );

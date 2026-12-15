@@ -58,7 +58,9 @@ and every build is byte-for-byte reproducible.
 > scalarised struct variables (sprite, global and local, with stage variables emitted as
 > `global` declarations), struct procedure parameters and returns as typed struct
 > signatures with call results rendered as one assignment or dotted field access, scalar
-> procedure parameters and returns typed `f64` / `str` / `bool` from `%b`, return-slot
+> call temporaries inlined into the expression that reads them once while multi-use
+> temporaries keep their `let`, scalar procedure parameters and returns typed `f64` /
+> `str` / `bool` from `%b`, return-slot
 > writes, text uses and call-site literals, compiler temporaries consumed by fused
 > statements hidden from declarations, and
 > struct-of-arrays collections

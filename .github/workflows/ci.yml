@@ -566,6 +566,13 @@ jobs:
           grep -qF "width(if b { .{ lo: 1, hi: 2 } } else { .{ lo: 3, hi: 4 } })" dist/rt-if-expr.hd
           # A function tail after a statement gets a separator so it does not continue it.
           grep -qF "r = (n + 1);" dist/rt-if-expr.hd
+          # Scalar call temporaries inline into the expressions that read them.
+          grep -qF "r = (r + widen(n))" dist/rt-if-expr.hd
+          grep -qF "r = (adjusted(n) + adjusted((n + 1)))" dist/rt-if-expr.hd
+          if grep -q "let call_" dist/rt-if-expr.hd; then
+            echo "scalar call temporaries leaked into decompiled source"
+            exit 1
+          fi
           # Branches that run statements before their tail render as indented blocks.
           grep -qF "r = (r + if (n < 0) {" dist/rt-if-expr.hd
           grep -qF "bounded = if (r > 20) {" dist/rt-if-expr.hd

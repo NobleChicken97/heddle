@@ -1,15 +1,15 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `44c1041`, working tree clean, CI run
->   [49553867330](https://github.com/NobleChicken97/heddle/actions/runs/49553867330) green
->   (8/8); 309 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** decompile inserts a `;` between a statement and a block tail
->   whose first token would otherwise continue it (`(`, `[`, or a binary operator), leaving
->   output unchanged when the previous line or tail cannot continue; a codegen test covers a
->   parenthesised function tail after an assignment, and `tests/fixtures/roundtrip/if_expr.hd`
->   adds an `adjusted` function through a VM diff in CI. Next slice reconstructs scalar call
->   temporaries inline.
+> - **Safe state:** working tree clean, 311 tests; this slice's feature commit was pushed and
+>   its CI run is recorded under "Latest green run" (the docs commit that records it follows).
+>   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** decompile inlines a contiguous run of scalar call temporaries
+>   into the later call arguments or consumer expression when each temporary is read once;
+>   multi-use, substack-only or reordered temporaries stay in the existing `let` form, and
+>   the `function` example now rebuilds structurally identical. Codegen and sb3 tests cover
+>   inline and multi-use cases, and `tests/fixtures/roundtrip/if_expr.hd` adds a two-call
+>   expression through a VM diff in CI. Next slice reconstructs `!=`, `<=` and `>=`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -67,8 +67,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 309 tests: 42 syntax, 34 hir, 103 codegen (101 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
+- 311 tests: 42 syntax, 34 hir, 104 codegen (102 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 33 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -195,6 +195,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: scalar call temporaries inline into the expression that reads them.**
+  `body_until` collects a contiguous run of `procedures_call` + `call$N` copy blocks and,
+  when every temporary in the run is read exactly once inside the later calls' argument
+  expressions or the following consumer expression (and nowhere else, with no statement
+  substacks), hides the `let` lines and renders each call at its read in run order; the
+  existing `let call_N: T = f(...)` fallback stays for multi-use, substack-only or
+  reordered temporaries. Codegen tests cover two calls in one expression, a call statement
+  and multi-use fallback, and `tests/fixtures/roundtrip/if_expr.hd` adds a two-call
+  expression with CI greps and a VM diff; the `function` example now rebuilds structurally
+  identical. 311 tests.
 - **Decompiler: a tail expression cannot continue the statement before it.** `body_until`
   now tracks where a block body starts and emits function tails (scalar return values and
   struct return literals) through `tail_line`, which calls `terminate_before_tail` when the
@@ -871,16 +881,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct scalar call temporaries inline.** Codegen stores a
-   scalar-returning call's `{fn}$ret` into a per-call-site `call$N` temporary, and the
-   decompiler emits `let call_N: T = fn(...)` followed by reads of `call_N`. That keeps the
-   aggregate `function` example structurally different after a round trip because the
-   optimiser cannot re-inline a procedure called through a variable. When a call temporary
-   is assigned from one `procedures_call` expression and consumed once, hide its declaration
-   and render the call expression at the read (keeping evaluation order safe when
-   intervening statements have effects); leave multi-use or reordered temporaries in the
-   existing `let` form. Add a codegen decompile test and extend a roundtrip fixture through
-   a VM diff in CI.
+1. **Decompiler: reconstruct composed comparisons (`!=`, `<=`, `>=`).** Codegen lowers
+   `operator_not_equal` as `operator_not(operator_equals(...))`, `operator_le` as
+   `operator_not(operator_gt(...))`, and `operator_ge` as `operator_not(operator_lt(...))`
+   because Scratch has no single block for them; the decompiler currently renders those as
+   `!((a == b))` / `!((a > b))` / `!((a < b))`. Match that exact composed shape in
+   `block_expression` and render `a != b`, `a <= b`, `a >= b` (leaving an `operator_not`
+   around a non-comparison reporter untouched), add a codegen decompile test, and extend a
+   roundtrip fixture (for example `examples/compare.hd` or the existing fixtures) through a
+   VM diff in CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -894,11 +903,11 @@ it if asynchronous tests become supported.
   ranks opcodes; it does not predict nanoseconds elsewhere. Re-run `heddle bench
   --calibrate` on the machine that matters, and treat a change in the arithmetic/read ratio
   as a reason to re-check the hoisting break-even.
-- A decompiled aggregate is behaviourally equal, and structurally identical for six of the
-  eight examples. The two that still differ do so for known reasons, not index arithmetic:
-  `bounce` has a variable sanitised from `step.x` to `step_x`, and `function` materialises
-  call temporaries as variables, so the optimiser cannot re-inline a procedure now called
-  through a temporary. The VM traces match (principle 6: the VM is the oracle).
+- A decompiled aggregate is behaviourally equal, and structurally identical for seven of
+  the eight examples (the `function` example now rebuilds structurally identical after
+  scalar call temporaries inline). `bounce` still differs only in stored initial-value
+  formatting (`0` vs `0.0` for `step.x`/`step.y`). The VM traces match (principle 6: the VM
+  is the oracle).
 - Decompiler: a group whose appends are partial or reordered (or whose field path
   conflicts) stays flat.
 - Hoisting: dead-declaration elimination (variables and lists) exists only behind a
