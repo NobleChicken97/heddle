@@ -29,7 +29,8 @@ and what to do next. Keep it short enough to read first and specific enough to a
   progress. M3 covers handlers, procedures, `let` locals, recursive struct scalarisation
   (sprite variables, nested fields, parameters and returns),
   struct-of-arrays lists, zero-based list indexing, string joins/letter access,
-  value-returning functions, `for` ranges, sensing/motion reporters, and source maps.
+  value-returning functions, value-position `if` expressions, `for` ranges,
+  sensing/motion reporters, and source maps.
 - MIR is the build path: `heddle-ir` reads and writes a whole `project.json` as an
   id-addressed block graph with typed inputs, fields and script roots (ADR-0006). The
   emitter constructs those blocks directly, so a build runs `ProjectIr -> passes -> Sb3`
@@ -64,7 +65,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 289 tests: 42 syntax, 34 hir, 83 codegen (including the 2 IR round-trip), 27 ir,
+- 293 tests: 42 syntax, 34 hir, 87 codegen (85 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -147,6 +148,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Codegen: `if` expressions in value position.** A value-position `if` now lowers to
+  `control_if_else` blocks whose branches store into a shared temporary, and the expression
+  reads that temporary through `pending` so it chains before its consumer. An `else if` chain
+  reuses the same temporary, a missing `else` writes the type's default, and a struct-valued
+  `if` allocates one temporary per leaf. That makes `std/math.hd`'s `abs`/`min`/`max`/`sign`
+  and `std/vec2.hd`'s `normalized` build; `tests/fixtures/std/use_std.hd` now verifies
+  `abs`/`min`/`max` and `normalized` in the real VM in CI, and codegen tests cover scalar,
+  else-if and struct-valued cases. 293 tests.
 - **Decompiler: math intrinsics reconstruct as calls.** `operator_mathop` maps its field
   back to the Heddle name (`ceiling` -> `ceil`, `abs`/`floor`/`sqrt`/trig/`ln`/`log`) and
   `operator_round` maps to `round(...)`; unknown math operators (`e ^`, `10 ^`) still warn.
@@ -712,12 +721,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Codegen: lower `if` expressions in value position.** `abs`, `min`, `max`, `sign` in
-   `std/math.hd` and `normalized` in `std/vec2.hd` end with an `if`/`else if` expression, but
-   `lower_value` has no `IfExpr` arm, so using those imported helpers reports `expression is
-   not lowered yet`. Lower an `if` expression to a temporary plus control blocks (preserving
-   the existing `else if` fix), infer the branch type from HIR, add codegen tests, and extend
-   `tests/fixtures/std/use_std.hd` (and the CI VM expectation) with `abs`/`min`/`max`.
+1. **Codegen: lower `for` over a list.** `for x in xs` type-checks (HIR takes the element
+   type from `list<T>` and declares `x` in the loop scope), but `emit_for` only accepts a
+   range, so anything else reports `` `for` over anything but a range is not lowered yet ``.
+   Lower list iteration with an index temporary and an `item of list` read per iteration
+   (for a packed struct list, copy each leaf column into the loop variable's struct fields),
+   add codegen tests, and VM-verify a fixture.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -761,9 +770,7 @@ it if asynchronous tests become supported.
   one `contains` call.
 - Module-level functions are copied into every sprite.
 - No LSP, no package manager, no MCP.
-- Codegen: `if` expressions in value position are not lowered; `std/math.hd`'s
-  `abs`/`min`/`max`/`sign` and `std/vec2.hd`'s `normalized` use them, so those imported
-  helpers report `expression is not lowered yet`.
+- Codegen: `for` over a list is not lowered; `for` accepts only a range.
 - Custom-block name collisions across modules are not handled.
 
 ## Environment traps (also in AGENTS.md)

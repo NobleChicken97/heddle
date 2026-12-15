@@ -130,7 +130,9 @@ jobs:
             --sprite Cat \
             --expect-var result=12 \
             --expect-var angle=90 \
-            --expect-var product=11
+            --expect-var product=11 \
+            --expect-var picked=15 \
+            --expect-var unit=1
 
       - name: the CLI runs a project headlessly
         run: |

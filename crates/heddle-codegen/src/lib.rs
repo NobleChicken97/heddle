@@ -664,6 +664,14 @@ struct Chain {
     last: Option<Id>,
 }
 
+/// Where a value-position `if` writes its result: one temporary per scalar, or one
+/// temporary per struct field path.
+#[derive(Debug, Clone)]
+enum ValueIfResult {
+    Scalar(Option<VarInfo>),
+    Struct(Option<BTreeMap<String, VarInfo>>),
+}
+
 type HatParts = (
     &'static str,
     BTreeMap<String, ValueRef>,
@@ -1969,6 +1977,7 @@ impl Compiler<'_> {
                 self.lower_struct_expr_inner(file, &inner)
             }
             SyntaxKind::StructLitExpr => self.lower_struct_literal(file, expr),
+            SyntaxKind::IfExpr => self.lower_struct_if(file, expr),
             SyntaxKind::PathExpr | SyntaxKind::FieldExpr | SyntaxKind::CallExpr => {
                 match self.try_resolve_place_binding(file, expr)? {
                     Binding::Struct { fields } => Some(self.lower_binding_struct(&fields)),
@@ -2516,6 +2525,258 @@ impl Compiler<'_> {
         if let Some(first) = otherwise.and_then(|branch| self.nested(file, branch, &id)) {
             self.set_input(&id, "SUBSTACK2", as_block(first));
         }
+    }
+
+    /// Lowers an `if` expression that stands in a value position: each branch stores its
+    /// tail expression into a shared temporary, and the expression reads that temporary.
+    ///
+    /// The control blocks are high-level statements, so they are queued in `pending` for
+    /// the enclosing statement to chain before it reads the result.
+    fn lower_if_value(&mut self, file: usize, expr: &SyntaxNode) -> Lowered {
+        let mut results = ValueIfResult::Scalar(None);
+        let mut chain = Chain::default();
+        self.emit_if_value_chain(file, expr, &mut results, &mut chain);
+        self.flush_pending(&mut chain);
+        self.pending = self.collect_chain_ids(&chain);
+        match results {
+            ValueIfResult::Scalar(Some(temp)) => {
+                let read = self.variable_block(&temp);
+                Lowered {
+                    input: temp.ty.wrap(&read),
+                    ty: temp.ty,
+                }
+            }
+            _ => {
+                self.report(file, expr, "`if` expression has no value");
+                self.error_value()
+            }
+        }
+    }
+
+    /// Lowers a struct-valued `if` expression into temporaries, one per scalar leaf.
+    fn lower_struct_if(
+        &mut self,
+        file: usize,
+        expr: &SyntaxNode,
+    ) -> Option<BTreeMap<String, Lowered>> {
+        let mut results = ValueIfResult::Struct(None);
+        let mut chain = Chain::default();
+        self.emit_if_value_chain(file, expr, &mut results, &mut chain);
+        self.flush_pending(&mut chain);
+        self.pending = self.collect_chain_ids(&chain);
+        match results {
+            ValueIfResult::Struct(Some(temps)) => {
+                let mut out = BTreeMap::new();
+                for (path, temp) in &temps {
+                    let read = self.variable_block(temp);
+                    out.insert(
+                        path.clone(),
+                        Lowered {
+                            input: temp.ty.wrap(&read),
+                            ty: temp.ty,
+                        },
+                    );
+                }
+                Some(out)
+            }
+            _ => {
+                self.report(file, expr, "`if` expression has no value");
+                None
+            }
+        }
+    }
+
+    fn emit_if_value_chain(
+        &mut self,
+        file: usize,
+        expr: &SyntaxNode,
+        results: &mut ValueIfResult,
+        chain: &mut Chain,
+    ) {
+        let children: Vec<SyntaxNode> = expr.children().collect();
+        let Some(condition_node) = children.first() else {
+            return;
+        };
+        let then_index = children
+            .iter()
+            .position(|child| child.kind() == SyntaxKind::Block);
+        let then_branch = then_index.and_then(|index| children.get(index));
+        let otherwise = then_index.and_then(|index| {
+            children[index + 1..]
+                .iter()
+                .find(|child| matches!(child.kind(), SyntaxKind::Block | SyntaxKind::IfExpr))
+        });
+
+        let condition = self.lower_value(file, condition_node);
+        let mut block = Block::new("control_if_else");
+        block.inputs.insert("CONDITION".to_owned(), condition.input);
+        let id = self.push(chain, block);
+
+        if let Some(branch) = then_branch {
+            let mut branch_chain = Chain::default();
+            self.emit_if_value_branch(file, branch, results, &mut branch_chain);
+            self.attach_substack(&id, "SUBSTACK", branch_chain);
+        }
+
+        let mut else_chain = Chain::default();
+        if let Some(branch) = otherwise {
+            self.emit_if_value_branch(file, branch, results, &mut else_chain);
+        } else {
+            // A missing `else` yields the type's empty value, not the previous result.
+            self.store_default_results(results, &mut else_chain);
+        }
+        self.attach_substack(&id, "SUBSTACK2", else_chain);
+    }
+
+    fn emit_if_value_branch(
+        &mut self,
+        file: usize,
+        branch: &SyntaxNode,
+        results: &mut ValueIfResult,
+        chain: &mut Chain,
+    ) {
+        match branch.kind() {
+            SyntaxKind::Block => self.emit_if_value_block(file, branch, results, chain),
+            SyntaxKind::IfExpr => self.emit_if_value_chain(file, branch, results, chain),
+            _ => self.assign_result(file, branch, results, chain),
+        }
+    }
+
+    fn emit_if_value_block(
+        &mut self,
+        file: usize,
+        block: &SyntaxNode,
+        results: &mut ValueIfResult,
+        chain: &mut Chain,
+    ) {
+        self.scopes.push(BTreeMap::new());
+        self.hoist_locals(block);
+        let statements: Vec<SyntaxNode> = block.children().collect();
+        let tail_index = value_tail_index(block, &statements);
+        if tail_index.is_none() {
+            self.report(file, block, "`if` branch has no value");
+        }
+        for (index, statement) in statements.iter().enumerate() {
+            if Some(index) == tail_index {
+                if let Some(expression) = statement.children().next() {
+                    self.assign_result(file, &expression, results, chain);
+                }
+            } else {
+                self.emit_statement(file, statement, chain);
+            }
+        }
+        self.scopes.pop();
+    }
+
+    fn assign_result(
+        &mut self,
+        file: usize,
+        expression: &SyntaxNode,
+        results: &mut ValueIfResult,
+        chain: &mut Chain,
+    ) {
+        match results {
+            ValueIfResult::Scalar(slot) => {
+                let mut value = self.lower_value(file, expression);
+                let temp = if let Some(temp) = slot.clone() {
+                    temp
+                } else {
+                    let temp = self.temp_var(value.ty);
+                    *slot = Some(temp.clone());
+                    temp
+                };
+                if value.ty != temp.ty {
+                    value = self.coerce(value, temp.ty);
+                }
+                let mut set = Block::new("data_setvariableto");
+                set.fields
+                    .insert("VARIABLE".to_owned(), bound_field(&temp.name, &temp.id));
+                set.inputs.insert("VALUE".to_owned(), value.input);
+                self.push(chain, set);
+            }
+            ValueIfResult::Struct(slot) => {
+                let Some(values) = self.lower_struct_expr(file, expression) else {
+                    self.report(file, expression, "expected a struct value");
+                    return;
+                };
+                let temps = if let Some(temps) = slot.clone() {
+                    temps
+                } else {
+                    let mut temps = BTreeMap::new();
+                    for (path, value) in &values {
+                        let temp = self.temp_var(value.ty);
+                        temps.insert(path.clone(), temp);
+                    }
+                    *slot = Some(temps.clone());
+                    temps
+                };
+                for (path, temp) in &temps {
+                    let value = match values.get(path) {
+                        Some(value) if value.ty == temp.ty => value.clone(),
+                        Some(value) => self.coerce(value.clone(), temp.ty),
+                        None => {
+                            self.report(
+                                file,
+                                expression,
+                                format!("`if` branch is missing field `{path}`"),
+                            );
+                            Lowered {
+                                input: default_scalar_input(temp.ty),
+                                ty: temp.ty,
+                            }
+                        }
+                    };
+                    let mut set = Block::new("data_setvariableto");
+                    set.fields
+                        .insert("VARIABLE".to_owned(), bound_field(&temp.name, &temp.id));
+                    set.inputs.insert("VALUE".to_owned(), value.input);
+                    self.push(chain, set);
+                }
+            }
+        }
+    }
+
+    fn store_default_results(&mut self, results: &ValueIfResult, chain: &mut Chain) {
+        let temps: Vec<VarInfo> = match results {
+            ValueIfResult::Scalar(Some(temp)) => vec![temp.clone()],
+            ValueIfResult::Struct(Some(temps)) => temps.values().cloned().collect(),
+            _ => Vec::new(),
+        };
+        for temp in temps {
+            let mut set = Block::new("data_setvariableto");
+            set.fields
+                .insert("VARIABLE".to_owned(), bound_field(&temp.name, &temp.id));
+            set.inputs
+                .insert("VALUE".to_owned(), default_scalar_input(temp.ty));
+            self.push(chain, set);
+        }
+    }
+
+    fn attach_substack(&mut self, parent: &Id, input: &str, chain: Chain) {
+        let Some(first) = chain.first else {
+            return;
+        };
+        if let Some(target) = self.targets.get_mut(self.active) {
+            if let Some(entry) = target.blocks.get_mut(&first) {
+                entry.parent = Some(parent.clone());
+            }
+        }
+        self.set_input(parent, input, as_block(first));
+    }
+
+    fn collect_chain_ids(&self, chain: &Chain) -> Vec<Id> {
+        let mut ids = Vec::new();
+        let mut cursor = chain.first.clone();
+        while let Some(id) = cursor {
+            let next = self
+                .targets
+                .get(self.active)
+                .and_then(|target| target.blocks.get(&id))
+                .and_then(|block| block.next.clone());
+            ids.push(id);
+            cursor = next;
+        }
+        ids
     }
 
     fn emit_loop(&mut self, file: usize, expr: &SyntaxNode, chain: &mut Chain, opcode: &str) {
@@ -3106,6 +3367,7 @@ impl Compiler<'_> {
             SyntaxKind::BinaryExpr => self.lower_binary(file, expr),
             SyntaxKind::CallExpr => self.lower_call(file, expr),
             SyntaxKind::IndexExpr => self.lower_index(file, expr),
+            SyntaxKind::IfExpr => self.lower_if_value(file, expr),
             _ => {
                 self.report(file, expr, "expression is not lowered yet");
                 self.error_value()
@@ -4994,6 +5256,24 @@ impl Compiler<'_> {
 }
 
 // ---- syntax helpers ------------------------------------------------------------
+
+/// The index of the tail expression statement in a block, mirroring the HIR rule: the
+/// last expression statement, unless a `;` follows it inside the block.
+fn value_tail_index(block: &SyntaxNode, statements: &[SyntaxNode]) -> Option<usize> {
+    let index = statements
+        .iter()
+        .rposition(|child| child.kind() == SyntaxKind::ExprStmt)?;
+    let end = statements[index].text_range().end();
+    let ends_with_semicolon = block
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .any(|token| token.kind() == SyntaxKind::Semi && token.text_range().start() >= end);
+    if ends_with_semicolon {
+        None
+    } else {
+        Some(index)
+    }
+}
 
 fn return_type(def: &SyntaxNode) -> Option<String> {
     let type_ref = def
@@ -7889,5 +8169,87 @@ sprite Dog {
             }
         }
         assert!(seen >= 2, "the fixture must emit both statements: {seen}");
+    }
+
+    #[test]
+    fn lowers_if_expressions_in_value_position() {
+        let out = build(
+            "sprite Cat {\n    var n: f64 = 0.0\n    when flag {\n        let y = if n < 0.0 { -n } else { n }\n        n = y\n    }\n}\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let control = blocks
+            .values()
+            .filter(|block| block.opcode == "control_if_else")
+            .count();
+        assert_eq!(control, 1, "one value-producing if");
+        let stores = blocks
+            .values()
+            .filter(|block| block.opcode == "data_setvariableto")
+            .filter(|block| {
+                block
+                    .fields
+                    .get("VARIABLE")
+                    .and_then(|value| value.get(0))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| name.starts_with("__heddle_tmp_"))
+            })
+            .count();
+        assert_eq!(stores, 2, "both branches store into the same temporary");
+    }
+
+    #[test]
+    fn lowers_else_if_chain_in_value_position() {
+        let out = build(
+            "sprite Cat {\n    var n: f64 = 0.0\n    when flag {\n        n = if n < 0.0 { -1.0 } else if n > 0.0 { 1.0 } else { 0.0 }\n    }\n}\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert_eq!(
+            blocks
+                .values()
+                .filter(|block| block.opcode == "control_if_else")
+                .count(),
+            2,
+            "an else-if chain in value position keeps both branches"
+        );
+    }
+
+    #[test]
+    fn lowers_struct_valued_if_expression() {
+        let out = build(
+            "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    fn zero() -> Vec2 { .{ x: 0.0, y: 0.0 } }\n    fn norm(v: Vec2) -> Vec2 {\n        if v.x == 0.0 || v.y == 0.0 {\n            zero()\n        } else {\n            .{ x: v.x, y: v.y }\n        }\n    }\n    var r: f64 = 0.0\n    when flag {\n        let w: Vec2 = norm(.{ x: 3.0, y: 4.0 })\n        r = w.x + w.y\n    }\n}\n",
+        );
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        assert_eq!(
+            blocks
+                .values()
+                .filter(|block| block.opcode == "control_if_else")
+                .count(),
+            1,
+            "a struct-valued if emits one control block"
+        );
+    }
+
+    #[test]
+    fn lowers_std_helpers_that_end_in_if_expressions() {
+        let math = include_str!("../../../std/math.hd");
+        let vec2 = include_str!("../../../std/vec2.hd");
+        let main = "module app\nuse heddle/math.{abs, max, min, sign}\nuse heddle/vec2.{Vec2, new, normalized}\nsprite Cat {\n    var r: f64 = 0.0\n    when flag {\n        let v: Vec2 = normalized(new(0.0, 5.0))\n        r = abs(-5.0) + min(3.0, 7.0) + max(3.0, 7.0) + sign(-2.0) + v.y\n    }\n}\n";
+        let sources = [("math.hd", math), ("vec2.hd", vec2), ("main.hd", main)];
+        let inputs: Vec<Source<'_>> = sources
+            .iter()
+            .map(|(path, text)| Source { path, text })
+            .collect();
+        let analysis = analyze(&inputs);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        let parses: Vec<_> = sources.iter().map(|(_, text)| parse(text)).collect();
+        let out = compile_with(&analysis.project, &parses, Options::default());
+        assert!(out.ok(), "{:?}", out.diagnostics);
     }
 }
