@@ -1565,7 +1565,7 @@ mod tests {
     fn infers_effects_and_propagates_them() {
         let analysis = analyze(&[Source {
             path: "effects.hd",
-            text: "fn pure_add(a: f64, b: f64) -> f64 { a + b }\nfn mover() { change_x(1.0) }\nfn waiter() { wait(0.1) }\nfn caller() { mover() waiter() }\nfn reader() -> f64 { x() }\n",
+            text: "fn pure_add(a: f64, b: f64) -> f64 { a + b }\nfn mover() { change_x(1.0) }\nfn waiter() { wait(0.1) }\nfn caller() { mover() waiter() }\nfn reader() -> f64 { x() }\nfn mouse_reader() -> bool { mouse() }\n",
         }]);
         assert!(
             analysis.diagnostics.is_empty(),
@@ -1588,6 +1588,7 @@ mod tests {
         assert!(find("waiter").yields);
         assert!(find("caller").yields && find("caller").mutates);
         assert!(find("reader").volatile && !find("reader").mutates);
+        assert!(find("mouse_reader").volatile && !find("mouse_reader").mutates);
     }
 
     #[test]

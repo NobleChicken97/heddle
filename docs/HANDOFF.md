@@ -123,6 +123,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **CI: `mouse()` decompile round trip.** `tests/fixtures/roundtrip/mouse.hd` uses `mouse()`
+  in an assignment and a condition; the decompile round-trip CI step builds it, decompiles
+  it, greps for `mouse()`, rebuilds it and runs `diff.js --steps 40 --normalise` against the
+  original in the real VM. The HIR effects test now also pins `mouse()` as volatile. 273
+  tests.
 - **Codegen: `mouse()` lowers to `sensing_mousedown`.** The unlowered builtin is now a
   Boolean reporter with no inputs, marked volatile in HIR like `key_pressed` and `touching`;
   `heddle-sb3` decompiles `sensing_mousedown` back to `mouse()`. A codegen unit test pins
@@ -625,11 +630,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **CI: round-trip `mouse()` through decompile.** Add
-   `tests/fixtures/roundtrip/mouse.hd` that uses `mouse()` in an assignment and a condition,
-   and extend the decompile round-trip CI step to build it, decompile it, grep for
-   `mouse()`, rebuild it and VM-diff it against the original (`diff.js --steps 40
-   --normalise`), mirroring the `size()` round trip.
+1. **Codegen: lower `play_sound()` to the `sound_play` statement.** `play_sound(name)` is in
+   `heddle_hir::BUILTINS` and the decompiler already reconstructs `sound_play` /
+   `sound_playuntildone` as `play_sound(...)`, but a build still reports `call to
+   \`play_sound\` is not lowered yet`. Lower it to `sound_play` with a `sound_sounds_menu`
+   shadow on `SOUND_MENU`, pin the block and menu shape in a codegen unit test, and add a
+   decompiler test for the reverse mapping.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

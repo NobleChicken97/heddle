@@ -1,0 +1,18 @@
+//! The `mouse()` reporter for the decompile round trip: `sensing_mousedown` must
+//! come back as `mouse()`, and the rebuilt project must behave the same in
+//! the real VM.
+
+sprite Cat {
+    var pressed: bool = false
+    var n: f64 = 0.0
+
+    when flag {
+        pressed = mouse()
+        if mouse() {
+            change_x(5.0)
+        } else {
+            change_y(5.0)
+        }
+        n = 1.0
+    }
+}
