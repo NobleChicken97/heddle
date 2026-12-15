@@ -1,0 +1,19 @@
+//! List loops decompile back into `for` heads instead of the lowered index/repeat/step
+//! statements, and behave the same in the real VM.
+
+sprite Cat {
+    var total: f64 = 0
+    when flag {
+        let xs: list < f64 > = [1, 2, 3]
+        for x in xs {
+            total += x
+        }
+        let ys: list < f64 > = [4, 5]
+        for y in ys {
+            total += y * 2.0
+        }
+        for x in xs {
+            total += x * 10.0
+        }
+    }
+}

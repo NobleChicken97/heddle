@@ -65,7 +65,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 300 tests: 42 syntax, 34 hir, 94 codegen (92 unit plus the 2 IR round-trip), 27 ir,
+- 301 tests: 42 syntax, 34 hir, 95 codegen (93 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -163,6 +163,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: list loops reconstruct as `for` heads.** `for x in xs` lowers to a
+  temporary index set to 0, `repeat length(xs)` starting with `x = xs[temp]` and ending in
+  `temp += 1`; decompile now recognizes that exact scalar-list shape (not a packed struct
+  column, and neither the loop variable nor the temporary used outside the construct),
+  emits `for x in xs { ... }` and hides both declarations. A codegen test pins it, and
+  `tests/fixtures/roundtrip/for_list.hd` round-trips through a VM diff in CI (301 tests).
 - **Decompiler: range loops reconstruct as `for` heads.** `for i in a..b` lowers to
   `set i to a`, `repeat (b - i)` ending in `change i by 1`; decompile now recognizes that
   exact shape (only when the loop variable appears nowhere outside the construct and
@@ -762,16 +768,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct `for x in xs` list loops.** Codegen lowers `for x in xs` (a
-   scalar list) to `__heddle_tmp_N = 0`, a `repeat length(xs)` whose body starts by
-   assigning `x = xs[__heddle_tmp_N]` and ends with `change __heddle_tmp_N by 1`; decompile
-   currently emits those statements separately. Recognize codegen's exact shape (temporary
-   index set to 0, repeat whose `TIMES` is `data_lengthoflist` of the list, body's first
-   block stores `data_itemoflist` at the temporary index into the loop variable, body's last
-   block increments that temporary by 1, and neither the loop variable nor the temporary is
-   used outside the construct), emit `for x in xs { body }` with both hidden and the
-   preference for packed struct lists left to its existing reconstruction, add a codegen
-   test, and round-trip `tests/fixtures/roundtrip/for_list.hd` with a VM diff step in CI.
+1. **Decompiler: reconstruct `for p in pts` packed struct list loops.** Codegen lowers a
+   `for p in pts` over `list<Struct>` to a temporary index set to 0, a `repeat
+   length(pts.x)` (first column), a body that starts with one `data_setvariableto` per
+   column copying `item of <column> at temp + 1` into that leaf of the loop variable, and
+   ends with `change temp by 1`; decompile currently emits those statements separately.
+   Recognize codegen's exact packed shape (columns traced through the reconstructed packed
+   group, loop variable leaves unused outside the construct and the temporary unused
+   outside), emit `for p in pts { body }`, hide the temporary and the loop variable leaves
+   from declarations, add a codegen test, and round-trip a packed loop fixture with a VM
+   diff step in CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

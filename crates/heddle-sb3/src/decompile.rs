@@ -414,6 +414,14 @@ struct RangeLoop {
     last: Id,
 }
 
+/// Codegen's `for x in xs` lowered shape, reconstructed back into a list loop.
+struct ListLoop {
+    name: String,
+    list: String,
+    skip: Id,
+    last: Id,
+}
+
 struct Emitter<'a> {
     target: &'a Target,
     out: String,
@@ -842,12 +850,14 @@ impl Emitter<'_> {
             cursor = block.next.clone();
 
             // `for i in a..b` lowers to `set i to a`, then a `repeat (b - i)` whose body
-            // ends in `change i by 1`; fuse that exact shape back into a range loop.
+            // ends in `change i by 1`; `for x in xs` lowers to `set temp to 0`, a
+            // `repeat length(xs)` whose body starts by storing `xs[temp]` into x and ends
+            // by incrementing temp. Fuse those exact shapes back into loop heads.
             if block.opcode == "data_setvariableto" {
                 if let Some(repeat_id) = block.next.clone() {
-                    if let Some(loop_shape) = self.range_loop(&id, &block, &repeat_id) {
-                        let repeat = self.target.blocks.get(&repeat_id).cloned();
-                        if let Some(repeat) = repeat {
+                    let repeat = self.target.blocks.get(&repeat_id).cloned();
+                    if let Some(repeat) = repeat {
+                        if let Some(loop_shape) = self.range_loop(&id, &block, &repeat_id) {
                             self.line(&format!(
                                 "for {} in {}..{} {{",
                                 loop_shape.name, loop_shape.start, loop_shape.end
@@ -855,6 +865,25 @@ impl Emitter<'_> {
                             self.indent += 1;
                             self.depth += 1;
                             self.body_until(Some(loop_shape.first), false, Some(&loop_shape.last));
+                            self.depth -= 1;
+                            self.indent = self.indent.saturating_sub(1);
+                            self.line("}");
+                            cursor = repeat.next.clone();
+                            continue;
+                        }
+                        if let Some(loop_shape) = self.list_loop(&id, &block, &repeat_id) {
+                            let body_start = self
+                                .target
+                                .blocks
+                                .get(&loop_shape.skip)
+                                .and_then(|block| block.next.clone());
+                            self.line(&format!(
+                                "for {} in {} {{",
+                                loop_shape.name, loop_shape.list
+                            ));
+                            self.indent += 1;
+                            self.depth += 1;
+                            self.body_until(body_start, false, Some(&loop_shape.last));
                             self.depth -= 1;
                             self.indent = self.indent.saturating_sub(1);
                             self.line("}");
@@ -1522,6 +1551,96 @@ impl Emitter<'_> {
             start,
             end,
             first,
+            last,
+        })
+    }
+
+    /// Matches codegen's lowered scalar list loop: `temp = 0`, `repeat length(xs)` whose
+    /// body starts with `x = xs[temp]` and ends with `temp += 1`. Requires the list not
+    /// to be a packed struct column and neither the loop variable nor the temporary to be
+    /// referenced outside the construct.
+    fn list_loop(&mut self, set_id: &str, set: &Block, repeat_id: &str) -> Option<ListLoop> {
+        let temp = self.field(set, "VARIABLE")?;
+        if !is_literal_value(set.inputs.get("VALUE")?, 0.0) {
+            return None;
+        }
+        let repeat = self.target.blocks.get(repeat_id).cloned()?;
+        if repeat.opcode != "control_repeat" {
+            return None;
+        }
+        let length_id = value_block_id(repeat.inputs.get("TIMES")?)?;
+        let length = self.target.blocks.get(&length_id).cloned()?;
+        if length.opcode != "data_lengthoflist" {
+            return None;
+        }
+        let list_field = length.fields.get("LIST")?.clone();
+        let list_raw = self.field(&length, "LIST")?;
+        if self.packed_lookup(&list_raw).is_some() {
+            return None;
+        }
+        let first = substack_start_id(&repeat)?;
+        let first_block = self.target.blocks.get(&first).cloned()?;
+        if first_block.opcode != "data_setvariableto" {
+            return None;
+        }
+        let loop_var = self.field(&first_block, "VARIABLE")?;
+        let item_id = value_block_id(first_block.inputs.get("VALUE")?)?;
+        let item = self.target.blocks.get(&item_id).cloned()?;
+        if item.opcode != "data_itemoflist" || item.fields.get("LIST") != Some(&list_field) {
+            return None;
+        }
+        let index_id = value_block_id(item.inputs.get("INDEX")?)?;
+        let index = self.target.blocks.get(&index_id).cloned()?;
+        if index.opcode != "operator_add"
+            || !value_reads_variable(self.target, index.inputs.get("NUM1")?, &temp)
+            || !is_literal_value(index.inputs.get("NUM2")?, 1.0)
+        {
+            return None;
+        }
+        let last = last_in_chain(self.target, &first)?;
+        if last == first {
+            return None;
+        }
+        let step = self.target.blocks.get(&last).cloned()?;
+        if step.opcode != "data_changevariableby"
+            || self.field(&step, "VARIABLE").as_deref() != Some(temp.as_str())
+            || !is_literal_value(step.inputs.get("VALUE")?, 1.0)
+        {
+            return None;
+        }
+
+        let mut construct = BTreeSet::new();
+        construct.insert(set_id.to_owned());
+        collect_reporters(self.target, set.inputs.get("VALUE"), &mut construct);
+        construct.insert(repeat_id.to_owned());
+        for (name, value) in &repeat.inputs {
+            if matches!(name.as_str(), "SUBSTACK" | "SUBSTACK2") {
+                if let Some(first_id) = value_block_id(value) {
+                    collect_chain(self.target, &first_id, &mut construct);
+                }
+            } else {
+                collect_reporters(self.target, Some(value), &mut construct);
+            }
+        }
+        for raw in [&temp, &loop_var] {
+            if self
+                .target
+                .blocks
+                .iter()
+                .any(|(id, block)| !construct.contains(id) && block_references_variable(block, raw))
+            {
+                return None;
+            }
+        }
+
+        let name = self.name(&loop_var);
+        let list = self.name(&list_raw);
+        self.hidden_vars.insert(loop_var);
+        self.hidden_vars.insert(temp);
+        Some(ListLoop {
+            name,
+            list,
+            skip: first,
             last,
         })
     }
@@ -4061,6 +4180,10 @@ fn last_in_chain(target: &Target, first: &str) -> Option<Id> {
 }
 
 fn is_literal_one(value: &Value) -> bool {
+    is_literal_value(value, 1.0)
+}
+
+fn is_literal_value(value: &Value, expected: f64) -> bool {
     let Some(parts) = value.as_array() else {
         return false;
     };
@@ -4076,7 +4199,33 @@ fn is_literal_one(value: &Value) -> bool {
     primitive
         .get(1)
         .and_then(Value::as_str)
-        .is_some_and(|text| text.parse::<f64>().is_ok_and(|number| number == 1.0))
+        .is_some_and(|text| text.parse::<f64>().is_ok_and(|number| number == expected))
+}
+
+fn value_reads_variable(target: &Target, value: &Value, raw: &str) -> bool {
+    if value_references_variable(value, raw) {
+        return true;
+    }
+    let Some(parts) = value.as_array() else {
+        return false;
+    };
+    if !matches!(parts.first().and_then(Value::as_u64), Some(1..=3)) {
+        return false;
+    }
+    let Some(id) = parts.get(1).and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(block) = target.blocks.get(id) else {
+        return false;
+    };
+    block.opcode == "data_variable"
+        && block
+            .fields
+            .get("VARIABLE")
+            .and_then(Value::as_array)
+            .and_then(|fields| fields.first())
+            .and_then(Value::as_str)
+            == Some(raw)
 }
 
 fn block_references_variable(block: &Block, raw: &str) -> bool {

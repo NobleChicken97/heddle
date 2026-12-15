@@ -7877,6 +7877,47 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_list_loop_reconstructs_for_head() {
+        let src = "sprite Cat {\n    var total: f64 = 0\n    when flag {\n        let xs: list<f64> = [1, 2, 3]\n        for x in xs {\n            total += x\n        }\n        let ys: list<f64> = [4, 5]\n        for y in ys {\n            total += y * 2.0\n        }\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(source.contains("for x in xs {"), "{source}");
+        assert!(source.contains("for y in ys {"), "{source}");
+        assert!(!source.contains("var x:"), "{source}");
+        assert!(!source.contains("var y:"), "{source}");
+        assert!(!source.contains("__heddle_tmp_"), "{source}");
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-for-list.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
     fn decompiled_range_loop_keeps_its_outer_shadowed_variable() {
         let src = "sprite Cat {\n    when flag {\n        let i: f64 = 7\n        for i in 0..3 {\n            say(i)\n        }\n        say(i)\n    }\n}\n";
         let out = build(src);

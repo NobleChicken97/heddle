@@ -488,6 +488,23 @@ jobs:
           fi
           cargo run -q -p heddle-cli -- build dist/rt-for-range.hd --out dist/rt-for-range-2.sb3
           node tools/vm-probe/diff.js dist/rt-for-range.sb3 dist/rt-for-range-2.sb3 --steps 40 --normalise
+          # A scalar list loop decompiles back to a `for` head with its index temporary and
+          # loop variable hidden, and behaves the same.
+          cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/for_list.hd --out dist/rt-for-list.sb3
+          cargo run -q -p heddle-cli -- decompile dist/rt-for-list.sb3 --out dist/rt-for-list.hd
+          grep -q "for x in xs {" dist/rt-for-list.hd
+          grep -q "for y in ys {" dist/rt-for-list.hd
+          test "$(grep -cE '^[[:space:]]*for [A-Za-z0-9_]+ in [A-Za-z0-9_]+ \{' dist/rt-for-list.hd)" -eq 3
+          if grep -q "__heddle_tmp_" dist/rt-for-list.hd; then
+            echo "list loop temporaries leaked into decompiled source"
+            exit 1
+          fi
+          if grep -qE '^[[:space:]]*var (x|y):' dist/rt-for-list.hd; then
+            echo "list loop variables leaked into decompiled declarations"
+            exit 1
+          fi
+          cargo run -q -p heddle-cli -- build dist/rt-for-list.hd --out dist/rt-for-list-2.sb3
+          node tools/vm-probe/diff.js dist/rt-for-list.sb3 dist/rt-for-list-2.sb3 --steps 40 --normalise
           # Math intrinsics decompile back to calls and behave the same.
           cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/math.hd --out dist/rt-math.sb3
           cargo run -q -p heddle-cli -- decompile dist/rt-math.sb3 --out dist/rt-math.hd
