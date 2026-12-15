@@ -1,14 +1,14 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `5dd6e9d`, working tree clean, CI run
->   [49600181479](https://github.com/NobleChicken97/heddle/actions/runs/49600181479) green
+> - **Safe state:** code state `e3300be`, working tree clean, CI run
+>   [49601899207](https://github.com/NobleChicken97/heddle/actions/runs/49601899207) green
 >   (gate + build/determinism/real VM); 338 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `heddle-lsp` now publishes changed diagnostics for every
->   affected workspace file (clearing a fixed cross-file error elsewhere) and clears
->   diagnostics on `didClose`, backed by `heddle-driver::check_workspace_files_with`.
->   Next slice measures diagnostics latency against the M8 gate (< 100 ms on 5k lines).
+> - **Shipped in this slice:** diagnostics latency on the generated 5,020-line workspace is
+>   now measured by `heddle-driver`'s `diagnostics_latency` example at ~56 ms release median
+>   (45-66 ms range, Windows 11) after indexing effect-scan function bodies once per file,
+>   under the 100 ms M8 gate. Next slice adds LSP `textDocument/documentSymbol`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
