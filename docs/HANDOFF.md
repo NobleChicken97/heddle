@@ -1,16 +1,14 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `a1d3e34`, working tree clean, CI run
->   [49499395245](https://github.com/NobleChicken97/heddle/actions/runs/49499395245) green
+> - **Safe state:** code state `b2f01a4`, working tree clean, CI run
+>   [49500379513](https://github.com/NobleChicken97/heddle/actions/runs/49500379513) green
 >   (8/8); 273 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `mouse()` now lowers to the Scratch `sensing_mousedown`
->   Boolean reporter with no inputs and is volatile in HIR; `heddle-sb3` decompiles
->   `sensing_mousedown` back to `mouse()`. A codegen unit test pins the block and condition
->   link, a decompiler unit test checks the expression, and `tests/fixtures/pass/kit.hd`
->   proves `!mouse()` at start in the real VM (24 pass-fixture tests, CI count updated).
->   Next slice is the `mouse()` decompile round trip; remaining unlowered builtin call names
->   (`self`, `pos`, `costume`, `keys`, `axis`) stay in Known gaps.
+> - **Shipped in this slice:** `tests/fixtures/roundtrip/mouse.hd` uses `mouse()` in an
+>   assignment and a condition; CI builds, decompiles, greps for `mouse()`, rebuilds and
+>   VM-diffs it in the real VM. The HIR effects test pins `mouse()` as volatile. Next slice
+>   lowers `play_sound()` to the `sound_play` statement; remaining unlowered builtin call
+>   names (`self`, `pos`, `costume`, `keys`, `axis`) stay in Known gaps.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -96,7 +94,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49499395245](https://github.com/NobleChicken97/heddle/actions/runs/49499395245)
+- Latest green run: [49500379513](https://github.com/NobleChicken97/heddle/actions/runs/49500379513)
+  on `b2f01a4` (`mouse()` decompile round trip): 8/8, including MSRV 1.85, macOS, Windows
+  and the real-VM e2e job.
+- Earlier green run: [49499395245](https://github.com/NobleChicken97/heddle/actions/runs/49499395245)
   on `a1d3e34` (`mouse()` -> `sensing_mousedown` and decompiler): 8/8, including MSRV 1.85,
   macOS, Windows and the real-VM e2e job.
 - Earlier green run: [49498478398](https://github.com/NobleChicken97/heddle/actions/runs/49498478398)
