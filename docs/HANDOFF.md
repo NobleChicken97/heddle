@@ -1,13 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `7c021b8`, working tree clean, CI run
->   [49532918061](https://github.com/NobleChicken97/heddle/actions/runs/49532918061) green
+> - **Safe state:** code state `3403532`, working tree clean, CI run
+>   [49533907836](https://github.com/NobleChicken97/heddle/actions/runs/49533907836) green
 >   (8/8); 303 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** decompile splits `$N`-suffixed duplicate struct leaves and
->   reconstructs two same-named packed struct list loops as scoped `for p in pts` heads;
->   `tests/fixtures/roundtrip/for_packed_reuse.hd` round-trips through a VM diff in CI.
->   Next slice drops dead struct definitions emitted for hidden loop variables.
+> - **Shipped in this slice:** decompile collects struct definitions after scripts render,
+>   so hidden packed loop variables no longer leave dead `struct P`/`T`/`TPt` definitions;
+>   codegen tests and CI greps both packed loop fixtures. Next slice reconstructs
+>   value-position `if` expressions.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -94,7 +94,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49532918061](https://github.com/NobleChicken97/heddle/actions/runs/49532918061)
+- Latest green run: [49533907836](https://github.com/NobleChicken97/heddle/actions/runs/49533907836)
+  on `3403532` (loop struct cleanup): 8/8, including MSRV 1.85, macOS, Windows and
+  the real-VM e2e job.
+- Earlier green run: [49532918061](https://github.com/NobleChicken97/heddle/actions/runs/49532918061)
   on `7c021b8` (packed loop reuse decompile): 8/8, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
 - Earlier green run: [49531408596](https://github.com/NobleChicken97/heddle/actions/runs/49531408596)
