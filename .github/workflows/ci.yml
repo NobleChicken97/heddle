@@ -409,6 +409,12 @@ jobs:
           fi
           cargo run -q -p heddle-cli -- build dist/rt-struct-fns.hd --out dist/rt-struct-fns-2.sb3
           node tools/vm-probe/diff.js dist/rt-struct-fns.sb3 dist/rt-struct-fns-2.sb3 --steps 40 --normalise
+          # The `size()` reporter decompiles back to one call and behaves the same.
+          cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/size.hd --out dist/rt-size.sb3
+          cargo run -q -p heddle-cli -- decompile dist/rt-size.sb3 --out dist/rt-size.hd
+          grep -q "size()" dist/rt-size.hd
+          cargo run -q -p heddle-cli -- build dist/rt-size.hd --out dist/rt-size-2.sb3
+          node tools/vm-probe/diff.js dist/rt-size.sb3 dist/rt-size-2.sb3 --steps 40 --normalise
 
       - name: structural diff finds the optimiser's changes
         run: |

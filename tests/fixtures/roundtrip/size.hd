@@ -1,0 +1,15 @@
+//! The `size()` reporter for the decompile round trip: `looks_size` must
+//! come back as `size()`, and the rebuilt project must behave the same in
+//! the real VM.
+
+sprite Cat {
+    var scaled: f64 = 0.0
+
+    when flag {
+        set_x(0.0)
+        scaled = size() * 0.5
+        if size() > 0.0 {
+            change_x(size() / 10.0)
+        }
+    }
+}

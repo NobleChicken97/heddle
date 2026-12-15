@@ -8,8 +8,10 @@
 >   numeric shadow and is volatile in HIR; `heddle-sb3` decompiles `looks_size` back to
 >   `size()`. A codegen unit test pins the block/input shape, a decompiler unit test checks
 >   the round-trip expression, and `tests/fixtures/pass/kit.hd` proves in the real VM that
->   `size()` starts at `100.0` (23 pass-fixture tests, CI count updated); remaining unlowered
->   builtin call names (`self`, `pos`, `mouse`, `keys`, `axis`) are recorded in Known gaps.
+>   `size()` starts at `100.0` (23 pass-fixture tests, CI count updated); CI also round-trips
+>   `tests/fixtures/roundtrip/size.hd` through decompile -> build with a VM diff; remaining
+>   unlowered builtin call names (`self`, `pos`, `mouse`, `keys`, `axis`) are recorded in
+>   Known gaps.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -95,7 +97,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49495618425](https://github.com/NobleChicken97/heddle/actions/runs/49495618425)
+- Latest green run: [49496691134](https://github.com/NobleChicken97/heddle/actions/runs/49496691134)
+  on `7b9555f` (decompiler `looks_size` -> `size()`): 8/8, including MSRV 1.85, macOS,
+  Windows and the real-VM e2e job.
+- Earlier green run: [49495618425](https://github.com/NobleChicken97/heddle/actions/runs/49495618425)
   on `bf3da3f` (`size()` -> `looks_size` reporter): 8/8, including MSRV 1.85, macOS, Windows
   and the real-VM e2e job.
 - Earlier green run: [49493610599](https://github.com/NobleChicken97/heddle/actions/runs/49493610599)
@@ -109,6 +114,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **CI: `size()` decompile round trip.** `tests/fixtures/roundtrip/size.hd` builds a sprite
+  that uses `size()` in an assignment and condition; the decompile round-trip CI step builds
+  it, decompiles it, greps for `size()`, rebuilds it and runs `diff.js --steps 40 --normalise`
+  against the original in the real VM. 271 tests.
 - **Decompiler: `looks_size` reconstructs as `size()`.** The reporter match in
   `heddle-sb3` now maps `looks_size` to `size()`, covered by a decompiler unit test that
   checks the expression with no warnings. 271 tests.
@@ -596,13 +605,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **CI: round-trip a `size()` program through decompile -> build with a VM diff.** Add a
-   small fixture under `tests/fixtures/roundtrip/` that uses `size()` (for example a sprite
-   that scales a variable by `size()` and guards it with `size() > 0.0`) plus a CI step in
-   the decompile round-trip job that builds it, decompiles it, greps for `size()` (and
-   rejects `unsupported expression looks_size` noise or `0.0` substitution), rebuilds it,
-   and runs `node tools/vm-probe/diff.js ... --steps 40 --normalise`. Keep the existing
-   round-trip probes and VM diffs green, and record the new fixture coverage in the wrap-up.
+1. **CI: bump the Node-20 GitHub Actions to their current majors.** The runs still warn that
+   `actions/checkout@v4` targets Node 20. Bump `actions/checkout` (and any other action in
+   `.github/workflows/` still on a Node-20 major) to the current major, check the release
+   workflow too, push, and confirm all jobs stay green with the warnings gone.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
