@@ -1,14 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `72e0fd5`, working tree clean, CI run
->   [49504517107](https://github.com/NobleChicken97/heddle/actions/runs/49504517107) green
->   (8/8); 278 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `tests/fixtures/roundtrip/sound.hd` now round-trips both
->   `play_sound("pop")` and blocking `play_sound_and_wait("pop")`, and the VM harness runs on
->   Node 24 instead of the end-of-life Node 20. Next slice decides the remaining unlowered
->   builtin names (`self`, `pos`, `costume`, `keys`, `axis`): implement the ones with a
->   Scratch mapping and remove the rest from `BUILTINS` so `check` rejects them.
+> - **Safe state:** code state `3113093`, working tree clean, CI run
+>   [49509639153](https://github.com/NobleChicken97/heddle/actions/runs/49509639153) green
+>   (8/8); 280 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `heddle check` rejects calls to unknown builtin names;
+>   `self`, `pos`, `costume`, `keys` and `axis` were removed from `BUILTINS` (no Scratch
+>   block), and the lowered math intrinsics stay accepted. Next slice lowers
+>   `wait_until(condition)` to `control_wait_until` and decompiles it.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -94,7 +93,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49504517107](https://github.com/NobleChicken97/heddle/actions/runs/49504517107)
+- Latest green run: [49509639153](https://github.com/NobleChicken97/heddle/actions/runs/49509639153)
+  on `3113093` (unknown builtin names rejected by `check`): 8/8, including MSRV 1.85,
+  macOS, Windows and the real-VM e2e job.
+- Earlier green run: [49504517107](https://github.com/NobleChicken97/heddle/actions/runs/49504517107)
   on `72e0fd5` (Node 24 VM harness): 8/8, including MSRV 1.85, macOS, Windows and the
   real-VM e2e job.
 - Earlier green run: [49503698211](https://github.com/NobleChicken97/heddle/actions/runs/49503698211)
