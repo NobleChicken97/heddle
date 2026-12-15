@@ -1,13 +1,14 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `5617d40`, working tree clean, CI run
->   [49511191923](https://github.com/NobleChicken97/heddle/actions/runs/49511191923) green
->   (8/8); 282 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `wait_until(condition)` lowers to `control_wait_until`,
->   yields and mutates in HIR, decompiles back to itself, and the round-trip fixture proves
->   in the real VM that Cat waits until Driver sets `ready` on the next frame. Next slice
->   makes `std/math.hd` and `std/vec2.hd` buildable through `intrinsic::`.
+> - **Safe state:** code state `c910d97`, working tree clean, CI run
+>   [49513804054](https://github.com/NobleChicken97/heddle/actions/runs/49513804054) green
+>   (8/8); 288 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `intrinsic::<name>` math calls lower to the Scratch math
+>   blocks, unknown names are rejected, `std/math.hd` implements `atan2` in Heddle, imported
+>   module functions compile into each sprite, `else if` chains and local shadowing are
+>   fixed, and a std fixture is VM-verified in CI. Next slice teaches `decompile` to
+>   reconstruct `operator_mathop` blocks.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -93,7 +94,10 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49511191923](https://github.com/NobleChicken97/heddle/actions/runs/49511191923)
+- Latest green run: [49513804054](https://github.com/NobleChicken97/heddle/actions/runs/49513804054)
+  on `c910d97` (`intrinsic::` math calls and imports): 8/8, including MSRV 1.85, macOS,
+  Windows and the real-VM e2e job.
+- Earlier green run: [49511191923](https://github.com/NobleChicken97/heddle/actions/runs/49511191923)
   on `5617d40` (`wait_until` -> `control_wait_until`): 8/8, including MSRV 1.85, macOS,
   Windows and the real-VM e2e job.
 - Earlier green run: [49509639153](https://github.com/NobleChicken97/heddle/actions/runs/49509639153)
