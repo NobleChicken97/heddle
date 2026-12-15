@@ -1,16 +1,15 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `8e78815`, working tree clean, CI run
->   [49596503174](https://github.com/NobleChicken97/heddle/actions/runs/49596503174) green
->   (gate + build/determinism/real VM); 332 tests. Quick check: `cargo test --workspace`; the
+> - **Safe state:** code state `7452b27`, working tree clean, CI run
+>   [49598516594](https://github.com/NobleChicken97/heddle/actions/runs/49598516594) green
+>   (gate + build/determinism/real VM); 336 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `heddle-lsp` is now a minimal stdio JSON-RPC server:
->   Content-Length framing, `initialize`/`initialized`/`shutdown`/`exit`, and
->   `textDocument/publishDiagnostics` on `didOpen`/`didChange` from
->   `heddle-driver::check_text`, with framing, server and real-process stdio tests.
->   Next slice moves workspace analysis (collect + `heddle-hir` analyze) into
->   `heddle-driver` and publishes those diagnostics from the LSP.
+> - **Shipped in this slice:** `heddle-driver` owns the multi-file analysis
+>   (`analyze_files`, `check_workspace_with` with unsaved-buffer overrides) shared by
+>   `heddle-cli check` and `heddle-lsp`, which now publishes whole-project diagnostics for
+>   the opened document using the workspace root from `initialize`. Next slice publishes
+>   changed diagnostics for every affected file and clears them on `didClose`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
