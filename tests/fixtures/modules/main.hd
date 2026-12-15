@@ -1,0 +1,12 @@
+module app
+
+use lib/a.{first}
+use lib/b.{second}
+
+sprite Cat {
+    var total: f64 = 0.0
+
+    when flag {
+        total = first(1.0) + second(1.0)
+    }
+}

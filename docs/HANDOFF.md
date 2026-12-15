@@ -65,7 +65,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 296 tests: 42 syntax, 34 hir, 90 codegen (88 unit plus the 2 IR round-trip), 27 ir,
+- 297 tests: 42 syntax, 34 hir, 91 codegen (89 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -154,6 +154,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Codegen: module functions are keyed by HIR id.** `fns`, `fn_defs` and the inliner now
+  key by `FnId`, calls resolve through the calling file's module scope, and
+  `imported_functions` visits each function once by id instead of skipping same-named ones.
+  Two modules that each declare `helper` get distinct module-qualified proccodes and return
+  slots (only when names collide, so existing output is unchanged), and
+  `tests/fixtures/modules` VM-verifies `total=121` in CI (297 tests).
 - **Codegen: `for` over a list.** `for x in xs` now lowers with a zero-based temporary
   index, a list-length repeat count and fresh `item of list` reads each iteration; a packed
   struct list binds the loop variable as a loop-local struct and copies every leaf column
@@ -734,13 +740,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Codegen: custom-block name collisions across modules.** `Compiler::fns` is keyed by
-   bare function name and `imported_functions` skips a function whose name is already in
-   `taken`, while `register_fn` emits the bare name as the Scratch proccode. Two modules
-   that each declare `fn helper` therefore collide: a call can bind to the wrong body and
-   both procedures share one proccode. Resolve calls by module identity or qualify the
-   proccode/name (and the return slot) per module, report a real collision with a span if
-   one is unsupported, add a multi-module codegen test, and VM-verify a fixture.
+1. **Codegen: make `for` range loop variables loop-local.** The list loop pushes its own
+   scope and allocates a fresh variable, but `emit_for`'s range path calls `loop_variable`,
+   which reuses an outer variable of the same name and inserts a new one into the enclosing
+   block scope. So `for i in 0..3` clobbers an outer `i` and leaves `i` visible after the
+   loop, unlike HIR's loop scope. Allocate a fresh loop variable for ranges too, push/pop a
+   loop scope around the body and step, add a codegen test where an outer `i` survives, and
+   VM-verify a fixture.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -784,7 +790,6 @@ it if asynchronous tests become supported.
   one `contains` call.
 - Module-level functions are copied into every sprite.
 - No LSP, no package manager, no MCP.
-- Custom-block name collisions across modules are not handled.
 
 ## Environment traps (also in AGENTS.md)
 

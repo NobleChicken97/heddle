@@ -1,0 +1,9 @@
+module lib/b
+
+fn helper(x: f64) -> f64 {
+    x + 100.0
+}
+
+fn second(x: f64) -> f64 {
+    helper(x)
+}

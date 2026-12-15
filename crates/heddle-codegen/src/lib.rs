@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use heddle_hir::{Def, INTRINSICS, Project as HirProject, Ty};
+use heddle_hir::{Def, FnDef, INTRINSICS, Project as HirProject, Ty};
 use heddle_ir::{
     Block, Field, Id, ListDef, Literal, NumberKind, ProjectIr, Script, TargetIr, Value as IrValue,
     ValueRef, Variable,
@@ -718,7 +718,7 @@ struct Compiler<'a> {
     broadcasts: BTreeMap<String, Id>,
     assets: BTreeMap<String, Vec<u8>>,
     scopes: Vec<BTreeMap<String, Binding>>,
-    fns: BTreeMap<String, FnSig>,
+    fns: BTreeMap<u32, FnSig>,
     local_counter: u64,
     span: Span,
     active_file: usize,
@@ -733,8 +733,8 @@ struct Compiler<'a> {
     optimize: bool,
     stats: Stats,
     sprite_targets: Vec<usize>,
-    fn_defs: BTreeMap<String, (usize, SyntaxNode)>,
-    inlining: Vec<String>,
+    fn_defs: BTreeMap<u32, (usize, SyntaxNode)>,
+    inlining: Vec<u32>,
     test_mode: bool,
     test_run: Option<ListInfo>,
     test_log: Option<ListInfo>,
@@ -1240,8 +1240,8 @@ impl Compiler<'_> {
     fn imported_functions(
         &self,
         file: usize,
-        taken: &mut BTreeSet<String>,
-    ) -> Vec<(usize, SyntaxNode)> {
+        taken: &mut BTreeSet<u32>,
+    ) -> Vec<(usize, SyntaxNode, u32)> {
         let Some(module) = self
             .project
             .modules
@@ -1250,11 +1250,11 @@ impl Compiler<'_> {
         else {
             return Vec::new();
         };
-        let mut queue: Vec<usize> = module
+        let mut queue: Vec<u32> = module
             .imports
             .values()
             .filter_map(|def| match def {
-                Def::Fn(id) => Some(id.0 as usize),
+                Def::Fn(id) => Some(id.0),
                 _ => None,
             })
             .collect();
@@ -1263,10 +1263,10 @@ impl Compiler<'_> {
         while cursor < queue.len() {
             let index = queue[cursor];
             cursor += 1;
-            let Some(func) = self.project.fns.get(index) else {
+            let Some(func) = self.project.fns.get(index as usize) else {
                 continue;
             };
-            if !taken.insert(func.name.clone()) {
+            if !taken.insert(index) {
                 continue;
             }
             let Some(owner) = self.project.module(&func.module.key()) else {
@@ -1275,9 +1275,9 @@ impl Compiler<'_> {
             let Some(parsed) = self.files.get(owner.file) else {
                 continue;
             };
-            let Some(def) = parsed.syntax().children().find(|item| {
+            let Some(def) = parsed.syntax().descendants().find(|item| {
                 item.kind() == SyntaxKind::FnDef
-                    && direct_ident(item).as_deref() == Some(func.name.as_str())
+                    && direct_ident_span(item).is_some_and(|(_, span)| span == func.span)
             }) else {
                 continue;
             };
@@ -1289,10 +1289,10 @@ impl Compiler<'_> {
                     continue;
                 };
                 if let Some(Def::Fn(id)) = owner.lookup(&name) {
-                    queue.push(id.0 as usize);
+                    queue.push(id.0);
                 }
             }
-            out.push((owner.file, def));
+            out.push((owner.file, def, index));
         }
         out
     }
@@ -1349,29 +1349,62 @@ impl Compiler<'_> {
             }
         }
 
-        let mut functions: Vec<(usize, SyntaxNode)> = Vec::new();
+        let mut functions: Vec<(usize, SyntaxNode, u32)> = Vec::new();
+        let mut taken: BTreeSet<u32> = BTreeSet::new();
+        let mut add_local = |this: &Self, item: SyntaxNode| {
+            if item.kind() == SyntaxKind::FnDef {
+                if let Some(key) = this.fn_id_for_def(file, &item) {
+                    taken.insert(key);
+                    functions.push((file, item, key));
+                }
+            }
+        };
         if let Some(parsed) = self.files.get(file) {
             for item in parsed.syntax().children() {
-                if item.kind() == SyntaxKind::FnDef {
-                    functions.push((file, item));
-                }
+                add_local(self, item);
             }
         }
         for item in node.children() {
-            if item.kind() == SyntaxKind::FnDef {
-                functions.push((file, item));
+            add_local(self, item);
+        }
+        functions.extend(self.imported_functions(file, &mut taken));
+
+        let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, function, _) in &functions {
+            if let Some(name) = direct_ident(function) {
+                *name_counts.entry(name).or_default() += 1;
             }
         }
-        let mut taken: BTreeSet<String> = functions
-            .iter()
-            .filter_map(|(_, function)| direct_ident(function))
-            .collect();
-        functions.extend(self.imported_functions(file, &mut taken));
-        for (def_file, function) in &functions {
-            self.register_fn(*def_file, function);
+        let mut used: BTreeMap<String, usize> = BTreeMap::new();
+        let mut bases: BTreeMap<u32, String> = BTreeMap::new();
+        for (def_file, function, key) in &functions {
+            let Some(name) = direct_ident(function) else {
+                continue;
+            };
+            let base = if name_counts.get(&name).copied().unwrap_or(0) > 1 {
+                let module = self
+                    .module_key_for_file(*def_file)
+                    .unwrap_or_default()
+                    .replace(['/', '.'], "_");
+                let candidate = format!("{name}__{module}");
+                let count = used.entry(candidate.clone()).or_insert(0);
+                *count += 1;
+                if *count == 1 {
+                    candidate
+                } else {
+                    format!("{candidate}_{}", *count)
+                }
+            } else {
+                name.clone()
+            };
+            bases.insert(*key, base);
         }
-        for (def_file, function) in &functions {
-            self.emit_function(*def_file, function, &mut y);
+        for (def_file, function, key) in &functions {
+            let base = bases.get(key).cloned().unwrap_or_default();
+            self.register_fn(*def_file, function, *key, &base);
+        }
+        for (def_file, function, key) in &functions {
+            self.emit_function(*def_file, function, *key, &mut y);
         }
 
         if self.test_mode {
@@ -1409,12 +1442,36 @@ impl Compiler<'_> {
         }
     }
 
-    fn signature_params(&self, def: &SyntaxNode, name: &str) -> Vec<SourceParam> {
-        let hir = self
-            .project
-            .fns
+    fn module_key_for_file(&self, file: usize) -> Option<String> {
+        self.project
+            .modules
             .iter()
-            .find(|function| function.name == name);
+            .find(|module| module.file == file)
+            .map(|module| module.path.key())
+    }
+
+    fn fn_id_for_def(&self, file: usize, def: &SyntaxNode) -> Option<u32> {
+        let (name, span) = direct_ident_span(def)?;
+        let module = self.module_key_for_file(file)?;
+        let index = self.project.fns.iter().position(|function| {
+            function.module.key() == module && function.span == span && function.name == name
+        })?;
+        u32::try_from(index).ok()
+    }
+
+    fn resolve_fn(&self, file: usize, name: &str) -> Option<u32> {
+        let module = self
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file)?;
+        match module.lookup(name)? {
+            Def::Fn(id) => Some(id.0),
+            _ => None,
+        }
+    }
+
+    fn signature_params(&self, def: &SyntaxNode, hir: Option<&FnDef>) -> Vec<SourceParam> {
         let Some(list) = def
             .children()
             .find(|child| child.kind() == SyntaxKind::ParamList)
@@ -1483,25 +1540,21 @@ impl Compiler<'_> {
         args
     }
 
-    fn register_fn(&mut self, file: usize, def: &SyntaxNode) {
-        let Some(name) = direct_ident(def) else {
+    fn register_fn(&mut self, file: usize, def: &SyntaxNode, key: u32, base: &str) {
+        if direct_ident(def).is_none() {
             return;
-        };
+        }
 
-        let params = self.signature_params(def, &name);
+        let hir = self.project.fns.get(key as usize);
+        let params = self.signature_params(def, hir);
         let args = Self::flatten_args(&params);
         let warp = direct_token(def, SyntaxKind::Warp).is_some();
-        let mut proccode = name.clone();
+        let mut proccode = base.to_owned();
         for arg in &args {
             proccode.push_str(if arg.ty == ValTy::Bool { " %b" } else { " %s" });
         }
 
-        let ret_ty = self
-            .project
-            .fns
-            .iter()
-            .find(|function| function.name == name)
-            .map(|function| function.ret.clone());
+        let ret_ty = hir.map(|function| function.ret.clone());
         let ret_shape = match ret_ty {
             Some(Ty::Unit) => None,
             Some(Ty::Error | Ty::Unknown) | None => match return_type(def).as_deref() {
@@ -1521,16 +1574,16 @@ impl Compiler<'_> {
         let ret = match ret_shape {
             None => None,
             Some(Shape::Scalar(ty)) => {
-                Some(Binding::Var(self.allocate_var(&format!("{name}$ret"), ty)))
+                Some(Binding::Var(self.allocate_var(&format!("{base}$ret"), ty)))
             }
             Some(shape @ Shape::Struct(_)) => {
-                Some(self.allocate_struct_binding(&format!("{name}$ret"), &shape))
+                Some(self.allocate_struct_binding(&format!("{base}$ret"), &shape))
             }
         };
 
-        self.fn_defs.insert(name.clone(), (file, def.clone()));
+        self.fn_defs.insert(key, (file, def.clone()));
         self.fns.insert(
-            name,
+            key,
             FnSig {
                 proccode,
                 args,
@@ -1541,12 +1594,9 @@ impl Compiler<'_> {
         );
     }
 
-    fn emit_function(&mut self, file: usize, def: &SyntaxNode, y: &mut i64) {
+    fn emit_function(&mut self, file: usize, def: &SyntaxNode, key: u32, y: &mut i64) {
         self.set_span(def);
-        let Some(name) = direct_ident(def) else {
-            return;
-        };
-        let Some(sig) = self.fns.get(&name).cloned() else {
+        let Some(sig) = self.fns.get(&key).cloned() else {
             return;
         };
         let Some(body) = def
@@ -2164,7 +2214,8 @@ impl Compiler<'_> {
             }
             SyntaxKind::CallExpr => {
                 let callee = callee_name(expr)?;
-                let sig = self.fns.get(&callee).cloned()?;
+                let key = self.resolve_fn(file, &callee)?;
+                let sig = self.fns.get(&key).cloned()?;
                 if !matches!(sig.ret, Some(Binding::Struct { .. })) {
                     return None;
                 }
@@ -3165,7 +3216,7 @@ impl Compiler<'_> {
         &mut self,
         file: usize,
         call: &SyntaxNode,
-        callee: &str,
+        key: u32,
         sig: &FnSig,
         chain: &mut Chain,
     ) -> bool {
@@ -3175,10 +3226,10 @@ impl Compiler<'_> {
         if sig.ret.is_some() || sig.warp {
             return false;
         }
-        if self.inlining.iter().any(|name| name == callee) {
+        if self.inlining.contains(&key) {
             return false;
         }
-        let Some((def_file, def)) = self.fn_defs.get(callee).cloned() else {
+        let Some((def_file, def)) = self.fn_defs.get(&key).cloned() else {
             return false;
         };
         if def
@@ -3239,7 +3290,7 @@ impl Compiler<'_> {
         let previous_file = self.active_file;
         self.active_file = def_file;
         self.scopes.push(scope);
-        self.inlining.push(callee.to_owned());
+        self.inlining.push(key);
         self.emit_statements(def_file, &body, chain, None);
         self.inlining.pop();
         self.scopes.pop();
@@ -3304,13 +3355,15 @@ impl Compiler<'_> {
             return;
         }
 
-        if let Some(sig) = self.fns.get(callee).cloned() {
-            if self.try_inline(file, call, callee, &sig, chain) {
+        if let Some(key) = self.resolve_fn(file, callee) {
+            if let Some(sig) = self.fns.get(&key).cloned() {
+                if self.try_inline(file, call, key, &sig, chain) {
+                    return;
+                }
+                let block = self.build_procedure_call(file, call, &sig);
+                self.push(chain, block);
                 return;
             }
-            let block = self.build_procedure_call(file, call, &sig);
-            self.push(chain, block);
-            return;
         }
 
         let opcode = match callee {
@@ -4150,7 +4203,10 @@ impl Compiler<'_> {
             return self.error_value();
         };
 
-        if let Some(sig) = self.fns.get(&callee).cloned() {
+        let sig = self
+            .resolve_fn(file, &callee)
+            .and_then(|key| self.fns.get(&key).cloned());
+        if let Some(sig) = sig {
             let Some(ret) = sig.ret.clone() else {
                 self.report(file, call, format!("`{callee}` does not return a value"));
                 return self.error_value();
@@ -5412,6 +5468,18 @@ impl Compiler<'_> {
 }
 
 // ---- syntax helpers ------------------------------------------------------------
+
+fn direct_ident_span(node: &SyntaxNode) -> Option<(String, Span)> {
+    let token = node
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == SyntaxKind::Ident)?;
+    let range = token.text_range();
+    Some((
+        token.text().to_owned(),
+        Span::new(range.start().into(), range.end().into()),
+    ))
+}
 
 /// The index of the tail expression statement in a block, mirroring the HIR rule: the
 /// last expression statement, unless a `;` follows it inside the block.
@@ -8473,6 +8541,58 @@ sprite Dog {
                 .any(|diagnostic| diagnostic.message.contains("`for` over")),
             "{:?}",
             out.diagnostics
+        );
+    }
+
+    #[test]
+    fn disambiguates_same_named_functions_across_modules() {
+        let sources = [
+            (
+                "a.hd",
+                "module lib/a\nfn helper(x: f64) -> f64 { x + 1.0 }\nfn first(x: f64) -> f64 { helper(x) * 10.0 }\n",
+            ),
+            (
+                "b.hd",
+                "module lib/b\nfn helper(x: f64) -> f64 { x + 100.0 }\nfn second(x: f64) -> f64 { helper(x) }\n",
+            ),
+            (
+                "main.hd",
+                "module app\nuse lib/a.{first}\nuse lib/b.{second}\nsprite Cat {\n    var total: f64 = 0.0\n    when flag {\n        total = first(1.0) + second(1.0)\n    }\n}\n",
+            ),
+        ];
+        let inputs: Vec<Source<'_>> = sources
+            .iter()
+            .map(|(path, text)| Source { path, text })
+            .collect();
+        let analysis = analyze(&inputs);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        let parses: Vec<_> = sources.iter().map(|(_, text)| parse(text)).collect();
+        let out = compile_with(&analysis.project, &parses, Options::default());
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let definitions = blocks
+            .values()
+            .filter(|block| block.opcode == "procedures_definition")
+            .count();
+        assert_eq!(definitions, 4, "both modules' helpers stay separate");
+        let proccodes: std::collections::BTreeSet<String> = blocks
+            .values()
+            .filter(|block| block.opcode == "procedures_call")
+            .filter_map(|block| block.mutation.as_ref())
+            .filter_map(|mutation| mutation["proccode"].as_str())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            proccodes
+                .iter()
+                .filter(|code| code.starts_with("helper"))
+                .count(),
+            2,
+            "same-named helpers get distinct proccodes: {proccodes:?}"
         );
     }
 }
