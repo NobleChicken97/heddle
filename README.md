@@ -30,7 +30,9 @@ and every build is byte-for-byte reproducible.
 > both builds in the real VM and reports executed operations by opcode plus wall-clock
 > time, so a size-versus-speed trade is measured, not assumed. `heddle check --effects` prints
 > each function's inferred effects (`pure / yield / mutate / volatile / spawn`). `heddle
-> decompile` turns an `.sb3` back into Heddle source, including procedures, return values and struct-of-arrays collections
+> decompile` turns an `.sb3` back into Heddle source, including procedures, return values,
+> scalarised struct variables (sprite, global and local, with stage variables emitted as
+> `global` declarations) and struct-of-arrays collections
 > (a flat packed `list<Struct>` comes back as a struct, not flattened columns, including
 > one-field struct lists and `bool` fields, nested struct fields become nested struct
 > declarations, a packed `contains` row scan comes back as one `contains(base, .{ ... })`

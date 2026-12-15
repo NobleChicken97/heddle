@@ -6159,6 +6159,77 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_struct_variables_reconstruct_types() {
+        let src = "struct Vec2 { x: f64  y: f64 }\nstruct Body { pos: Vec2  ok: bool  tag: str }\nglobal hero: Vec2 = .{ x: 1.0, y: 2.0 }\nsprite Cat {\n    var query: Vec2 = .{ x: 3.0, y: 4.0 }\n    var body: Body = .{ pos: .{ x: 5.0, y: 6.0 }, ok: true, tag: \"a\" }\n    when flag {\n        let local: Vec2 = .{ x: 7.0, y: 8.0 }\n        query.x += local.x\n        hero.y = body.pos.x\n        body.ok = false\n        say(query.y + hero.x + body.pos.y + local.y)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(source.contains("struct Query {"), "{source}");
+        assert!(source.contains("global hero: Hero = .{"), "{source}");
+        assert!(source.contains("var query: Query = .{"), "{source}");
+        assert!(source.contains("var local: Local = .{"), "{source}");
+        assert!(source.contains("query.x += local.x"), "{source}");
+        assert!(source.contains("hero.y = body.pos.x"), "{source}");
+        assert!(source.contains("body.ok = false"), "{source}");
+        assert!(!source.contains("query_x"), "{source}");
+        assert!(!source.contains("hero_y"), "{source}");
+        assert!(!source.contains("body_pos_x"), "{source}");
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-struct-vars.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+        let stage = &rebuilt.sb3().project.targets[0];
+        let mut stage_names: Vec<String> = stage
+            .variables
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        stage_names.sort();
+        assert!(
+            stage_names.contains(&"hero.x".to_owned()),
+            "{stage_names:?}"
+        );
+        assert!(
+            stage_names.contains(&"hero.y".to_owned()),
+            "{stage_names:?}"
+        );
+        let sprite = &rebuilt.sb3().project.targets[1];
+        let mut names: Vec<String> = sprite
+            .variables
+            .values()
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        assert!(names.contains(&"query.x".to_owned()), "{names:?}");
+        assert!(names.contains(&"body.pos.x".to_owned()), "{names:?}");
+        assert!(names.contains(&"local.y".to_owned()), "{names:?}");
+    }
+
+    #[test]
     fn decompiled_packed_delete_stays_packed() {
         let src = "struct Vec2 { x: f64  y: f64 }\nsprite Cat {\n    var bullets: list<Vec2> = []\n    when flag {\n        add_to(bullets, .{ x: 1.0, y: 2.0 })\n        add_to(bullets, .{ x: 3.0, y: 4.0 })\n        delete_at(bullets, 0)\n    }\n}\n";
         let out = build(src);
@@ -6408,7 +6479,7 @@ mod tests {
             "flat contains must reconstruct as one call: {source}"
         );
         assert!(
-            source.contains("contains(rows, .{ x: query_x, y: query_y })"),
+            source.contains("contains(rows, .{ x: query.x, y: query.y })"),
             "a struct value must reconstruct as its field reads: {source}"
         );
         assert!(

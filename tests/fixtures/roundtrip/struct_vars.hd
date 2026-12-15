@@ -1,0 +1,39 @@
+//! Scalarised struct variables for the decompile round trip: sprite-level, global
+//! and local `let` struct variables must come back as typed structs with field
+//! access, and the rebuilt project must behave the same in the real VM.
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+struct Entity {
+    pos: Point
+    label: str
+    active: bool
+}
+
+global origin: Point = .{ x: 2.0, y: 3.0 }
+global hero: Entity = .{ pos: .{ x: 1.0, y: 2.0 }, label: "hero", active: true }
+
+sprite Cat {
+    var target: Point = .{ x: 4.0, y: 5.0 }
+    var result: f64 = 0.0
+
+    when flag {
+        let local: Point = .{ x: 6.0, y: 7.0 }
+        target.x += 2.0
+        local.y = target.x + origin.x
+        origin.y = hero.pos.y + local.y
+        hero.active = false
+        hero.label = "changed"
+        result = target.x + target.y + local.x + local.y + origin.x + origin.y + hero.pos.x + hero.pos.y
+        if hero.active {
+            result += 100.0
+        }
+        if !hero.active {
+            result += 1.0
+        }
+        say(result)
+    }
+}

@@ -17,6 +17,11 @@
 //! flattened columns. Nested struct fields (`base.field.subfield`) reconstruct nested
 //! struct declarations by the same rules. Anything that does not line up stays a set of
 //! scalar lists.
+//!
+//! Scalar struct variables lower to one Scratch variable per leaf (`query.x`, `query.y`).
+//! A complete leaf set reconstructs its `struct` definition and variable declaration
+//! (a `global` on the stage, `var` on a sprite); reads and writes become field access.
+//! Incomplete, colliding, parameter-copy or otherwise ambiguous sets stay flat.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -87,6 +92,30 @@ struct PackedGroup {
     fields: Vec<StructField>,
 }
 
+/// A scalarised struct variable reconstructed from one Scratch variable per leaf.
+#[derive(Debug, Clone)]
+struct StructVar {
+    /// Scratch base name, for example `query` or `hero`.
+    base: String,
+    /// Reconstructed struct type name, for example `Query`.
+    struct_ident: String,
+    /// Reconstructed fields, in deterministic path order.
+    fields: Vec<StructField>,
+    /// Leaves in the same order as the fields.
+    leaves: Vec<StructVarLeaf>,
+}
+
+/// One leaf of a reconstructed struct variable.
+#[derive(Debug, Clone)]
+struct StructVarLeaf {
+    /// Scratch variable name, for example `hero.pos.x`.
+    scratch: String,
+    /// Sanitised field path, for example `["pos", "x"]`.
+    path: Vec<String>,
+    /// Leaf type, `f64`, `str` or `bool`.
+    ty: &'static str,
+}
+
 /// A lowered `contains` row scan that matches codegen's exact shape.
 #[derive(Debug, Clone)]
 struct RowScan {
@@ -119,8 +148,9 @@ pub fn decompile_bytes(bytes: &[u8]) -> io::Result<Decompiled> {
 pub fn decompile_project(project: &Project) -> Decompiled {
     let mut warnings = Vec::new();
 
-    // Reconstruct struct-of-arrays collections before emitting any target: a `struct`
-    // definition is module-level and shared by every sprite that uses it.
+    // Reconstruct struct-of-arrays collections and scalarised struct variables before
+    // emitting any target: a `struct` definition is module-level and shared by every
+    // sprite that uses it.
     let mut per_target: Vec<Vec<PackedGroup>> = Vec::with_capacity(project.targets.len());
     let mut used = struct_name_taken(project);
     for target in &project.targets {
@@ -128,12 +158,23 @@ pub fn decompile_project(project: &Project) -> Decompiled {
         assign_struct_names(&mut groups, &mut used);
         per_target.push(groups);
     }
+    let mut per_target_vars: Vec<Vec<StructVar>> = Vec::with_capacity(project.targets.len());
+    for target in &project.targets {
+        let mut vars = detect_struct_vars(target);
+        assign_struct_var_names(&mut vars, &mut used);
+        per_target_vars.push(vars);
+    }
 
     let mut source = String::new();
     {
         let mut ordered: Vec<(&str, &[StructField])> = Vec::new();
         for group in per_target.iter().flatten() {
             collect_struct_defs(&group.struct_ident, &group.fields, &mut ordered);
+        }
+        for vars in &per_target_vars {
+            for var in vars {
+                collect_struct_defs(&var.struct_ident, &var.fields, &mut ordered);
+            }
         }
         ordered.sort_by(|left, right| left.0.cmp(right.0));
         for (ident, fields) in ordered {
@@ -149,7 +190,44 @@ pub fn decompile_project(project: &Project) -> Decompiled {
         }
     }
 
-    for (target, groups) in project.targets.iter().zip(per_target) {
+    // The stage target's variables are project globals. Their struct leaves are visible
+    // from every sprite, so sprite name maps inherit the stage's leaf expressions.
+    let stage_index = project.targets.iter().position(|target| target.is_stage);
+    let mut global_leaves: BTreeMap<String, String> = BTreeMap::new();
+    let mut stage_names: Option<BTreeMap<String, String>> = None;
+    if let Some(index) = stage_index {
+        let names = build_names(&project.targets[index], &per_target_vars[index]);
+        for var in &per_target_vars[index] {
+            for leaf in &var.leaves {
+                if let Some(expression) = names.get(&leaf.scratch) {
+                    global_leaves.insert(leaf.scratch.clone(), expression.clone());
+                }
+            }
+        }
+        stage_names = Some(names);
+    }
+    let mut name_maps: Vec<BTreeMap<String, String>> = Vec::with_capacity(project.targets.len());
+    for (index, (target, vars)) in project.targets.iter().zip(&per_target_vars).enumerate() {
+        if Some(index) == stage_index {
+            name_maps.push(stage_names.clone().unwrap_or_default());
+            continue;
+        }
+        let mut names = build_names(target, vars);
+        for (scratch, expression) in &global_leaves {
+            names
+                .entry(scratch.clone())
+                .or_insert_with(|| expression.clone());
+        }
+        name_maps.push(names);
+    }
+
+    for (index, ((target, groups), struct_vars)) in project
+        .targets
+        .iter()
+        .zip(per_target)
+        .zip(per_target_vars)
+        .enumerate()
+    {
         let row_scans = detect_row_scans(target, &groups);
         let scan_starts = row_scans
             .iter()
@@ -160,14 +238,20 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             .iter()
             .flat_map(|scan| [scan.found.clone(), scan.index.clone()])
             .collect();
+        let struct_leaves = struct_vars
+            .iter()
+            .flat_map(|var| var.leaves.iter().map(|leaf| leaf.scratch.clone()))
+            .collect();
         let mut emitter = Emitter {
             target,
             out: String::new(),
             indent: 0,
             warnings: Vec::new(),
-            names: build_names(target),
-            bool_vars: BTreeSet::new(),
+            names: name_maps[index].clone(),
+            bool_vars: collect_bool_vars(target),
             groups,
+            struct_vars,
+            struct_leaves,
             row_scans,
             scan_starts,
             active_scans: BTreeMap::new(),
@@ -175,6 +259,10 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             ret_var: None,
             depth: 0,
         };
+        if target.is_stage {
+            let globals = emitter.global_declarations();
+            source.push_str(&globals);
+        }
         emitter.target();
         source.push_str(&emitter.out);
         source.push('\n');
@@ -197,6 +285,10 @@ struct Emitter<'a> {
     bool_vars: BTreeSet<String>,
     /// Reconstructed struct-of-arrays collections in this target.
     groups: Vec<PackedGroup>,
+    /// Reconstructed scalarised struct variables in this target.
+    struct_vars: Vec<StructVar>,
+    /// Scratch variable names that are leaves of a reconstructed struct variable.
+    struct_leaves: BTreeSet<String>,
     /// Lowered `contains` row scans that matched codegen's shape.
     row_scans: Vec<RowScan>,
     /// Start block of each reconstructed row scan.
@@ -219,14 +311,6 @@ impl Emitter<'_> {
         self.line(&header);
         self.indent += 1;
 
-        let target = self.target;
-        self.bool_vars = target
-            .variables
-            .values()
-            .map(|(name, _)| name.clone())
-            .filter(|name| !hidden(name) && variable_is_boolean(target, name, 4))
-            .collect();
-
         for costume in &self.target.costumes {
             self.line(&format!("costume \"{}\"", escape(&costume.name)));
         }
@@ -234,64 +318,16 @@ impl Emitter<'_> {
             self.blank();
         }
 
-        let mut declarations = Vec::new();
-        for (name, value) in self.target.variables.values() {
-            if hidden(name) || self.hidden_temps.contains(name) {
-                continue;
-            }
-            // Hoisted locals start at 0 whatever their type, so the initial value alone
-            // is not enough: scan assignments for a text value. Boolean evidence wins
-            // over text because a bool literal is stored as the text `true`/`false`.
-            let boolean = self.bool_vars.contains(name);
-            let text = !boolean && (variable_is_text(self.target, name) || !numeric(value));
-            let ty = if boolean {
-                "bool"
-            } else if text {
-                "str"
-            } else {
-                "f64"
-            };
-            // A hoisted string local starts at 0; `0` is not a valid `str` initialiser.
-            // A bool variable's stored literal is the text `true`/`false`; `0` is false.
-            let initial = if boolean {
-                match value {
-                    Value::Bool(flag) => flag.to_string(),
-                    Value::String(text) if text == "true" || text == "false" => text.clone(),
-                    _ => "false".to_owned(),
+        // The stage target's variables are module globals, emitted before the target
+        // block; a sprite declares its own variables in place.
+        if !self.target.is_stage {
+            let declarations = self.declaration_lines("var");
+            if !declarations.is_empty() {
+                for declaration in declarations {
+                    self.line(&declaration);
                 }
-            } else if text && numeric(value) {
-                "\"\"".to_owned()
-            } else {
-                self.literal(value)
-            };
-            declarations.push(format!("var {}: {ty} = {initial}", self.name(name)));
-        }
-        for (name, items) in self.target.lists.values() {
-            // A struct-of-arrays column is reconstructed as one field of its collection.
-            if self.packed_lookup(name).is_some() {
-                continue;
+                self.blank();
             }
-            let text = list_is_text(self.target, name) || items.iter().any(|value| !numeric(value));
-            let elem = if text { "str" } else { "f64" };
-            let body = items
-                .iter()
-                .map(|value| self.literal(value))
-                .collect::<Vec<_>>()
-                .join(", ");
-            declarations.push(format!("var {}: list<{elem}> = [{body}]", self.name(name)));
-        }
-        for group in 0..self.groups.len() {
-            let base = self.groups[group].base.clone();
-            let base = self.name(&base);
-            let struct_ident = self.groups[group].struct_ident.clone();
-            declarations.push(format!("var {base}: list<{struct_ident}> = []"));
-        }
-        let had_declarations = !declarations.is_empty();
-        for declaration in declarations {
-            self.line(&declaration);
-        }
-        if had_declarations {
-            self.blank();
         }
 
         let mut tops: Vec<(i64, i64, Id, String)> = self
@@ -330,6 +366,123 @@ impl Emitter<'_> {
 
         self.indent = 0;
         self.line("}");
+    }
+
+    // ---- declarations ---------------------------------------------------------
+
+    /// Module-level `global` declarations for the stage target's variables and lists.
+    fn global_declarations(&mut self) -> String {
+        let lines = self.declaration_lines("global");
+        if lines.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        for line in lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.push('\n');
+        out
+    }
+
+    fn declaration_lines(&mut self, keyword: &str) -> Vec<String> {
+        let target = self.target;
+        let mut declarations = Vec::new();
+        for (name, value) in target.variables.values() {
+            if hidden(name) || self.hidden_temps.contains(name) || self.struct_leaves.contains(name)
+            {
+                continue;
+            }
+            let (ty, initial) = self.variable_parts(name, value);
+            declarations.push(format!("{keyword} {}: {ty} = {initial}", self.name(name)));
+        }
+        for index in 0..self.struct_vars.len() {
+            declarations.push(self.struct_var_declaration(keyword, index));
+        }
+        for (name, items) in target.lists.values() {
+            // A struct-of-arrays column is reconstructed as one field of its collection.
+            if self.packed_lookup(name).is_some() {
+                continue;
+            }
+            let text = list_is_text(target, name) || items.iter().any(|value| !numeric(value));
+            let elem = if text { "str" } else { "f64" };
+            let body = items
+                .iter()
+                .map(|value| self.literal(value))
+                .collect::<Vec<_>>()
+                .join(", ");
+            declarations.push(format!(
+                "{keyword} {}: list<{elem}> = [{body}]",
+                self.name(name)
+            ));
+        }
+        for group in 0..self.groups.len() {
+            let base = self.groups[group].base.clone();
+            let base = self.name(&base);
+            let struct_ident = self.groups[group].struct_ident.clone();
+            declarations.push(format!("{keyword} {base}: list<{struct_ident}> = []"));
+        }
+        declarations
+    }
+
+    /// The declared type and rendered initial value of one scalar Scratch variable.
+    fn variable_parts(&mut self, name: &str, value: &Value) -> (&'static str, String) {
+        // Hoisted locals start at 0 whatever their type, so the initial value alone
+        // is not enough: scan assignments for a text value. Boolean evidence wins
+        // over text because a bool literal is stored as the text `true`/`false`.
+        let boolean = self.bool_vars.contains(name);
+        let text = !boolean && (variable_is_text(self.target, name) || !numeric(value));
+        let ty = if boolean {
+            "bool"
+        } else if text {
+            "str"
+        } else {
+            "f64"
+        };
+        // A hoisted string local starts at 0; `0` is not a valid `str` initialiser.
+        // A bool variable's stored literal is the text `true`/`false`; `0` is false.
+        let initial = if boolean {
+            match value {
+                Value::Bool(flag) => flag.to_string(),
+                Value::String(text) if text == "true" || text == "false" => text.clone(),
+                _ => "false".to_owned(),
+            }
+        } else if text && numeric(value) {
+            "\"\"".to_owned()
+        } else {
+            self.literal(value)
+        };
+        (ty, initial)
+    }
+
+    fn struct_var_declaration(&mut self, keyword: &str, index: usize) -> String {
+        let var = self.struct_vars[index].clone();
+        let base = self.name(&var.base);
+        let mut initial = BTreeMap::new();
+        for leaf in &var.leaves {
+            let value = self
+                .target
+                .variables
+                .values()
+                .find(|(name, _)| name == &leaf.scratch)
+                .map(|(_, value)| value.clone())
+                .unwrap_or(Value::Null);
+            let rendered = if leaf.ty == "bool" {
+                match &value {
+                    Value::Bool(flag) => flag.to_string(),
+                    Value::String(text) if text == "true" || text == "false" => text.clone(),
+                    _ => "false".to_owned(),
+                }
+            } else if leaf.ty == "str" && numeric(&value) {
+                "\"\"".to_owned()
+            } else {
+                self.literal(&value)
+            };
+            initial.insert(leaf.path.clone(), rendered);
+        }
+        let mut prefix = Vec::new();
+        let literal = render_struct_var_literal(&var.fields, &initial, &mut prefix);
+        format!("{keyword} {base}: {} = {literal}", var.struct_ident)
     }
 
     // ---- hats -----------------------------------------------------------------
@@ -1387,6 +1540,188 @@ fn is_scan_temp(name: &str) -> bool {
     })
 }
 
+/// Scalarised struct variables reconstructed from per-leaf Scratch variables.
+///
+/// A group is reconstructed only when the evidence is unambiguous: every variable
+/// shares a `base.` prefix with a non-empty field path, no scalar variable already owns
+/// the base name, two leaves do not collide after identifier sanitisation, and the leaf
+/// set forms one valid struct tree. Anything else stays a set of separate variables.
+fn detect_struct_vars(target: &Target) -> Vec<StructVar> {
+    // A struct parameter's leaves are Scratch procedure arguments and the compiler's
+    // per-leaf copies. Their flattened argument names (`a.x`, `a.y`) mean the variables
+    // are not one source variable, so the copies stay separate.
+    let mut parameter_bases: BTreeSet<String> = BTreeSet::new();
+    for block in target.blocks.values() {
+        let Some(names) = block
+            .mutation
+            .as_ref()
+            .and_then(|mutation| mutation.get("argumentnames"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Ok(names) = serde_json::from_str::<Vec<String>>(names) else {
+            continue;
+        };
+        for name in names {
+            if let Some((base, _)) = name.split_once('.') {
+                parameter_bases.insert(base.to_owned());
+            }
+        }
+    }
+    let mut plain: BTreeSet<&str> = BTreeSet::new();
+    for (name, _) in target.variables.values() {
+        if !name.contains('.') {
+            plain.insert(name.as_str());
+        }
+    }
+    let mut by_base: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (name, _) in target.variables.values() {
+        if hidden(name) {
+            continue;
+        }
+        let Some((base, leaf)) = name.split_once('.') else {
+            continue;
+        };
+        if base.is_empty() || leaf.is_empty() || base.contains('.') {
+            continue;
+        }
+        if hidden(base) || leaf.split('.').any(str::is_empty) {
+            continue;
+        }
+        by_base
+            .entry(base.to_owned())
+            .or_default()
+            .push((name.clone(), leaf.to_owned()));
+    }
+
+    let mut vars = Vec::new();
+    for (base, columns) in by_base {
+        if plain.contains(base.as_str()) {
+            continue; // a scalar variable already owns the base name: ambiguous
+        }
+        if parameter_bases.contains(&base) {
+            continue; // flattened struct parameter arguments, not one variable
+        }
+        let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+        let mut parsed = Vec::with_capacity(columns.len());
+        let mut duplicate = false;
+        for (scratch, leaf) in &columns {
+            let path: Vec<String> = leaf.split('.').map(ident).collect();
+            if !seen.insert(path.clone()) {
+                duplicate = true;
+                break;
+            }
+            parsed.push(PackedColumn {
+                scratch: scratch.clone(),
+                path,
+                ty: variable_type(target, scratch),
+            });
+        }
+        if duplicate {
+            continue;
+        }
+        parsed.sort_by(|left, right| left.path.cmp(&right.path));
+        let Some(fields) = struct_shape(&parsed) else {
+            continue;
+        };
+        let leaves = parsed
+            .iter()
+            .map(|column| StructVarLeaf {
+                scratch: column.scratch.clone(),
+                path: column.path.clone(),
+                ty: column.ty,
+            })
+            .collect();
+        vars.push(StructVar {
+            base,
+            struct_ident: String::new(),
+            fields,
+            leaves,
+        });
+    }
+    vars
+}
+
+/// The declared type of a Scratch variable, inferred from assignments and initial value.
+fn variable_type(target: &Target, name: &str) -> &'static str {
+    if variable_is_boolean(target, name, 4) {
+        return "bool";
+    }
+    let value = target
+        .variables
+        .values()
+        .find(|(variable, _)| variable == name)
+        .map(|(_, value)| value);
+    let text = variable_is_text(target, name) || value.is_some_and(|value| !numeric(value));
+    if text { "str" } else { "f64" }
+}
+
+/// Gives each reconstructed struct variable and its nested structs unique type names.
+fn assign_struct_var_names(vars: &mut [StructVar], used: &mut BTreeSet<String>) {
+    for var in vars.iter_mut() {
+        let prefix = pascal(&var.base);
+        var.struct_ident = unique_struct_name(&prefix, used);
+        assign_nested_var_names(&mut var.fields, &prefix, used);
+    }
+}
+
+fn assign_nested_var_names(fields: &mut [StructField], prefix: &str, used: &mut BTreeSet<String>) {
+    for field in fields {
+        if let StructTy::Struct {
+            ident,
+            fields: children,
+        } = &mut field.ty
+        {
+            let next_prefix = format!("{prefix}{}", pascal(&field.name));
+            *ident = unique_struct_name(&next_prefix, used);
+            assign_nested_var_names(children, &next_prefix, used);
+        }
+    }
+}
+
+/// Renders one `.{ ... }` literal for a struct variable declaration.
+fn render_struct_var_literal(
+    fields: &[StructField],
+    initial: &BTreeMap<Vec<String>, String>,
+    prefix: &mut Vec<String>,
+) -> String {
+    let mut parts = Vec::with_capacity(fields.len());
+    for field in fields {
+        prefix.push(field.name.clone());
+        let rendered = match &field.ty {
+            StructTy::Scalar(_) => initial
+                .get(prefix)
+                .cloned()
+                .unwrap_or_else(|| "0".to_owned()),
+            StructTy::Struct {
+                fields: children, ..
+            } => render_struct_var_literal(children, initial, prefix),
+        };
+        prefix.pop();
+        parts.push(format!("{}: {rendered}", field.name));
+    }
+    format!(".{{ {} }}", parts.join(", "))
+}
+
+/// Scratch variables inferred to be boolean, by their Scratch names.
+fn collect_bool_vars(target: &Target) -> BTreeSet<String> {
+    let mut candidates: BTreeSet<String> = target
+        .variables
+        .values()
+        .map(|(name, _)| name.clone())
+        .collect();
+    for block in target.blocks.values() {
+        if let Some(name) = field_text(block, "VARIABLE") {
+            candidates.insert(name);
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|name| !hidden(name) && variable_is_boolean(target, name, 4))
+        .collect()
+}
+
 /// Groups of Scratch lists that codegen emitted for one `list<Struct>`.
 ///
 /// A group is only reconstructed when the evidence is unambiguous: at least two empty
@@ -2053,7 +2388,11 @@ fn pascal(name: &str) -> String {
     out
 }
 
-fn build_names(target: &Target) -> BTreeMap<String, String> {
+fn build_names(target: &Target, struct_vars: &[StructVar]) -> BTreeMap<String, String> {
+    let struct_leaves: BTreeSet<&str> = struct_vars
+        .iter()
+        .flat_map(|var| var.leaves.iter().map(|leaf| leaf.scratch.as_str()))
+        .collect();
     let mut names = BTreeMap::new();
     let mut used: BTreeSet<String> = BTreeSet::new();
 
@@ -2061,6 +2400,7 @@ fn build_names(target: &Target) -> BTreeMap<String, String> {
         .variables
         .values()
         .map(|(name, _)| name.clone())
+        .filter(|name| !struct_leaves.contains(name.as_str()))
         .chain(target.lists.values().map(|(name, _)| name.clone()))
         .chain(target.broadcasts.values().cloned());
 
@@ -2077,6 +2417,26 @@ fn build_names(target: &Target) -> BTreeMap<String, String> {
         }
         used.insert(candidate.clone());
         names.insert(scratch, candidate);
+    }
+
+    // A struct variable's base owns one top-level identifier and each leaf maps to its
+    // dotted field path, so reads and writes stay field access.
+    for var in struct_vars {
+        let base = ident(&var.base);
+        let mut candidate = base.clone();
+        let mut suffix = 2;
+        while used.contains(&candidate) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        used.insert(candidate.clone());
+        names.insert(var.base.clone(), candidate.clone());
+        for leaf in &var.leaves {
+            names.insert(
+                leaf.scratch.clone(),
+                format!("{candidate}.{}", leaf.path.join(".")),
+            );
+        }
     }
 
     names
@@ -2763,5 +3123,174 @@ mod tests {
         assert!(source.contains("var bullets_x: list<f64> = []"), "{source}");
         assert!(source.contains("var bullets_y: list<f64> = []"), "{source}");
         assert!(source.contains("add_to(bullets_x, 1)"), "{source}");
+    }
+
+    fn struct_var_project() -> Project {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("query.x".to_owned(), Value::from(1)));
+        sprite
+            .variables
+            .insert("v2".to_owned(), ("query.y".to_owned(), Value::from(2)));
+        sprite
+            .variables
+            .insert("v3".to_owned(), ("body.ok".to_owned(), json!("true")));
+        sprite
+            .variables
+            .insert("v4".to_owned(), ("body.pos.x".to_owned(), Value::from(3)));
+        sprite
+            .variables
+            .insert("v5".to_owned(), ("body.pos.y".to_owned(), Value::from(4)));
+        sprite
+            .variables
+            .insert("v6".to_owned(), ("body.tag".to_owned(), json!("hi")));
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+
+        let mut set_x = Block::new("data_setvariableto");
+        set_x
+            .fields
+            .insert("VARIABLE".to_owned(), json!(["query.x", "v1"]));
+        set_x.inputs.insert("VALUE".to_owned(), input::number(5.0));
+        set_x.parent = Some("h".to_owned());
+
+        let mut set_ok = Block::new("data_setvariableto");
+        set_ok
+            .fields
+            .insert("VARIABLE".to_owned(), json!(["body.ok", "v3"]));
+        set_ok
+            .inputs
+            .insert("VALUE".to_owned(), json!([1, [10, "false"]]));
+        set_ok.parent = Some("sx".to_owned());
+
+        let mut read = Block::new("data_variable");
+        read.fields
+            .insert("VARIABLE".to_owned(), json!(["body.pos.x", "v4"]));
+
+        let mut say = Block::new("looks_say");
+        say.inputs.insert("MESSAGE".to_owned(), json!([3, "read"]));
+        say.parent = Some("ok".to_owned());
+
+        hat.next = Some("sx".to_owned());
+        set_x.next = Some("ok".to_owned());
+        set_ok.next = Some("y".to_owned());
+        say.next = None;
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("sx".to_owned(), set_x);
+        sprite.blocks.insert("ok".to_owned(), set_ok);
+        sprite.blocks.insert("y".to_owned(), say);
+        sprite.blocks.insert("read".to_owned(), read);
+
+        Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        }
+    }
+
+    #[test]
+    fn reconstructs_scalarised_struct_variables() {
+        let decompiled = decompile_project(&struct_var_project());
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(source.contains("struct Query {"), "{source}");
+        assert!(source.contains("    x: f64"), "{source}");
+        assert!(source.contains("    y: f64"), "{source}");
+        assert!(
+            source.contains("var query: Query = .{ x: 1, y: 2 }"),
+            "{source}"
+        );
+        assert!(source.contains("struct BodyPos {"), "{source}");
+        assert!(source.contains("    pos: BodyPos"), "{source}");
+        assert!(source.contains("    ok: bool"), "{source}");
+        assert!(source.contains("    tag: str"), "{source}");
+        assert!(
+            source.contains("var body: Body = .{ ok: true, pos: .{ x: 3, y: 4 }, tag: \"hi\" }"),
+            "{source}"
+        );
+        assert!(source.contains("query.x = 5"), "{source}");
+        assert!(source.contains("body.ok = false"), "{source}");
+        assert!(source.contains("say(body.pos.x)"), "{source}");
+        assert!(!source.contains("query_x"), "{source}");
+        assert!(!source.contains("body_pos_x"), "{source}");
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn reconstructs_a_stage_struct_variable_as_global() {
+        let mut stage = Target::stage();
+        stage
+            .variables
+            .insert("v1".to_owned(), ("score.x".to_owned(), Value::from(5)));
+        stage
+            .variables
+            .insert("v2".to_owned(), ("score.y".to_owned(), Value::from(6)));
+        let project = Project {
+            targets: vec![stage, Target::sprite("Cat", 1)],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        let source = &decompiled.source;
+        assert!(decompiled.warnings.is_empty(), "{:?}", decompiled.warnings);
+        assert!(source.contains("struct Score {"), "{source}");
+        assert!(
+            source.contains("global score: Score = .{ x: 5, y: 6 }"),
+            "{source}"
+        );
+        assert!(!source.contains("score_x"), "{source}");
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn ambiguous_struct_variables_stay_flat() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("query.x".to_owned(), Value::from(1)));
+        sprite
+            .variables
+            .insert("v2".to_owned(), ("query.x.y".to_owned(), Value::from(2)));
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        let source = &decompiled.source;
+        assert!(!source.contains("struct Query"), "{source}");
+        assert!(source.contains("var query_x: f64 = 1"), "{source}");
+        assert!(source.contains("var query_x_y: f64 = 2"), "{source}");
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn a_struct_parameter_copy_stays_flat() {
+        let mut sprite = Target::sprite("Cat", 1);
+        sprite
+            .variables
+            .insert("v1".to_owned(), ("a.x".to_owned(), Value::from(0)));
+        sprite
+            .variables
+            .insert("v2".to_owned(), ("a.y".to_owned(), Value::from(0)));
+        let mut proto = Block::new("procedures_prototype");
+        proto.mutation = Some(json!({
+            "argumentnames": "[\"a.x\",\"a.y\"]"
+        }));
+        sprite.blocks.insert("p".to_owned(), proto);
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        let source = &decompiled.source;
+        assert!(!source.contains("struct A"), "{source}");
+        assert!(source.contains("var a_x: f64 = 0"), "{source}");
+        assert!(source.contains("var a_y: f64 = 0"), "{source}");
+        let parsed = heddle_syntax::parse(source);
+        assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
     }
 }

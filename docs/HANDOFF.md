@@ -1,9 +1,8 @@
 # Session handoff
 
 > **Wrap-up 2026-12-14, 23:30 IST — read this first.**
-> - **Safe state:** `main` at `4ccaa58`, working tree clean, CI run
->   [49353374623](https://github.com/NobleChicken97/heddle/actions/runs/49353374623) green (8/8).
->   250 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** `main` (run recorded below), working tree clean. 255 tests.
+>   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped today:** IR-direct emission (the emitter builds `ProjectIr` and owns ids/source
 >   map), struct lowering round 2/3 (nested structs, sprite/global/param/return structs,
 >   packed rows, one-field groups, bool columns), cost-model `bench --vm/--calibrate`, literal
@@ -65,8 +64,8 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 250 tests: 42 syntax, 31 hir, 70 codegen (including the 2 IR round-trip), 27 ir,
-  18 opt (including the cost-table doctest), 23 cli, 21 sb3, 11 vmt, 7 driver.
+- 255 tests: 42 syntax, 31 hir, 71 codegen (including the 2 IR round-trip), 27 ir,
+  18 opt (including the cost-table doctest), 23 cli, 25 sb3, 11 vmt, 7 driver.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -103,6 +102,22 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: reconstruct scalarised struct variables.** A sprite-level `var`, a
+  `global` or a hoisted local `let` struct variable's leaf variables (`query.x`,
+  `body.pos.x`, ...) now reconstruct as a `struct` definition plus a declaration with a
+  nested `.{ ... }` initialiser, and every read/write becomes dotted field access; stage
+  variables and lists are emitted as module-level `global` declarations so sprites can
+  see them. Leaf types come from the same boolean/text inference as scalars, fields are
+  ordered deterministically by path, and anything ambiguous — a scalar variable with the
+  base name, colliding sanitised paths, a leaf/struct path conflict, or flattened struct
+  parameter arguments (procedure `argumentnames`) — stays separate variables. Covered by
+  four `heddle-sb3` decompiler unit tests (`reconstructs_scalarised_struct_variables`,
+  `reconstructs_a_stage_struct_variable_as_global`, `ambiguous_struct_variables_stay_flat`,
+  `a_struct_parameter_copy_stays_flat`), a codegen round-trip test
+  (`decompiled_struct_variables_reconstruct_types`), and
+  `tests/fixtures/roundtrip/struct_vars.hd`, which CI builds, decompiles, checks the moved
+  fixture declarations/field access and absence of flattened names, rebuilds, and VM-diffs
+  (40 steps, normalised).
 - **Constant variable initialisers fold when baked.** `apply_variable_initialisers` and
   `apply_global_initialisers` now evaluate constant expressions (numbers, strings, bools,
   unary `-`/`!`, arithmetic, `%`, arithmetic comparisons, `==`/`!=` on numbers/bools,
@@ -485,12 +500,16 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct scalarised struct variables.** A sprite-level, global or
-   `let` struct variable lowers to one Scratch variable per leaf (`query.x`, `query.y`), and
-   the decompiler currently flattens those into separate variables (`query_x`, `query_y`).
-   Reconstruct the `struct` field declaration and `var query: Struct = .{ ... }` (plus
-   field reads/writes) when the leaf set lines up, keep anything ambiguous as separate
-   variables, and add a round-trip test and a VM diff.
+1. **Decompiler: reconstruct struct procedure parameters and returns.** A struct
+   parameter flattens to one Scratch procedure argument per leaf (`argnames` like `a.x`,
+   `a.y`) plus per-leaf copy variables, and a struct return writes one `{fn}$ret.<path>`
+   slot per leaf; the decompiler currently emits flattened scalar parameters, drops the
+   `-> Struct` return type, leaks `{fn}$ret` leaves and `__heddle_tmp_` temporaries, and
+   writes `call_N`/`call_N.x` copies that fail to compile. Reconstruct the typed struct
+   parameter and return signatures, hide the return slots and call temporaries, and emit
+   the struct literal/call expression so a struct-parameter, struct-returning function
+   round-trips through decompile -> build -> VM diff. Keep ambiguous shapes (missing
+   leaves, mismatched arity) flat and reported.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
