@@ -1143,23 +1143,27 @@ impl Emitter<'_> {
             }
 
             // `{fn}$ret = value` is the compiler's `return`. In tail position the value
-            // is the block's tail expression instead, which is how Heddle source writes it.
+            // is the block's tail expression instead, which is how Heddle source writes it,
+            // but only when the compiler emitted no `control_stop`: an explicit `return`
+            // at the end of a function keeps its stop, so keep the `return` keyword too.
             if let Some(ret) = self.ret_var.clone() {
                 if block.opcode == "data_setvariableto"
                     && self.field(&block, "VARIABLE").as_deref() == Some(ret.as_str())
                 {
                     let value = self.input(&block, "VALUE");
                     let mut after = cursor.clone();
+                    let mut stopped = false;
                     if let Some(next) = cursor
                         .as_ref()
                         .and_then(|next| self.target.blocks.get(next))
                         .cloned()
                     {
                         if next.opcode == "control_stop" {
+                            stopped = true;
                             after = next.next.clone();
                         }
                     }
-                    if tail && after.is_none() {
+                    if tail && after.is_none() && !stopped {
                         self.tail_line(&value, body_start);
                     } else {
                         self.line(&format!("return {value}"));
@@ -1204,6 +1208,10 @@ impl Emitter<'_> {
                     .filter(|name| name.starts_with("call$"));
                 if let Some(temp) = temp {
                     if let Some(after) = self.try_inline_scalar_call_run(&id) {
+                        cursor = Some(after);
+                        continue;
+                    }
+                    if let Some(after) = self.try_inline_scalar_call_across_calls(&id) {
                         cursor = Some(after);
                         continue;
                     }
@@ -3348,6 +3356,53 @@ impl Emitter<'_> {
             self.inline_values.insert(temp.clone(), expression);
         }
         Some(consumer)
+    }
+
+    /// Inlines one scalar call temporary when a contiguous run also contains calls that
+    /// return structs (which the run helper above rejects), such as `total(v) + make(...).pos.y`.
+    /// The read must occur exactly once in the expression of a block reached through only
+    /// call and temporary-copy blocks, so call order and evaluation stay as emitted. The
+    /// struct calls between the copy and the consumer are left for the main loop to fuse;
+    /// this only hides the scalar `call$N` copy and registers its expression.
+    fn try_inline_scalar_call_across_calls(&mut self, first_call: &str) -> Option<Id> {
+        let call = self.target.blocks.get(first_call)?.clone();
+        if call.opcode != "procedures_call" || self.call_returns_struct(&call) {
+            return None;
+        }
+        let copy_id = call.next.clone()?;
+        let copy = self.target.blocks.get(&copy_id)?.clone();
+        if copy.opcode != "data_setvariableto" {
+            return None;
+        }
+        let temp = self.field(&copy, "VARIABLE")?;
+        if !temp.starts_with("call$") {
+            return None;
+        }
+        if count_variable_reads(self.target, &temp) != 1 {
+            return None;
+        }
+        let mut cursor = copy.next.clone()?;
+        for _ in 0..64 {
+            let block = self.target.blocks.get(&cursor)?.clone();
+            let reads = block_expression_variable_reads(self.target, &block, &temp, 16);
+            if reads > 1 {
+                return None;
+            }
+            if reads == 1 {
+                let expression = self.call_expression(&call);
+                self.inline_values.insert(temp, expression);
+                return copy.next.clone();
+            }
+            let temp_copy = block.opcode == "data_setvariableto"
+                && self.field(&block, "VARIABLE").is_some_and(|name| {
+                    name.starts_with("call$") || name.starts_with("__heddle_tmp_")
+                });
+            if block.opcode != "procedures_call" && !temp_copy {
+                return None;
+            }
+            cursor = block.next.clone()?;
+        }
+        None
     }
 
     fn call_returns_struct(&self, block: &Block) -> bool {

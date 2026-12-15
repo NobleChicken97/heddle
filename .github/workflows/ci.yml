@@ -432,11 +432,13 @@ jobs:
           grep -q "fn label(n: " dist/rt-struct-fn.hd
           grep -q " -> str {" dist/rt-struct-fn.hd
           grep -q "fn greet(name: str," dist/rt-struct-fn.hd
-          if grep -q '\$ret\|v_x_9\|__heddle_tmp_' dist/rt-struct-fn.hd; then
+          grep -q 'return "neg"' dist/rt-struct-fn.hd
+          if grep -q '\$ret\|v_x_9\|__heddle_tmp_\|let call_' dist/rt-struct-fn.hd; then
             echo "struct function temporaries leaked into decompiled source"
             exit 1
           fi
           cargo run -q -p heddle-cli -- build dist/rt-struct-fn.hd --out dist/rt-struct-fn-2.sb3
+          cargo run -q -p heddle-cli -- diff dist/rt-struct-fn.sb3 dist/rt-struct-fn-2.sb3
           node tools/vm-probe/diff.js dist/rt-struct-fn.sb3 dist/rt-struct-fn-2.sb3 --steps 40 --normalise
           # Struct functions mixed with flat ambiguous locals and a warp unit function round-trip
           # through a decompile that keeps the collision flat and still behaves the same.

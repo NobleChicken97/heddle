@@ -7319,7 +7319,7 @@ mod tests {
 
     #[test]
     fn decompiled_struct_functions_round_trip() {
-        let src = "struct Vec2 { x: f64  y: f64 }\nstruct Flagged { pos: Vec2  ok: bool }\nsprite Cat {\n    fn make(x: f64, y: f64, ok: bool) -> Flagged {\n        .{ pos: .{ x, y }, ok }\n    }\n    fn shift(v: Vec2, d: f64) -> Vec2 {\n        .{ x: v.x + d, y: v.y }\n    }\n    fn total(v: Vec2) -> f64 {\n        v.x + v.y\n    }\n    var result: f64 = 0.0\n    when flag {\n        let f: Flagged = make(1.0, 2.0, true)\n        f.pos = shift(f.pos, 3.0)\n        result = total(f.pos) + make(4.0, 5.0, false).pos.y\n        say(result)\n        say(make(1.0, 1.0, true).pos.x)\n    }\n}\n";
+        let src = "struct Vec2 { x: f64  y: f64 }\nstruct Flagged { pos: Vec2  ok: bool }\nsprite Cat {\n    fn make(x: f64, y: f64, ok: bool) -> Flagged {\n        .{ pos: .{ x, y }, ok }\n    }\n    fn shift(v: Vec2, d: f64) -> Vec2 {\n        .{ x: v.x + d, y: v.y }\n    }\n    fn total(v: Vec2) -> f64 {\n        v.x + v.y\n    }\n    fn label(n: Vec2) -> str {\n        if n.x > 0.0 {\n            return \"pos\"\n        }\n        return \"neg\"\n    }\n    var result: f64 = 0.0\n    when flag {\n        let f: Flagged = make(1.0, 2.0, true)\n        f.pos = shift(f.pos, 3.0)\n        result = total(f.pos) + make(4.0, 5.0, false).pos.y\n        say(result)\n        say(make(1.0, 1.0, true).pos.x)\n        say(label(f.pos))\n    }\n}\n";
         let out = build(src);
         assert!(out.ok(), "{:?}", out.diagnostics);
         let bytes = out.sb3().to_bytes().expect("bytes");
@@ -7345,6 +7345,14 @@ mod tests {
         assert!(
             source.contains("make(4, 5, false).pos.y"),
             "an expression call must render dotted field access: {source}"
+        );
+        assert!(
+            source.contains("fn label(n: ") && source.contains("return \"neg\""),
+            "an explicit tail return keeps its return keyword: {source}"
+        );
+        assert!(
+            !source.contains("let call_"),
+            "a scalar call temporary beside a struct call must inline: {source}"
         );
         assert!(
             !source.contains("$ret")
@@ -7378,6 +7386,10 @@ mod tests {
             },
         );
         assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+        assert!(
+            heddle_sb3::diff_projects(&out.sb3().project, &rebuilt.sb3().project).is_empty(),
+            "the rebuilt struct-function project must be structurally identical: {source}"
+        );
     }
 
     #[test]

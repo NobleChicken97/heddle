@@ -64,8 +64,10 @@ and every build is byte-for-byte reproducible.
 > declared without an initialiser so rebuilding keeps the original default), struct
 > procedure parameters and returns as typed struct
 > signatures with call results rendered as one assignment or dotted field access, scalar
-> call temporaries inlined into the expression that reads them once while multi-use
-> temporaries keep their `let`, scalar procedure parameters and returns typed `f64` /
+> call temporaries inlined into the expression that reads them once (including past a
+> struct-returning call in the same expression) while multi-use temporaries keep their
+> `let`, an explicit tail `return` kept as a statement so its stop survives rather than
+> becoming a bare tail expression, scalar procedure parameters and returns typed `f64` /
 > `str` / `bool` from `%b`, defaulted scalar variables declared without an initialiser so
 > rebuilding keeps their stored integer zero, return-slot
 > writes, text uses and call-site literals, compiler temporaries consumed by fused
