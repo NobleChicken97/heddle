@@ -112,11 +112,17 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   [49493166910](https://github.com/NobleChicken97/heddle/actions/runs/49493166910) failed one
   step because `tests/fixtures/manifest/private.hd` needed canonical formatter spacing; the
   follow-up fixed the root cause (`heddle fmt` on the fixture).
-- Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
-  action majors to v5 when convenient; the warning is not a failure.
+- Actions run on Node 24: `actions/checkout@v7`, `actions/setup-node@v7`,
+  `actions/upload-artifact@v7`, `softprops/action-gh-release@v3` in both workflows (the
+  Node-20 warnings are gone).
 
 ## What just landed
 
+- **CI: Node 24 action majors.** `.github/workflows/ci.yml` and `release.yml` moved from
+  the Node-20 actions to their current majors: `actions/checkout@v7`,
+  `actions/setup-node@v7`, `actions/upload-artifact@v7` and
+  `softprops/action-gh-release@v3` (each verified `using: node24` upstream);
+  `Swatinem/rust-cache@v2` and `dtolnay/rust-toolchain` were already current. 271 tests.
 - **CI: `size()` decompile round trip.** `tests/fixtures/roundtrip/size.hd` builds a sprite
   that uses `size()` in an assignment and condition; the decompile round-trip CI step builds
   it, decompiles it, greps for `size()`, rebuilds it and runs `diff.js --steps 40 --normalise`
@@ -608,10 +614,11 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **CI: bump the Node-20 GitHub Actions to their current majors.** The runs still warn that
-   `actions/checkout@v4` targets Node 20. Bump `actions/checkout` (and any other action in
-   `.github/workflows/` still on a Node-20 major) to the current major, check the release
-   workflow too, push, and confirm all jobs stay green with the warnings gone.
+1. **Codegen: lower `mouse()` to the `sensing_mousedown` boolean reporter.** `mouse()` is
+   accepted by `heddle check` but a build reports `call to \`mouse\` is not lowered yet`.
+   Lower it to a Boolean `sensing_mousedown` block with no inputs, mark it volatile in HIR
+   like `key_pressed`/`touching`, pin the block shape in a codegen unit test, and prove it
+   in the real VM with a fixture assertion (mouse starts unpressed, so `!mouse()` is true).
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
