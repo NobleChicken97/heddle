@@ -1,9 +1,9 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `b91a158`, working tree clean, CI run
->   [49566333908](https://github.com/NobleChicken97/heddle/actions/runs/49566333908) green
->   (gate + build/determinism/real VM); 313 tests. Quick check: `cargo test --workspace`; the
+> - **Safe state:** code state `64941fa`, working tree clean, CI run
+>   [49568372504](https://github.com/NobleChicken97/heddle/actions/runs/49568372504) green
+>   (gate + build/determinism/real VM); 315 tests. Quick check: `cargo test --workspace`; the
 >   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** decompile declares a reconstructed struct variable whose
 >   leaves are all the stored integer zero without an initialiser, so `bounce` rebuilds with
@@ -101,10 +101,13 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49566333908](https://github.com/NobleChicken97/heddle/actions/runs/49566333908)
+- Latest green run: [49568372504](https://github.com/NobleChicken97/heddle/actions/runs/49568372504)
+  on `64941fa` (all-default struct variable initialiser omission): `gate` and `build,
+  determinism, real VM` passed; weekly portability/macOS skipped as scheduled. The docs-only
+  commits `c22135f` and `7e4d34e` had no CI run because docs-only pushes are skipped.
+- Earlier green run: [49566333908](https://github.com/NobleChicken97/heddle/actions/runs/49566333908)
   on `b91a158` (negated raw comparison decompile): `gate` and `build, determinism, real VM`
-  passed; weekly portability/macOS skipped as scheduled. The docs-only commit `c22135f` had
-  no CI run because docs-only pushes are skipped.
+  passed; weekly portability/macOS skipped as scheduled.
 - Earlier green run: [49565058898](https://github.com/NobleChicken97/heddle/actions/runs/49565058898)
   on `c34230b` (raw Scratch comparison reporter decompile): `gate` and `build, determinism,
   real VM` passed; weekly portability/macOS skipped as scheduled.
