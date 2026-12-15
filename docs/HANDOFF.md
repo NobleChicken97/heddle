@@ -65,7 +65,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 297 tests: 42 syntax, 34 hir, 91 codegen (89 unit plus the 2 IR round-trip), 27 ir,
+- 298 tests: 42 syntax, 34 hir, 92 codegen (90 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -157,6 +157,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Codegen: `for` range loop variables are loop-local.** The range path of `emit_for` now
+  allocates a fresh variable and binds it in a pushed loop scope around the body and the
+  step, instead of reusing an outer variable of the same name and mutating the enclosing
+  scope; the old `loop_variable` helper is gone. A codegen test covers a shadowed outer `i`,
+  `tests/fixtures/pass/kit.hd` VM-verifies the outer value survives and the sum is right,
+  and CI now expects 25 passing fixture tests (298 tests).
 - **Codegen: module functions are keyed by HIR id.** `fns`, `fn_defs` and the inliner now
   key by `FnId`, calls resolve through the calling file's module scope, and
   `imported_functions` visits each function once by id instead of skipping same-named ones.
@@ -743,13 +749,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Codegen: make `for` range loop variables loop-local.** The list loop pushes its own
-   scope and allocates a fresh variable, but `emit_for`'s range path calls `loop_variable`,
-   which reuses an outer variable of the same name and inserts a new one into the enclosing
-   block scope. So `for i in 0..3` clobbers an outer `i` and leaves `i` visible after the
-   loop, unlike HIR's loop scope. Allocate a fresh loop variable for ranges too, push/pop a
-   loop scope around the body and step, add a codegen test where an outer `i` survives, and
-   VM-verify a fixture.
+1. **Decompiler: reconstruct `for` range loops.** Codegen lowers `for i in a..b { body }`
+   to a `set i to a`, a `repeat (b - i)` whose body ends in `change i by 1`; decompile
+   currently emits those statements separately. Recognize codegen's exact shape — a
+   `data_setvariableto` of a variable to a start value followed by a `control_repeat` whose
+   `TIMES` is `end - <read of that variable>` and whose last body block is a
+   `data_changevariableby` of the same variable by 1 — and emit
+   `for i in start..end { body }` with the step hidden. Anything that does not match stays
+   as the three statements. Add a decompiler test and a `tests/fixtures/roundtrip/for_range.hd`
+   round trip with a VM diff step in CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

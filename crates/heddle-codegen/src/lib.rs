@@ -2918,7 +2918,7 @@ impl Compiler<'_> {
             return;
         };
 
-        let info = self.loop_variable(&var_name);
+        let info = self.allocate_var(&var_name, ValTy::Num);
 
         let start_value = self.lower_value(file, &start);
         let mut set = Block::new("data_setvariableto");
@@ -2947,6 +2947,13 @@ impl Compiler<'_> {
             .insert("TIMES".to_owned(), over_num(difference_id.clone()));
         let repeat_id = self.push(chain, repeat);
 
+        // The loop variable is loop-local: push a fresh scope, bind the freshly allocated
+        // variable in it, and pop it after the body and step so an outer name survives.
+        self.scopes.push(BTreeMap::new());
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(var_name.clone(), Binding::Var(info.clone()));
+        }
+
         let mut body_chain = Chain {
             first: None,
             last: None,
@@ -2963,6 +2970,7 @@ impl Compiler<'_> {
             .insert("VARIABLE".to_owned(), bound_field(&info.name, &info.id));
         step.inputs.insert("VALUE".to_owned(), num_input(1.0));
         self.push(&mut body_chain, step);
+        self.scopes.pop();
 
         if let Some(first) = body_chain.first.clone() {
             if let Some(target) = self.targets.get_mut(self.active) {
@@ -3093,32 +3101,6 @@ impl Compiler<'_> {
             .insert("LIST".to_owned(), bound_field(name, id));
         block.inputs.insert("INDEX".to_owned(), index);
         self.push_block(block)
-    }
-
-    fn loop_variable(&mut self, name: &str) -> VarInfo {
-        if let Some(Binding::Var(info)) = self.lookup_binding(name) {
-            return info;
-        }
-        let unique = self.unique_var_name(name);
-        let id = self.local_var_id(&unique);
-        if let Some(target) = self.targets.get_mut(self.active) {
-            target.variables.insert(
-                id.clone(),
-                Variable {
-                    name: unique.clone(),
-                    value: IrValue::Int(0),
-                },
-            );
-        }
-        let info = VarInfo {
-            name: unique,
-            id,
-            ty: ValTy::Num,
-        };
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_owned(), Binding::Var(info.clone()));
-        }
-        info
     }
 
     fn lower_call_inputs(
@@ -6633,6 +6615,28 @@ mod tests {
                 .variables
                 .values()
                 .any(|(name, _)| name == "i")
+        );
+    }
+
+    #[test]
+    fn range_loop_variable_is_loop_local() {
+        let src = "sprite Cat {\n    when flag {\n        let i: f64 = 7.0\n        for i in 0..3 {\n            say(i)\n        }\n        say(i)\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let blocks = sprite_blocks(&out);
+        let step = blocks
+            .values()
+            .find(|block| block.opcode == "data_changevariableby")
+            .expect("the range loop steps its variable");
+        let step_name = step
+            .fields
+            .get("VARIABLE")
+            .and_then(|value| value.get(0))
+            .and_then(serde_json::Value::as_str)
+            .expect("step variable field");
+        assert!(
+            step_name.starts_with("i$"),
+            "the loop steps its own fresh variable, not the outer `i`: {step_name}"
         );
     }
 

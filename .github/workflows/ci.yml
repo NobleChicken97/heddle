@@ -194,7 +194,7 @@ jobs:
           cargo run -q -p heddle-cli -- test tests/fixtures/pass --json > dist/tests.json
           node -e '
             const d = require("./dist/tests.json");
-            if (d.total !== 24 || d.passed !== 24 || d.failed !== 0 || d.missed !== 0) {
+            if (d.total !== 25 || d.passed !== 25 || d.failed !== 0 || d.missed !== 0) {
               throw new Error(JSON.stringify(d));
             }
             if (!d.tests.every((t) => t.ok === true && t.message === null)) {

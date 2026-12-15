@@ -37,4 +37,14 @@ sprite Cat {
     test "mouse is not pressed at start" {
         assert(!mouse())
     }
+
+    test "a range loop variable is loop-local" {
+        let i: f64 = 7
+        let sum: f64 = 0
+        for i in 0..3 {
+            sum += i
+        }
+        assert_eq(i, 7)
+        assert_eq(sum, 3)
+    }
 }
