@@ -29,7 +29,8 @@ safe to remove.
   `PassStats::pruned_variables` reports the count; `heddle build` prints it and
   `heddle-opt` tests cover both the conservative default and the private removal.
 - `heddle-pkg` owns the manifest text and parsing; `heddle-cli` converts a manifest into
-  pass options for `build`, `run` and `test`, which all share `build_project`.
+  pass options for `build`, `run` and `test` (which all share `build_project`) and for
+  `bench`, so measuring a manifest project measures the same build `heddle build` emits.
 - After codegen and before the passes, every mark is checked against the emitted target and
   variable names. A mark naming an unknown target or variable is an error and the build
   exits non-zero: a typo must not silently leave a variable public. A mark naming a variable

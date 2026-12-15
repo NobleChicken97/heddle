@@ -78,7 +78,8 @@ and every build is byte-for-byte reproducible.
 > manifest (`heddle.json`, or `heddle build --manifest PATH`) can mark target variables
 > private, and the optimizer then drops only the private variables that no block or monitor
 > references; an unmarked unused variable always survives, so a build without a manifest is
-> unchanged, and a mark naming an unknown target or variable fails the build.
+> unchanged, a mark naming an unknown target or variable fails the build, and `heddle bench`
+> measures the same manifest-aware build.
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why

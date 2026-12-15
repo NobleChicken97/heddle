@@ -102,6 +102,12 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Bench: `heddle bench` honours the project manifest.** `cmd_bench` now loads the
+  manifest per root (root-directory discovery or `--manifest PATH`), validates marks against
+  the compiled project, and passes the private marks to the optimised build's `Passes`, so
+  benchmarking a manifest project measures the same build `heddle build` emits. Each bench
+  row and its JSON now carry `pruned`, and the manifest CI step checks
+  `tests/fixtures/manifest/private.hd` reports `pruned: 1`. 266 tests.
 - **Manifest: unknown target/variable marks are rejected.** After codegen and before the
   passes, every `private_variables` mark is checked against the emitted target and variable
   names; a mark naming a missing target (`manifest marks unknown target `Ghost``) or a
@@ -560,14 +566,15 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Bench: honour the project manifest so `heddle bench` measures the same build as
-   `heddle build`.** `cmd_bench` compiles its optimised side with `Passes { hoist: true }`
-   and never loads `heddle.json`, so a manifest project benchmarks a build that still has
-   private variables that `heddle build` would prune. Load the manifest per root (same
-   root-directory discovery, and accept `--manifest PATH`), thread its private marks into
-   the optimised `Passes`, and report the pruned count in the bench row/JSON (`pruned`) so
-   the size effect is visible. Add a CLI/bench check with `tests/fixtures/manifest/private.hd`
-   (`pruned` is 1) and keep existing bench JSON fields and CI assertions intact.
+1. **Manifest: allow private lists to be pruned too.** The manifest and pass currently
+   handle only target variables (`private_variables`). Add `private_lists` in the same shape
+   (`{"private_lists":{"Target":["name", ...]}}`), carry marks in `heddle-opt` (a
+   `PrivateLists` or a shared mark type), and drop only lists marked private whose id no
+   block in any target references (and that no monitor names), leaving unmarked or
+   referenced lists untouched. Reject unknown marks with the same diagnostic as variables,
+   extend `tests/fixtures/manifest/` with a private/unmarked list case for CI, and prove
+   with unit tests that an unmarked unused list survives and a private unreferenced one is
+   removed; default builds must stay conservative and all VM probes/round trips green.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

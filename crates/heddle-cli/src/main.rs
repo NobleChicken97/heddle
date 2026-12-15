@@ -80,6 +80,7 @@ fn print_help() {
     println!("    --check       with --calibrate: prove each pair is isolated, measure nothing");
     println!("    --iterations  loop count per calibration program (default 200000)");
     println!("    --repeat      calibration rounds per program, median kept (default 3)");
+    println!("    --manifest PATH  project manifest (default: heddle.json in each root)");
     println!("    --json    print one machine-readable object per input");
     println!("  decompile   turn an .sb3 back into Heddle source");
     println!("    --out     write to a file instead of stdout");
@@ -846,6 +847,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let mut check = false;
     let mut iterations = 200_000;
     let mut repeats = 3;
+    let mut manifest_path = None;
     let mut index = 0;
 
     while index < args.len() {
@@ -854,6 +856,16 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             "--json" => json = true,
             "--calibrate" => calibrate = true,
             "--check" => check = true,
+            "--manifest" => match args.get(index + 1) {
+                Some(value) => {
+                    manifest_path = Some(PathBuf::from(value));
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --manifest expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--iterations" | "--repeat" => {
                 let option = args[index].clone();
                 match args.get(index + 1).map(|value| value.parse::<u32>()) {
@@ -980,14 +992,21 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        let (pass_stats, _) = optimize_ir(
-            &mut optimised.project,
-            heddle_opt::Passes {
-                hoist: true,
-                ..heddle_opt::Passes::default()
-            },
-        );
+        let manifest = match load_manifest(manifest_path.as_deref(), std::slice::from_ref(root)) {
+            Ok(manifest) => manifest,
+            Err(code) => return code,
+        };
+        let passes = passes_from_manifest(&manifest, true);
+        let unknown = unknown_manifest_marks(&optimised.project, &passes.private_variables);
+        if !unknown.is_empty() {
+            for message in &unknown {
+                eprintln!("heddle: {root}: {message}");
+            }
+            return ExitCode::FAILURE;
+        }
+        let (pass_stats, _) = optimize_ir(&mut optimised.project, passes);
         let hoisted = pass_stats.hoisted;
+        let pruned = pass_stats.pruned_variables;
         let optimised_blocks = optimised.project.block_count();
 
         let (optimised_vm, raw_vm) = if run_vm {
@@ -1041,6 +1060,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             folded: optimised.stats.folded,
             simplified: optimised.stats.simplified,
             hoisted,
+            pruned,
             optimised: optimised_vm,
             raw: raw_vm,
         });
@@ -1110,6 +1130,7 @@ struct BenchRow {
     folded: u64,
     simplified: u64,
     hoisted: u64,
+    pruned: u64,
     optimised: Option<heddle_vmt::BenchTrace>,
     raw: Option<heddle_vmt::BenchTrace>,
 }
@@ -1229,7 +1250,7 @@ fn print_bench_json(rows: &[BenchRow]) {
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         entries.push(format!(
-            "{{\"input\":{},\"blocks\":{},\"raw_blocks\":{},\"saved_pct\":{:.1},\"folded\":{},\"simplified\":{},\"hoisted\":{},\"optimised\":{},\"raw\":{}}}",
+            "{{\"input\":{},\"blocks\":{},\"raw_blocks\":{},\"saved_pct\":{:.1},\"folded\":{},\"simplified\":{},\"hoisted\":{},\"pruned\":{},\"optimised\":{},\"raw\":{}}}",
             json_string(&row.input),
             row.blocks,
             row.raw_blocks,
@@ -1237,6 +1258,7 @@ fn print_bench_json(rows: &[BenchRow]) {
             row.folded,
             row.simplified,
             row.hoisted,
+            row.pruned,
             bench_json(row.optimised.as_ref()),
             bench_json(row.raw.as_ref())
         ));
@@ -1831,6 +1853,7 @@ mod tests {
             folded: 0,
             simplified: 0,
             hoisted: 0,
+            pruned: 0,
             optimised: None,
             raw: None,
         }

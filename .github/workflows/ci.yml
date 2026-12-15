@@ -255,6 +255,13 @@ jobs:
           test "$status" -ne 0
           echo "$output" | grep -q 'manifest marks unknown variable `Cat.typo_variable`'
           echo "$output" | grep -q 'manifest marks unknown target `Ghost`'
+          # `heddle bench` measures the same manifest-aware build as `heddle build`.
+          cargo run -q -p heddle-cli -- bench tests/fixtures/manifest/private.hd \
+            --json > dist/bench-private.json
+          node -e '
+            const [b] = require("./dist/bench-private.json");
+            if (b.pruned !== 1) throw new Error(JSON.stringify(b));
+          '
 
       - name: loop-invariant hoisting preserves behaviour
         run: |
