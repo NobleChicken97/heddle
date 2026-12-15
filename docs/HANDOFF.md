@@ -7,7 +7,7 @@
 > - **Shipped in this slice:** decompile reconstructs codegen's composed `!=`, `<=` and `>=`
 >   comparisons back to operators while leaving an `operator_not` around any other reporter
 >   as `!(...)`. A codegen test covers all three and a negated boolean read, and
->   `tests/fixtures/roundtrip/compare.hd` adds composed comparisons through a VM diff in CI.
+>   `tests/fixtures/roundtrip/comparisons.hd` adds composed comparisons through a VM diff in CI.
 >   Next slice reconstructs raw Scratch `operator_not_equal`, `operator_le` and `operator_ge`
 >   reporters.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
@@ -203,7 +203,7 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
   operators: `not(equals(a, b))` -> `a != b`, `not(gt(a, b))` -> `a <= b`, and
   `not(lt(a, b))` -> `a >= b`; an `operator_not` around any other reporter keeps the
   existing `!(...)` form. A codegen test covers the three comparisons plus a negated bool
-  read, and `tests/fixtures/roundtrip/compare.hd` round-trips through a VM diff with CI
+  read, and `tests/fixtures/roundtrip/comparisons.hd` round-trips through a VM diff with CI
   greps (312 tests).
 - **Decompiler: scalar call temporaries inline into the expression that reads them.**
   `body_until` collects a contiguous run of `procedures_call` + `call$N` copy blocks and,

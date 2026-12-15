@@ -584,7 +584,7 @@ jobs:
           cargo run -q -p heddle-cli -- build dist/rt-if-expr.hd --out dist/rt-if-expr-2.sb3
           node tools/vm-probe/diff.js dist/rt-if-expr.sb3 dist/rt-if-expr-2.sb3 --steps 40 --normalise
           # Composed comparisons decompile back to !=, <= and >= and behave the same.
-          cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/compare.hd --out dist/rt-compare.sb3
+          cargo run -q -p heddle-cli -- build tests/fixtures/roundtrip/comparisons.hd --out dist/rt-compare.sb3
           cargo run -q -p heddle-cli -- decompile dist/rt-compare.sb3 --out dist/rt-compare.hd
           grep -qF "(n >= 5) && (n <= 10)" dist/rt-compare.hd
           grep -qF "(n != 4)" dist/rt-compare.hd
