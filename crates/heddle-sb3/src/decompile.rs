@@ -566,6 +566,13 @@ impl Emitter<'_> {
             declarations.push(format!("{keyword} {}: {ty} = {initial}", self.name(name)));
         }
         for index in 0..self.struct_vars.len() {
+            if self.struct_vars[index]
+                .leaves
+                .iter()
+                .all(|leaf| self.hidden_vars.contains(&leaf.scratch))
+            {
+                continue;
+            }
             declarations.push(self.struct_var_declaration(keyword, index));
         }
         for (name, items) in target.lists.values() {
@@ -872,6 +879,25 @@ impl Emitter<'_> {
                             continue;
                         }
                         if let Some(loop_shape) = self.list_loop(&id, &block, &repeat_id) {
+                            let body_start = self
+                                .target
+                                .blocks
+                                .get(&loop_shape.skip)
+                                .and_then(|block| block.next.clone());
+                            self.line(&format!(
+                                "for {} in {} {{",
+                                loop_shape.name, loop_shape.list
+                            ));
+                            self.indent += 1;
+                            self.depth += 1;
+                            self.body_until(body_start, false, Some(&loop_shape.last));
+                            self.depth -= 1;
+                            self.indent = self.indent.saturating_sub(1);
+                            self.line("}");
+                            cursor = repeat.next.clone();
+                            continue;
+                        }
+                        if let Some(loop_shape) = self.packed_loop(&id, &block, &repeat_id) {
                             let body_start = self
                                 .target
                                 .blocks
@@ -1641,6 +1667,139 @@ impl Emitter<'_> {
             name,
             list,
             skip: first,
+            last,
+        })
+    }
+
+    /// Matches codegen's lowered packed struct list loop: `temp = 0`, a
+    /// `repeat length(<first column>)` whose body starts with one row copy per column
+    /// (`leaf = column[temp + 1]`) and ends with `temp += 1`. Requires every copy to
+    /// target one leaf of a reconstructed struct variable whose field paths match the
+    /// reconstructed packed group's columns in order, and neither the temporary nor any
+    /// loop-variable leaf to be referenced outside the construct.
+    fn packed_loop(&mut self, set_id: &str, set: &Block, repeat_id: &str) -> Option<ListLoop> {
+        let temp = self.field(set, "VARIABLE")?;
+        if !is_literal_value(set.inputs.get("VALUE")?, 0.0) {
+            return None;
+        }
+        let repeat = self.target.blocks.get(repeat_id).cloned()?;
+        if repeat.opcode != "control_repeat" {
+            return None;
+        }
+        let length_id = value_block_id(repeat.inputs.get("TIMES")?)?;
+        let length = self.target.blocks.get(&length_id).cloned()?;
+        if length.opcode != "data_lengthoflist" {
+            return None;
+        }
+        let list_raw = self.field(&length, "LIST")?;
+        let (group, column) = self.packed_lookup(&list_raw)?;
+        if column != 0 {
+            return None;
+        }
+        let columns = self.groups[group].columns.clone();
+        let width = columns.len();
+        if width == 0 {
+            return None;
+        }
+
+        let first = substack_start_id(&repeat)?;
+        let mut cursor = first.clone();
+        let mut last_copy = first.clone();
+        let mut loop_vars = Vec::with_capacity(width);
+        for column in &columns {
+            let copy_id = cursor;
+            let copy = self.target.blocks.get(&copy_id)?.clone();
+            if copy.opcode != "data_setvariableto" {
+                return None;
+            }
+            let leaf_var = self.field(&copy, "VARIABLE")?;
+            let item_id = value_block_id(copy.inputs.get("VALUE")?)?;
+            let item = self.target.blocks.get(&item_id)?.clone();
+            if item.opcode != "data_itemoflist"
+                || field_text(&item, "LIST").as_deref() != Some(column.scratch.as_str())
+            {
+                return None;
+            }
+            let index_id = value_block_id(item.inputs.get("INDEX")?)?;
+            let index = self.target.blocks.get(&index_id)?.clone();
+            if index.opcode != "operator_add"
+                || !value_reads_variable(self.target, index.inputs.get("NUM1")?, &temp)
+                || !is_literal_value(index.inputs.get("NUM2")?, 1.0)
+            {
+                return None;
+            }
+            loop_vars.push(leaf_var);
+            last_copy = copy_id;
+            cursor = copy.next.clone()?;
+        }
+        let skip = last_copy;
+
+        let var_index = self.struct_vars.iter().position(|var| {
+            var.leaves.len() == loop_vars.len()
+                && var
+                    .leaves
+                    .iter()
+                    .all(|leaf| loop_vars.contains(&leaf.scratch))
+        })?;
+        let struct_var = self.struct_vars[var_index].clone();
+        let paths: BTreeMap<&str, &[String]> = struct_var
+            .leaves
+            .iter()
+            .map(|leaf| (leaf.scratch.as_str(), leaf.path.as_slice()))
+            .collect();
+        for (raw, column) in loop_vars.iter().zip(&columns) {
+            let path = paths.get(raw.as_str())?;
+            if *path != column.path.as_slice() {
+                return None;
+            }
+        }
+
+        let last = last_in_chain(self.target, &first)?;
+        if last == first {
+            return None;
+        }
+        let step = self.target.blocks.get(&last).cloned()?;
+        if step.opcode != "data_changevariableby"
+            || self.field(&step, "VARIABLE").as_deref() != Some(temp.as_str())
+            || !is_literal_value(step.inputs.get("VALUE")?, 1.0)
+        {
+            return None;
+        }
+
+        let mut construct = BTreeSet::new();
+        construct.insert(set_id.to_owned());
+        collect_reporters(self.target, set.inputs.get("VALUE"), &mut construct);
+        construct.insert(repeat_id.to_owned());
+        for (name, value) in &repeat.inputs {
+            if matches!(name.as_str(), "SUBSTACK" | "SUBSTACK2") {
+                if let Some(first_id) = value_block_id(value) {
+                    collect_chain(self.target, &first_id, &mut construct);
+                }
+            } else {
+                collect_reporters(self.target, Some(value), &mut construct);
+            }
+        }
+        for raw in loop_vars.iter().chain(std::iter::once(&temp)) {
+            if self
+                .target
+                .blocks
+                .iter()
+                .any(|(id, block)| !construct.contains(id) && block_references_variable(block, raw))
+            {
+                return None;
+            }
+        }
+
+        let name = self.name(&struct_var.base);
+        let list = self.name(&self.groups[group].base.clone());
+        for raw in &loop_vars {
+            self.hidden_vars.insert(raw.clone());
+        }
+        self.hidden_vars.insert(temp);
+        Some(ListLoop {
+            name,
+            list,
+            skip,
             last,
         })
     }

@@ -65,7 +65,7 @@ heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 ```
 
-- 301 tests: 42 syntax, 34 hir, 95 codegen (93 unit plus the 2 IR round-trip), 27 ir,
+- 302 tests: 42 syntax, 34 hir, 96 codegen (94 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 32 sb3, 11 vmt, 7 driver, 5 pkg.
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -166,6 +166,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## What just landed
 
+- **Decompiler: packed struct list loops reconstruct as `for` heads.** `for p in pts` over
+  `list<Struct>` lowers to a temporary index set to 0, `repeat length(first column)`, one
+  row copy per column (`leaf = column[temp + 1]`) in field order, and `temp += 1`;
+  decompile now traces those copies through the reconstructed packed group to one loop
+  struct variable's leaves (flat and nested paths), emits `for p in pts { ... }` and hides
+  the temporary and loop variable declaration when none of the leaves is used outside the
+  construct. A codegen test pins flat and nested loops, and
+  `tests/fixtures/roundtrip/for_packed.hd` round-trips through a VM diff in CI (302 tests).
 - **Decompiler: list loops reconstruct as `for` heads.** `for x in xs` lowers to a
   temporary index set to 0, `repeat length(xs)` starting with `x = xs[temp]` and ending in
   `temp += 1`; decompile now recognizes that exact scalar-list shape (not a packed struct
@@ -771,16 +779,14 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 
 ## Next slice
 
-1. **Decompiler: reconstruct `for p in pts` packed struct list loops.** Codegen lowers a
-   `for p in pts` over `list<Struct>` to a temporary index set to 0, a `repeat
-   length(pts.x)` (first column), a body that starts with one `data_setvariableto` per
-   column copying `item of <column> at temp + 1` into that leaf of the loop variable, and
-   ends with `change temp by 1`; decompile currently emits those statements separately.
-   Recognize codegen's exact packed shape (columns traced through the reconstructed packed
-   group, loop variable leaves unused outside the construct and the temporary unused
-   outside), emit `for p in pts { body }`, hide the temporary and the loop variable leaves
-   from declarations, add a codegen test, and round-trip a packed loop fixture with a VM
-   diff step in CI.
+1. **Decompiler: packed struct list loops when a loop variable name is reused.** Codegen
+   allocates fresh `p.x`/`p.y` leaves for the first `for p in pts` and `p.x$N`/`p.y$N` for a
+   second loop with the same name; `detect_struct_vars` strips the `$N` suffixes, sees
+   duplicate leaf paths under base `p` and discards the whole group, so both loops stay
+   flat (`p_x`, `p_y`, `p_x_5`, `p_y_6`) and neither fuses back into a `for` head. Pair each
+   loop's leaf copies into its own loop struct variable (giving the second a distinct
+   identifier), fuse both loops, and round-trip a fixture with two same-named packed loops
+   through a VM diff in CI.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.

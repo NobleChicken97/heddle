@@ -1,0 +1,38 @@
+//! Packed struct list loops decompile back into `for` heads instead of the lowered
+//! index/repeat/row-copy/step statements, and behave the same in the real VM.
+
+struct LoopPt {
+    x: f64
+    y: f64
+}
+
+struct LoopTagged {
+    tag: str
+    ok: bool
+    pt: LoopPt
+}
+
+sprite Cat {
+    var total: f64 = 0.0
+    var word: str = ""
+
+    when flag {
+        let points: list < LoopPt > = []
+        add_to(points, .{ x: 1.0, y: 2.0 })
+        add_to(points, .{ x: 3.0, y: 4.0 })
+        for p in points {
+            total += p.x + p.y
+        }
+        let tags: list < LoopTagged > = []
+        add_to(tags, .{ tag: "a", ok: true, pt: .{ x: 5.0, y: 6.0 } })
+        add_to(tags, .{ tag: "b", ok: false, pt: .{ x: 7.0, y: 8.0 } })
+        for t in tags {
+            if t.ok {
+                total += t.pt.x
+            }
+            word = t.tag
+        }
+        say(total)
+        say(word)
+    }
+}

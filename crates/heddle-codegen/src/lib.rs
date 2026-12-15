@@ -7918,6 +7918,47 @@ mod tests {
     }
 
     #[test]
+    fn decompiled_packed_list_loop_reconstructs_for_head() {
+        let src = "struct Vec2 {\n    x: f64\n    y: f64\n}\nstruct Tagged {\n    ok: bool\n    pt: Vec2\n}\nsprite Cat {\n    var total: f64 = 0.0\n    when flag {\n        let pts: list<Vec2> = []\n        add_to(pts, .{ x: 1.0, y: 2.0 })\n        add_to(pts, .{ x: 3.0, y: 4.0 })\n        for p in pts {\n            total += p.x + p.y\n        }\n        let tags: list<Tagged> = []\n        add_to(tags, .{ ok: true, pt: .{ x: 5.0, y: 6.0 } })\n        for t in tags {\n            if t.ok {\n                total += t.pt.x\n            }\n        }\n    }\n}\n";
+        let out = build(src);
+        assert!(out.ok(), "{:?}", out.diagnostics);
+        let bytes = out.sb3().to_bytes().expect("bytes");
+        let decompiled = heddle_sb3::decompile_bytes(&bytes).expect("decompile");
+        let source = &decompiled.source;
+        assert!(source.contains("for p in pts {"), "{source}");
+        assert!(source.contains("for t in tags {"), "{source}");
+        assert!(!source.contains("var p:"), "{source}");
+        assert!(!source.contains("var t:"), "{source}");
+        assert!(!source.contains("__heddle_tmp_"), "{source}");
+
+        let parsed = parse(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{:?}\n{source}",
+            parsed.errors()
+        );
+        let analysis = analyze(&[Source {
+            path: "rt-for-packed.hd",
+            text: source,
+        }]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}\n{source}",
+            analysis.diagnostics
+        );
+        let rebuilt = compile_with(
+            &analysis.project,
+            &[parse(source)],
+            Options {
+                optimize: true,
+                test_mode: false,
+                test_filter: None,
+            },
+        );
+        assert!(rebuilt.ok(), "{:?}\n{source}", rebuilt.diagnostics);
+    }
+
+    #[test]
     fn decompiled_range_loop_keeps_its_outer_shadowed_variable() {
         let src = "sprite Cat {\n    when flag {\n        let i: f64 = 7\n        for i in 0..3 {\n            say(i)\n        }\n        say(i)\n    }\n}\n";
         let out = build(src);
