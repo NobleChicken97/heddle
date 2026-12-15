@@ -1,8 +1,8 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** the manifest-private-variable-pruning slice is on `main` (feature commit
->   followed by a `docs(handoff)` commit recording its green CI run), working tree clean.
+> - **Safe state:** `main` at `a8cfd87`, working tree clean, CI run
+>   [49487855638](https://github.com/NobleChicken97/heddle/actions/runs/49487855638) green (8/8).
 >   265 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `heddle-pkg` parses `heddle.json` manifests marking target
 >   variables private; `heddle-opt` prunes only marked-private variables no block or monitor
@@ -94,9 +94,9 @@ node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 - Re-run [49005886348](https://github.com/NobleChicken97/heddle/actions/runs/49005886348)
   for head `99a49a1` is green: all 8 jobs passed, including MSRV 1.85, macOS, Windows and
   the real-VM e2e job.
-- Latest green run: [49484551556](https://github.com/NobleChicken97/heddle/actions/runs/49484551556)
-  on `1d4338e` (decompiler hides consumed compiler temporaries): 8/8, including MSRV
-  1.85, macOS, Windows and the real-VM e2e job.
+- Latest green run: [49487855638](https://github.com/NobleChicken97/heddle/actions/runs/49487855638)
+  on `a8cfd87` (manifest-private dead variable pruning): 8/8, including MSRV 1.85, macOS,
+  Windows and the real-VM e2e job.
 - Only remaining noise: actions warn that `actions/checkout@v4` targets Node 20. Bump the
   action majors to v5 when convenient; the warning is not a failure.
 
