@@ -240,6 +240,13 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     self.publish_diagnostics(uri)?;
                 }
             }
+            ("workspace/didChangeWatchedFiles", None) => {
+                self.cache = None;
+                let open_uris: Vec<String> = self.documents.keys().cloned().collect();
+                for uri in open_uris {
+                    self.publish_diagnostics(&uri)?;
+                }
+            }
             ("textDocument/documentSymbol", Some(id)) => {
                 let uri = message
                     .pointer("/params/textDocument/uri")
@@ -2190,7 +2197,7 @@ fn percent_decode(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{position, serve_counting, uri_to_path};
+    use super::{Server, position, serve_counting, uri_to_path};
     use crate::transport::{FrameReader, write_message};
     use serde_json::{Value, json};
     use std::io::{BufReader, Cursor};
@@ -2399,6 +2406,101 @@ mod tests {
             diagnostics.iter().any(|diagnostic| diagnostic["message"]
                 .as_str()
                 .is_some_and(|message| message.contains("already declared"))),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn watched_file_change_invalidates_cache_and_republishes_open_document_diagnostics() {
+        let dir = std::env::temp_dir().join(format!("heddle-lsp-watched-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let a_text = "module a\nuse b.{f}\nfn g() -> f64 {\n    f()\n}\n";
+        std::fs::write(dir.join("a.hd"), a_text).expect("write");
+        std::fs::write(dir.join("b.hd"), "module b\nfn f() -> f64 {\n    1\n}\n").expect("write");
+        let root_uri = path_to_uri(&dir);
+        let a_uri = path_to_uri(&dir.join("a.hd"));
+        let b_uri = path_to_uri(&dir.join("b.hd"));
+
+        let mut output = Vec::new();
+        let mut server = Server::new(BufReader::new(Cursor::new(Vec::<u8>::new())), &mut output);
+        let handled = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": root_uri}
+            }))
+            .expect("initialize");
+        assert_eq!(handled, None);
+        let handled = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }))
+            .expect("didOpen");
+        assert_eq!(handled, None);
+        std::fs::write(
+            dir.join("b.hd"),
+            "module b\nfn other() -> f64 {\n    1\n}\n",
+        )
+        .expect("rewrite");
+        let handled = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "method": "workspace/didChangeWatchedFiles",
+                "params": {"changes": [{"uri": b_uri, "type": 2}]}
+            }))
+            .expect("didChangeWatchedFiles");
+        assert_eq!(handled, None);
+        let handled = server
+            .handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}))
+            .expect("shutdown");
+        assert_eq!(handled, None);
+        let exit = server
+            .handle(&json!({"jsonrpc": "2.0", "method": "exit"}))
+            .expect("exit");
+        assert_eq!(exit, Some(0));
+        assert_eq!(
+            server.analysis_builds, 2,
+            "one analysis on open, one after the watched file changed"
+        );
+        drop(server);
+
+        let mut stream = Cursor::new(output);
+        let mut reader = FrameReader::new(BufReader::new(&mut stream));
+        let mut responses = Vec::new();
+        while let Some(body) = reader.read_message().expect("read") {
+            responses.push(serde_json::from_str::<Value>(&body).expect("json"));
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        let published: Vec<&Value> = responses
+            .iter()
+            .filter(|message| {
+                message["method"] == "textDocument/publishDiagnostics"
+                    && message["params"]["uri"] == a_uri
+            })
+            .collect();
+        assert_eq!(
+            published.len(),
+            2,
+            "expected a clean publish then an error: {published:?}"
+        );
+        assert!(
+            published[0]["params"]["diagnostics"]
+                .as_array()
+                .expect("diagnostics")
+                .is_empty(),
+            "{:?}",
+            published[0]
+        );
+        let diagnostics = published[1]["params"]["diagnostics"]
+            .as_array()
+            .expect("diagnostics");
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("cannot find `f` in module `b`"))),
             "{diagnostics:?}"
         );
     }

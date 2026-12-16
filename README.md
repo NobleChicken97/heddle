@@ -125,7 +125,8 @@ and every build is byte-for-byte reproducible.
 > variable or list fails the build, and `heddle bench` measures the same manifest-aware
 > build. The `heddle-lsp` binary is a minimal stdio language server: Content-Length framed
 > JSON-RPC with `initialize`/`initialized`/`shutdown`/`exit` and
-> `textDocument/publishDiagnostics` on open, change and close; diagnostics run the
+> `textDocument/publishDiagnostics` on open, change, close and
+> `workspace/didChangeWatchedFiles`; diagnostics run the
 > whole-project `heddle-driver` analysis over the workspace root from `initialize`
 > (`rootUri`/`workspaceFolders`), overlaying unsaved buffers, so module, import and type
 > errors are reported and every affected file's list is updated or cleared (open-document
@@ -162,7 +163,9 @@ and every build is byte-for-byte reproducible.
 > module path, kind and name. The server
 > caches the last workspace inputs
 > (root plus each analysed file's path and text) and their `Analysis`, reusing it when the
-> inputs are identical and invalidating on open, change and close; each file's parsed
+> inputs are identical and invalidating on open, change, close and a watched-file change,
+> which republishes diagnostics for the open documents while open-buffer overlays still
+> win; each file's parsed
 > syntax tree is also cached by path and text, so after an edit only changed or new files
 > are re-parsed before resolution and type checking run over the cached roots.
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.

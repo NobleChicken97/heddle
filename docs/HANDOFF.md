@@ -1,13 +1,12 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `8a98e5c`, working tree clean, CI run
->   [49738661420](https://github.com/NobleChicken97/heddle/actions/runs/49738661420) green
->   (gate + build/determinism/real VM); 364 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/foldingRange` also folds runs of at least two
->   consecutive line-leading `//` comments on adjacent lines with `kind: comment`, leaving
->   the brace-block ranges unchanged. Next slice handles `workspace/didChangeWatchedFiles`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   365 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `workspace/didChangeWatchedFiles` invalidates the cached
+>   workspace `Analysis` and republishes diagnostics for the open documents, so a watched
+>   file changed on disk updates an open importer (open-buffer overlays still win). Next
+>   slice handles `textDocument/documentLink` for module imports.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -73,9 +72,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 364 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 365 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  39 lsp (37 unit plus the 2 stdio process tests).
+  40 lsp (38 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -251,6 +250,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `workspace/didChangeWatchedFiles`.** The server handles the
+  `workspace/didChangeWatchedFiles` notification (no response) by dropping the cached
+  workspace `Analysis` and republishing diagnostics through the existing plan for every
+  open document, so a workspace file rewritten on disk updates an open importing buffer
+  while open-buffer overlays still win. A server unit test opens a clean `a.hd` importing
+  `f` from `b.hd`, removes `f` from `b.hd` on disk, sends the notification and asserts a
+  published diagnostic reports the missing import and that the analysis was rebuilt once
+  after the watched change (365 tests).
 - **M8: LSP comment-run folding in `textDocument/foldingRange`.** `textDocument/foldingRange`
   now adds a `FoldingRange` with `kind: "comment"` for each maximal run of at least two
   consecutive `LineComment` tokens that are the first non-whitespace token on adjacent
@@ -1238,15 +1245,18 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `workspace/didChangeWatchedFiles`.** Handle the
-   `workspace/didChangeWatchedFiles` notification (no response) by invalidating the cached
-   `Analysis` and republishing diagnostics through the existing plan for the open
-   documents, so a workspace file changed on disk updates the diagnostics of an open
-   importing buffer (open-buffer overlays still win for open files). Tests create a temp
-   workspace where `a.hd` imports `f` from `b.hd`, open `a.hd` (clean), rewrite `b.hd` on
-   disk so `f` is gone, send the notification, and assert a published diagnostic for
-   `a.hd` reports the missing import; keep every existing test green and update "What just
-   landed", README status, PLAN and the test count.
+1. **M8: LSP `textDocument/documentLink` for module imports.** Advertise
+   `documentLinkProvider: { resolveProvider: false }` and answer
+   `textDocument/documentLink` for an open document by lexing/parsing its `use` declarations
+   and returning a `DocumentLink` whose `range` covers each module-path token and whose
+   `target` is the file URI of the resolved `.hd` module under the workspace root (append
+   `.hd` to the slash-separated module path; a module name already ending in `.hd` is not
+   doubled). Leave imports with no matching workspace file out of the result, and return an
+   empty array for an unknown URI or a document without `use` declarations. Tests create a
+   temp workspace with `a.hd` importing `b` and `p/c`, open `a.hd`, assert links for both
+   resolved paths with exact zero-based UTF-16 ranges and file URIs, omit an unresolved
+   module and return `[]` for an unknown URI; keep every existing test green, update the
+   capability assertions, "What just landed", README status, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1310,7 +1320,8 @@ it if asynchronous tests become supported.
   pattern), `textDocument/semanticTokens/range` (range-filtered token array) and
   `textDocument/moniker` (module-path declaration monikers);
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
-  `Analysis` (invalidated on open/change/close and rebuilt for a different root), and an
+  `Analysis` (invalidated on open/change/close, on `workspace/didChangeWatchedFiles` and
+  rebuilt for a different root), and an
   edit re-parses only changed or new files from the path+text parse cache, but resolution
   and type checks still rerun over every cached root. Diagnostics latency meets the gate on
   the generated 5,020-line workspace (~21 ms release median on Windows 11 this run).

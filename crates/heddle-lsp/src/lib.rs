@@ -2,7 +2,8 @@
 //!
 //! Minimal M8 stdio server: `Content-Length` framed JSON-RPC over stdio with the
 //! LSP lifecycle (`initialize`, `initialized`, `shutdown`, `exit`),
-//! `textDocument/publishDiagnostics` on `didOpen`/`didChange`,
+//! `textDocument/publishDiagnostics` on `didOpen`/`didChange`/`didClose` and
+//! `workspace/didChangeWatchedFiles`,
 //! `textDocument/documentSymbol`, `workspace/symbol`, `textDocument/hover`,
 //! `textDocument/completion`, `textDocument/formatting` and
 //! `textDocument/definition`, backed by `heddle-driver` analysis and
