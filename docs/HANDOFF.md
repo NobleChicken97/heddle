@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   380 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `793cd60`, working tree clean, CI run
+>   [49787324140](https://github.com/NobleChicken97/heddle/actions/runs/49787324140) green
+>   (gate + build/determinism/real VM); 380 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** unknown namespace completion — a prefix after any `::`
 >   other than `intrinsic::` returns `[]`. Next slice handles documentHighlight for local
 >   declarations.
