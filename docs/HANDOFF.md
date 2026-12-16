@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   347 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `ca59013`, working tree clean, CI run
+>   [49720759354](https://github.com/NobleChicken97/heddle/actions/runs/49720759354) green
+>   (gate + build/determinism/real VM); 347 tests. Quick check: `cargo test --workspace`; the
+>   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `heddle-lsp` advertises `definitionProvider` and answers
 >   `textDocument/definition` by resolving the identifier at the zero-based UTF-16
 >   position through the file's module (local and imported names) to the declaring file's
