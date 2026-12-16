@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   378 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `b7b00a7`, working tree clean, CI run
+>   [49786235349](https://github.com/NobleChicken97/heddle/actions/runs/49786235349) green
+>   (gate + build/determinism/real VM); 378 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** local completion — `textDocument/completion` offers
 >   enclosing function/handler parameters and `let`/`var` locals declared before the
 >   cursor as variable-kind items with their type detail. Next slice handles hover on
