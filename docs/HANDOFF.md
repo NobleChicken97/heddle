@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   367 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `77c9158`, working tree clean, CI run
+>   [49743723325](https://github.com/NobleChicken97/heddle/actions/runs/49743723325) green
+>   (gate + build/determinism/real VM); 367 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/semanticTokens/full/delta` returns a single
 >   splice edit against a cached content-derived `resultId` or full data when the id is
 >   missing or stale; `full` now advertises `{ delta: true }`. Next slice handles
