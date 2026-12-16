@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   368 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `c3b3729`, working tree clean, CI run
+>   [49776507945](https://github.com/NobleChicken97/heddle/actions/runs/49776507945) green
+>   (gate + build/determinism/real VM); 368 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/inlayHint` returns `name:` parameter hints
 >   (`kind: 2`, `paddingRight: true`) at the zero-based UTF-16 start of each call argument
 >   mapped to a declared parameter when the callee resolves to a workspace function;
