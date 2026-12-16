@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   375 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `43ed9d6`, working tree clean, CI run
+>   [49784204639](https://github.com/NobleChicken97/heddle/actions/runs/49784204639) green
+>   (gate + build/determinism/real VM); 375 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** intrinsic completion — after an `intrinsic::` namespace
 >   `textDocument/completion` offers matching `heddle_hir::INTRINSICS` names as
 >   function-kind items with `detail: "intrinsic"` instead of workspace declarations and
