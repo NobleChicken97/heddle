@@ -1,14 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `e3300be`, working tree clean, CI run
->   [49601899207](https://github.com/NobleChicken97/heddle/actions/runs/49601899207) green
->   (gate + build/determinism/real VM); 338 tests. Quick check: `cargo test --workspace`; the
->   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** diagnostics latency on the generated 5,020-line workspace is
->   now measured by `heddle-driver`'s `diagnostics_latency` example at ~56 ms release median
->   (45-66 ms range, Windows 11) after indexing effect-scan function bodies once per file,
->   under the 100 ms M8 gate. Next slice adds LSP `textDocument/documentSymbol`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   341 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `heddle-lsp` advertises `documentSymbolProvider` and answers
+>   `textDocument/documentSymbol` from the workspace analysis with top-level structs,
+>   functions and sprites (name spans converted to zero-based UTF-16 ranges, source order),
+>   returning an empty list for an unknown URI or a document without symbols. Next slice
+>   adds LSP `workspace/symbol`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -74,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 338 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 341 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 11 driver, 5 pkg,
-  15 lsp (13 unit plus the 2 stdio process tests).
+  18 lsp (16 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -252,6 +251,16 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/documentSymbol`.** `heddle-lsp` advertises
+  `documentSymbolProvider: true` and answers `textDocument/documentSymbol` for an open
+  document from the workspace analysis (`heddle-driver::analyze_files` over the workspace
+  root with unsaved-buffer overrides, or the single document without a root): top-level
+  structs, functions and sprites declared in that file, as `DocumentSymbol` with name,
+  kind (struct 23, function 12, sprite/stage 5) and the declaration's name span converted
+  to zero-based UTF-16 `range`/`selectionRange`, sorted by source position. An unknown URI
+  or a document with no symbols returns `[]`. Server unit tests cover a document with a
+  struct, a function and a sprite, an unknown URI, a symbolless document, and a workspace
+  root with an unsaved overlay; the stdio process test stays green (341 tests).
 - **M8: diagnostics latency measured under the 100 ms gate.** Added
   `crates/heddle-driver/examples/diagnostics_latency.rs` (10 modules, 100 functions each,
   5,020 lines, unsaved-buffer overlay, median of 3 runs on a release build) and profiled
@@ -1049,14 +1058,16 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: add LSP `textDocument/documentSymbol`.** Advertise `documentSymbolProvider: true`
-   in `initialize` capabilities, and answer `textDocument/documentSymbol` for an open
-   document from the workspace analysis (top-level structs, functions and sprites with
-   names, kinds and ranges converted to zero-based UTF-16 LSP ranges); return an empty
-   list for a document with no symbols and ignore requests for unknown URIs. Add server
-   unit tests for a document with a struct, a function and a sprite, and an unknown URI;
-   keep the stdio process test green; update "What just landed", README status, PLAN and
-   the test count.
+1. **M8: add LSP `workspace/symbol`.** Advertise `workspaceSymbolProvider: true` in
+   `initialize` capabilities and answer `workspace/symbol` with the workspace's top-level
+   structs, functions and sprites whose names contain the request's `query` (case-
+   insensitive; an empty query matches all), each as `SymbolInformation` with `name`,
+   `kind` (same numbers as document symbols), and a `location` (`uri` of the declaring
+   file plus the zero-based UTF-16 name range). Analyse the workspace root with unsaved
+   buffer overrides as diagnostics do; without a root scan the open documents. Answer an
+   unknown/missing query with the full list, never `method not found`. Add server unit
+   tests for a workspace with two files and a filtered query; keep the stdio process test
+   green; update "What just landed", README status, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1098,9 +1109,11 @@ it if asynchronous tests become supported.
   and delete runs are complete, and fuses a codegen-shaped `contains` row scan back into
   one `contains` call.
 - Module-level functions are copied into every sprite.
-- The LSP is minimal: stdio framing, lifecycle, and workspace-analysis diagnostics with
+- The LSP is minimal: stdio framing, lifecycle, workspace-analysis diagnostics with
   per-file updates and `didClose` clears (single-file parse-only without an initialize
-  root); it has no salsa database, completions, hover or document symbols yet. Diagnostics
+  root), and `textDocument/documentSymbol` (top-level structs, functions and sprites with
+  their name span as the range); it has no salsa database, completions, hover or
+  workspace symbols yet. Diagnostics
   latency meets the gate on the generated 5,020-line workspace (~56 ms release median on
   Windows 11), but each change still re-parses and re-analyses every workspace file (no
   incremental query cache yet).

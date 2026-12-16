@@ -4,12 +4,22 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-use heddle_driver::{Diagnostic, check_text, check_workspace_files_with};
+use heddle_driver::{
+    Diagnostic, SourceFile, analyze_files, check_text, check_workspace_files_with, collect_sources,
+};
+use heddle_hir::Def;
 use serde_json::{Value, json};
 
 use crate::transport::{FrameReader, write_message};
 
 const DIAGNOSTIC_SOURCE: &str = "heddle";
+
+/// LSP `SymbolKind` for a sprite declaration.
+const SYMBOL_KIND_CLASS: u32 = 5;
+/// LSP `SymbolKind` for a function declaration.
+const SYMBOL_KIND_FUNCTION: u32 = 12;
+/// LSP `SymbolKind` for a struct declaration.
+const SYMBOL_KIND_STRUCT: u32 = 23;
 
 /// Runs the language server until `exit` or end of stream.
 ///
@@ -87,6 +97,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 let result = json!({
                     "capabilities": {
                         "textDocumentSync": 1,
+                        "documentSymbolProvider": true,
                     },
                     "serverInfo": {
                         "name": "heddle-lsp",
@@ -129,6 +140,13 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     self.documents.insert(uri.to_owned(), text.to_owned());
                     self.publish_diagnostics(uri)?;
                 }
+            }
+            ("textDocument/documentSymbol", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let result = uri.map_or_else(|| json!([]), |uri| self.document_symbols(uri));
+                self.send_result(id, result)?;
             }
             ("textDocument/didClose", None) => {
                 if let Some(uri) = message
@@ -242,6 +260,122 @@ impl<R: BufRead, W: Write> Server<R, W> {
         plan
     }
 
+    /// Builds the `textDocument/documentSymbol` result for an open document.
+    ///
+    /// The symbols come from the same whole-workspace analysis diagnostics use:
+    /// top-level structs, functions and sprites declared in this file, sorted by source
+    /// position. A URI that is not open, or a document without declarations, yields an
+    /// empty list.
+    fn document_symbols(&self, uri: &str) -> Value {
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, text);
+        let analysis = analyze_files(&files);
+        let Some(file_index) = files.iter().position(|file| same_path(&file.path, &path)) else {
+            return json!([]);
+        };
+        let Some(module) = analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file_index)
+        else {
+            return json!([]);
+        };
+        let mut symbols: Vec<(u32, Value)> = Vec::new();
+        for def in module.items.values() {
+            match def {
+                Def::Struct(id) => {
+                    if let Some(struct_def) = analysis.project.structs.get(id.0 as usize) {
+                        symbols.push((
+                            struct_def.span.start(),
+                            document_symbol(
+                                text,
+                                &struct_def.name,
+                                SYMBOL_KIND_STRUCT,
+                                struct_def.span.start(),
+                                struct_def.span.end(),
+                            ),
+                        ));
+                    }
+                }
+                Def::Fn(id) => {
+                    if let Some(fn_def) = analysis.project.fns.get(id.0 as usize) {
+                        symbols.push((
+                            fn_def.span.start(),
+                            document_symbol(
+                                text,
+                                &fn_def.name,
+                                SYMBOL_KIND_FUNCTION,
+                                fn_def.span.start(),
+                                fn_def.span.end(),
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for sprite_id in &module.sprites {
+            if let Some(sprite) = analysis.project.sprites.get(sprite_id.0 as usize) {
+                symbols.push((
+                    sprite.span.start(),
+                    document_symbol(
+                        text,
+                        &sprite.name,
+                        SYMBOL_KIND_CLASS,
+                        sprite.span.start(),
+                        sprite.span.end(),
+                    ),
+                ));
+            }
+        }
+        symbols.sort_by_key(|(start, _)| *start);
+        Value::Array(symbols.into_iter().map(|(_, symbol)| symbol).collect())
+    }
+
+    /// Loads the workspace files for analysis, overlaying open documents.
+    ///
+    /// Without a workspace root the open document is analysed alone; any failure to
+    /// read the workspace falls back to the same single-file view.
+    fn workspace_files(&self, path: &std::path::Path, text: &str) -> Vec<SourceFile> {
+        let fallback = || SourceFile {
+            path: path.to_path_buf(),
+            text: text.to_owned(),
+        };
+        let Some(root) = &self.workspace_root else {
+            return vec![fallback()];
+        };
+        let overrides: BTreeMap<PathBuf, String> = self
+            .documents
+            .iter()
+            .map(|(doc_uri, text)| (uri_to_path(doc_uri), text.clone()))
+            .collect();
+        let Ok(paths) = collect_sources(root) else {
+            return vec![fallback()];
+        };
+        let mut files = Vec::with_capacity(paths.len());
+        for file_path in paths {
+            let file_text = overrides
+                .iter()
+                .find(|(key, _)| same_path(key, &file_path))
+                .map(|(_, text)| text.clone())
+                .or_else(|| std::fs::read_to_string(&file_path).ok());
+            if let Some(file_text) = file_text {
+                files.push(SourceFile {
+                    path: file_path,
+                    text: file_text,
+                });
+            }
+        }
+        if !files.iter().any(|file| same_path(&file.path, path)) {
+            files.push(fallback());
+        }
+        files
+    }
+
     fn send_result(&mut self, id: Value, result: Value) -> io::Result<()> {
         let response = json!({
             "jsonrpc": "2.0",
@@ -290,6 +424,22 @@ fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
+}
+
+/// Builds one LSP `DocumentSymbol`.
+fn document_symbol(text: &str, name: &str, kind: u32, start: u32, end: u32) -> Value {
+    json!({
+        "name": name,
+        "kind": kind,
+        "range": {
+            "start": position(text, start),
+            "end": position(text, end),
+        },
+        "selectionRange": {
+            "start": position(text, start),
+            "end": position(text, end),
+        },
+    })
 }
 
 /// Converts a byte offset to a zero-based LSP position (`character` in UTF-16 units).
@@ -403,6 +553,10 @@ mod tests {
         assert_eq!(
             responses[0]["result"]["capabilities"]["textDocumentSync"],
             1
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["documentSymbolProvider"],
+            true
         );
         assert_eq!(responses[1]["id"], 2);
         assert!(responses[1]["result"].is_null());
@@ -613,6 +767,152 @@ mod tests {
                 .expect("diagnostics")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn document_symbols_lists_structs_functions_and_sprites() {
+        let uri = "file:///tmp/symbols.hd";
+        let text = "module demo\n\
+                    struct Point {\n    x: f64\n    y: f64\n}\n\n\
+                    fn add(a: f64, b: f64) -> f64 {\n    a + b\n}\n\n\
+                    sprite Cat {\n    costume \"costume1\"\n    when flag {\n        say(\"hi\")\n    }\n}\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/documentSymbol",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = responses
+            .iter()
+            .find(|message| message["id"] == 2)
+            .expect("documentSymbol response");
+        let symbols = response["result"].as_array().expect("symbol array");
+        assert_eq!(symbols.len(), 3, "{symbols:?}");
+        assert_eq!(symbols[0]["name"], "Point");
+        assert_eq!(symbols[0]["kind"], 23);
+        assert_eq!(
+            symbols[0]["range"]["start"],
+            json!({"line": 1, "character": 7})
+        );
+        assert_eq!(
+            symbols[0]["range"]["end"],
+            json!({"line": 1, "character": 12})
+        );
+        assert_eq!(symbols[1]["name"], "add");
+        assert_eq!(symbols[1]["kind"], 12);
+        assert_eq!(
+            symbols[1]["range"]["start"],
+            json!({"line": 6, "character": 3})
+        );
+        assert_eq!(
+            symbols[1]["range"]["end"],
+            json!({"line": 6, "character": 6})
+        );
+        assert_eq!(symbols[2]["name"], "Cat");
+        assert_eq!(symbols[2]["kind"], 5);
+        assert_eq!(
+            symbols[2]["range"]["start"],
+            json!({"line": 10, "character": 7})
+        );
+        assert_eq!(
+            symbols[2]["range"]["end"],
+            json!({"line": 10, "character": 10})
+        );
+    }
+
+    #[test]
+    fn document_symbols_use_workspace_analysis_and_unsaved_overlay() {
+        let dir = std::env::temp_dir().join(format!("heddle-lsp-symbols-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("a.hd"), "module demo\nstruct A {\n    x: f64\n}\n")
+            .expect("write");
+        let root_uri = path_to_uri(&dir);
+        let uri = path_to_uri(&dir.join("a.hd"));
+        let text = "module demo\nstruct A {\n    x: f64\n}\nfn f() {}\n";
+
+        let (code, responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": root_uri}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/documentSymbol",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(code, 0);
+        let response = responses
+            .iter()
+            .find(|message| message["id"] == 2)
+            .expect("documentSymbol response");
+        let symbols = response["result"].as_array().expect("symbol array");
+        let names: Vec<&str> = symbols
+            .iter()
+            .filter_map(|symbol| symbol["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["A", "f"]);
+    }
+
+    #[test]
+    fn document_symbols_empty_for_unknown_uri_and_symbolless_document() {
+        let uri = "file:///tmp/empty.hd";
+        let unknown = "file:///tmp/not-open.hd";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": "module empty\n"}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/documentSymbol",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/documentSymbol",
+                "params": {"textDocument": {"uri": unknown}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let empty_document = responses
+            .iter()
+            .find(|message| message["id"] == 2)
+            .expect("empty document response");
+        assert_eq!(empty_document["result"], json!([]));
+        let unknown_uri = responses
+            .iter()
+            .find(|message| message["id"] == 3)
+            .expect("unknown uri response");
+        assert_eq!(unknown_uri["result"], json!([]));
     }
 
     #[test]

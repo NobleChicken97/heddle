@@ -117,6 +117,7 @@ name = "heddle-lsp"
 version = "0.1.0"
 dependencies = [
  "heddle-driver",
+ "heddle-hir",
  "serde_json",
 ]
 
