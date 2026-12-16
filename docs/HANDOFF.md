@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   354 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `4c29d49`, working tree clean, CI run
+>   [49730900862](https://github.com/NobleChicken97/heddle/actions/runs/49730900862) green
+>   (gate + build/determinism/real VM); 354 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `heddle-hir::analyze_parsed` analyses pre-parsed syntax
 >   roots while `analyze` stays the parse-and-analyse wrapper, and `heddle-driver::ParseCache`
 >   keys each file's tree by path and text; the LSP reuses the cache across edits, so an
