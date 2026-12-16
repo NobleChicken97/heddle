@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   363 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `e33ce9e`, working tree clean, CI run
+>   [49738184944](https://github.com/NobleChicken97/heddle/actions/runs/49738184944) green
+>   (gate + build/determinism/real VM); 363 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/moniker` resolves the identifier at the
 >   cursor through its file module to a struct, function or sprite declaration and returns
 >   a `heddle` moniker naming the declaring module path, kind and name, or `[]` for
