@@ -143,7 +143,9 @@ and every build is byte-for-byte reproducible.
 > and inside comments or strings,
 > `textDocument/formatting` returns
 > one whole-document edit of canonical formatting when it changes the text, and
-> `textDocument/definition` jumps from an identifier to its struct, function or sprite
+> `textDocument/documentHighlight` highlights same-file occurrences of a workspace
+> declaration or an enclosing local/parameter, `textDocument/definition` jumps from an
+> identifier to its struct, function or sprite
 > declaration, including imported names, and hover resolves both declarations and
 > references through the same module lookup. `textDocument/references` lists every
 > workspace identifier token that resolves to the same struct, function or sprite

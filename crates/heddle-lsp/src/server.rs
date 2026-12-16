@@ -2196,8 +2196,10 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// The identifier at the position resolves through its file module to a struct,
     /// function or sprite declaration; every identifier token in the open document whose
     /// module lookup resolves to the same declaration becomes a `DocumentHighlight` (text
-    /// kind), including the declaration itself. Non-identifier positions, unresolved
-    /// names, builtins and unknown URIs return an empty array.
+    /// kind), including the declaration itself. A name that resolves to a local
+    /// `let`/`var` or parameter highlights every same-name identifier in the enclosing
+    /// function or handler. Non-identifier positions, unresolved names, builtins and
+    /// unknown URIs return an empty array.
     fn document_highlights(&mut self, uri: &str, line: u64, character: u64) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
             return json!([]);
@@ -2214,6 +2216,9 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(name) = text.get(start..end) else {
             return json!([]);
         };
+        if let Some(highlights) = local_highlights(&text, offset, name) {
+            return highlights;
+        }
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, &text);
         let Some(cache) = self.analysis_cache(files) else {
@@ -3048,6 +3053,29 @@ fn declaration_name_type(node: &SyntaxNode) -> Option<(String, String)> {
         .map(|child| child.text().to_string().trim().to_owned())
         .unwrap_or_else(|| initialiser_type(node));
     Some((name, detail))
+}
+
+/// Every identifier token named `name` inside the enclosing function or handler when
+/// `name` resolves to a local declaration or parameter before `offset`.
+fn local_highlights(text: &str, offset: u32, name: &str) -> Option<Value> {
+    local_hover_signature(text, offset, name)?;
+    let enclosing = enclosing_scope(text, offset)?;
+    let highlights: Vec<Value> = enclosing
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == SyntaxKind::Ident && token.text() == name)
+        .map(|token| {
+            let range = token.text_range();
+            json!({
+                "range": {
+                    "start": position(text, u32::from(range.start())),
+                    "end": position(text, u32::from(range.end())),
+                },
+                "kind": 1,
+            })
+        })
+        .collect();
+    Some(Value::Array(highlights))
 }
 
 /// The local declaration or parameter signature `hover` shows when `name` resolves
@@ -4701,6 +4729,69 @@ mod tests {
         assert!(labels(&by_id(2)).is_empty());
         assert_eq!(labels(&by_id(3)), vec!["square", "sqrt"]);
         assert!(labels(&by_id(4)).is_empty());
+    }
+
+    #[test]
+    fn document_highlight_resolves_local_variables() {
+        let uri = "file:///tmp/local_highlight.hd";
+        let text = "module demo\n\
+                    fn compute(alpha: f64) -> f64 {\n\
+                        let value: f64 = alpha\n\
+                        value + alpha\n\
+                    }\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/documentHighlight",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 3, "character": 10}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/documentHighlight",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 2, "character": 6}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+        let alpha = by_id(2);
+        let ranges = alpha["result"].as_array().expect("highlight array");
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(ranges[0]["range"]["start"]["line"], 1);
+        assert_eq!(ranges[0]["range"]["start"]["character"], 11);
+        assert_eq!(ranges[0]["range"]["end"]["character"], 16);
+        assert_eq!(ranges[1]["range"]["start"]["line"], 2);
+        assert_eq!(ranges[1]["range"]["start"]["character"], 17);
+        assert_eq!(ranges[2]["range"]["start"]["line"], 3);
+        assert_eq!(ranges[2]["range"]["start"]["character"], 8);
+        assert_eq!(ranges[2]["range"]["end"]["character"], 13);
+
+        let value = by_id(3);
+        assert_eq!(
+            value["result"].as_array().expect("highlight array").len(),
+            2
+        );
     }
 
     #[test]
