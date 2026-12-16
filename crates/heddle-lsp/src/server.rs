@@ -66,6 +66,24 @@ fn semantic_token_result_id(data: &[u32]) -> String {
     format!("{hash:016x}")
 }
 
+/// Deterministic content-derived id for a pull diagnostic report.
+fn diagnostic_result_id(text: &str, diagnostics: &[Diagnostic]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |hash: &mut u64, bytes: &[u8]| {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(&mut hash, text.as_bytes());
+    for diagnostic in diagnostics {
+        feed(&mut hash, diagnostic.message.as_bytes());
+        feed(&mut hash, &diagnostic.span.start().to_le_bytes());
+        feed(&mut hash, &diagnostic.span.end().to_le_bytes());
+    }
+    format!("{hash:016x}")
+}
+
 /// A single-splice edit turning `previous` token data into `current` token data.
 ///
 /// Returns an empty list when both arrays are identical. Prefix and suffix comparison
@@ -614,9 +632,18 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 let uri = message
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str);
+                let previous = message
+                    .pointer("/params/previousResultId")
+                    .and_then(Value::as_str);
                 let result = uri.map_or_else(
-                    || json!({"kind": "full", "items": []}),
-                    |uri| self.document_diagnostics(uri),
+                    || {
+                        json!({
+                            "kind": "full",
+                            "resultId": diagnostic_result_id("", &[]),
+                            "items": [],
+                        })
+                    },
+                    |uri| self.document_diagnostics(uri, previous),
                 );
                 self.send_result(id, result)?;
             }
@@ -1036,18 +1063,27 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// Uses the same inputs as the push path: when the document lies inside the
     /// workspace sources the whole-workspace analysis supplies this file's diagnostics
     /// (open-buffer overlays win); otherwise `check_text` analyses it alone. The reply is
-    /// `{ kind: "full", items: [...] }` in LSP diagnostic shape; an unknown URI yields an
-    /// empty item list.
-    fn document_diagnostics(&mut self, uri: &str) -> Value {
+    /// `{ kind: "full", resultId, items: [...] }` in LSP diagnostic shape, or
+    /// `{ kind: "unchanged", resultId }` when `previous_result_id` matches the
+    /// content-derived id; an unknown URI yields a full empty report with its resultId.
+    fn document_diagnostics(&mut self, uri: &str, previous_result_id: Option<&str>) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
-            return json!({"kind": "full", "items": []});
+            return json!({
+                "kind": "full",
+                "resultId": diagnostic_result_id("", &[]),
+                "items": [],
+            });
         };
         let path = uri_to_path(uri);
         let files = self.workspace_sources();
         let covered = files.iter().any(|file| same_path(&file.path, &path));
         let diagnostics = if covered {
             let Some(cache) = self.analysis_cache(files) else {
-                return json!({"kind": "full", "items": []});
+                return json!({
+                    "kind": "full",
+                    "resultId": diagnostic_result_id(&text, &[]),
+                    "items": [],
+                });
             };
             diagnostics_from_analysis(&cache.files, &cache.analysis)
                 .into_iter()
@@ -1056,8 +1092,13 @@ impl<R: BufRead, W: Write> Server<R, W> {
         } else {
             check_text(&path, &text)
         };
+        let result_id = diagnostic_result_id(&text, &diagnostics);
+        if previous_result_id == Some(result_id.as_str()) {
+            return json!({"kind": "unchanged", "resultId": result_id});
+        }
         json!({
             "kind": "full",
+            "resultId": result_id,
             "items": lsp_diagnostics(&text, &diagnostics),
         })
     }
@@ -5992,8 +6033,104 @@ mod tests {
                 "message": "`f` takes 0 argument(s), found 1"
             }])
         );
-        assert_eq!(response(3)["result"], json!({"kind": "full", "items": []}));
-        assert_eq!(response(4)["result"], json!({"kind": "full", "items": []}));
+        for id in [3, 4] {
+            let report = response(id);
+            assert_eq!(report["result"]["kind"], "full");
+            assert_eq!(report["result"]["items"], json!([]));
+            assert!(
+                report["result"]["resultId"]
+                    .as_str()
+                    .is_some_and(|result_id| !result_id.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn document_diagnostic_result_id_caches_until_buffer_changes() {
+        let uri = "file:///tmp/pull-cache.hd";
+        let broken = "module demo\nfn f(x: f64) -> f64 {\n    x\n}\nfn g() -> f64 {\n    f()\n}\n";
+        let fixed = "module demo\nfn f(x: f64) -> f64 {\n    x\n}\nfn g() -> f64 {\n    f(1)\n}\n";
+        let mut output = Vec::new();
+        let mut server = Server::new(BufReader::new(Cursor::new(Vec::<u8>::new())), &mut output);
+        server
+            .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+            .expect("initialize");
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": broken}}
+            }))
+            .expect("didOpen");
+        let first = server.document_diagnostics(uri, None);
+        assert_eq!(first["kind"], "full");
+        assert!(!first["items"].as_array().expect("items").is_empty());
+        let result_id = first["resultId"].as_str().expect("resultId").to_owned();
+        let unknown = server.document_diagnostics("file:///tmp/pull-cache-unknown.hd", None);
+        assert_eq!(unknown["kind"], "full");
+        assert!(
+            unknown["resultId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+        assert_eq!(unknown["items"], json!([]));
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/diagnostic",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "previousResultId": result_id.clone()
+                }
+            }))
+            .expect("unchanged");
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "contentChanges": [{"text": fixed}]
+                }
+            }))
+            .expect("didChange");
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/diagnostic",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "previousResultId": result_id.clone()
+                }
+            }))
+            .expect("stale");
+        server
+            .handle(&json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}))
+            .expect("shutdown");
+        drop(server);
+        let mut stream = Cursor::new(output);
+        let mut reader = FrameReader::new(BufReader::new(&mut stream));
+        let mut responses = Vec::new();
+        while let Some(body) = reader.read_message().expect("read") {
+            responses.push(serde_json::from_str::<Value>(&body).expect("json"));
+        }
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!({"kind": "unchanged", "resultId": result_id.clone()})
+        );
+        let stale = &response(3)["result"];
+        assert_eq!(stale["kind"], "full");
+        let new_id = stale["resultId"].as_str().expect("new resultId");
+        assert_ne!(new_id, result_id);
+        assert_eq!(stale["items"], json!([]));
     }
 
     #[test]
