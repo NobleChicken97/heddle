@@ -1,15 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `ac1d9b0`, working tree clean, CI run
->   [49778944365](https://github.com/NobleChicken97/heddle/actions/runs/49778944365) green
->   (gate + build/determinism/real VM); 371 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** LSP workspace pull diagnostics — `diagnosticProvider`
->   sets `workspaceDiagnostics: true` and `workspace/diagnostic` returns one
->   `{ uri, kind: "full", items }` report per analysed workspace file sorted by URI
->   (empty `{ items: [] }` without sources). Next slice handles
->   `workspace/didChangeWorkspaceFolders`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   372 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** LSP `workspace/didChangeWorkspaceFolders` updates the
+>   tracked workspace root (removed root falls back to the first added folder or none;
+>   an added folder when no root is tracked becomes the root), clears the analysis cache
+>   and republishes diagnostics for every open document. Next slice handles pull
+>   diagnostic result caching.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 371 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 372 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  46 lsp (44 unit plus the 2 stdio process tests).
+  47 lsp (45 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +251,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `workspace/didChangeWorkspaceFolders`.** The server handles the notification
+  (no response) by updating the tracked workspace root: a removed folder matching the
+  root falls back to the first added folder (or `None`), and an added folder when no root
+  is tracked becomes the root; any change clears the cached analysis and republishes
+  diagnostics for every open document through the existing plan. A server unit test
+  initializes with an empty temp root A and an open document inside temp root B, switches
+  from A to B and asserts the republished diagnostics change from the unresolved import
+  to the imported module's arity error (exact range and message), and repeats with no
+  root then adding B to assert the same transition (372 tests).
 - **M8: LSP `workspace/diagnostic` pull diagnostics.** `heddle-lsp` advertises
   `diagnosticProvider: { interFileDependencies: true, workspaceDiagnostics: true }` and
   answers `workspace/diagnostic` with one `{ uri, kind: "full", items }` report per
@@ -1311,17 +1318,17 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `workspace/didChangeWorkspaceFolders`.** Handle the notification with no
-   response by updating the single tracked `workspace_root` from the event: a removed
-   folder matching the root falls back to the first added folder (or `None`), and an
-   added folder when no root is tracked becomes the root; any change clears the cached
-   analysis and republishes diagnostics for every open document through the existing
-   plan, so an open document's cross-file diagnostics reflect the new workspace root.
-   Tests initialize with a temp root A and an open file importing a module from A, then
-   send `workspace/didChangeWorkspaceFolders` removing A and adding temp root B (whose
-   module changes the open document's diagnostics) and assert the republished
-   diagnostics match B, plus adding a folder with no root tracked sets the root for
-   subsequent diagnostics; update "What just landed", README, PLAN and the test count.
+1. **M8: LSP pull-diagnostic result caching (`textDocument/diagnostic`).** Add a
+   deterministic content-derived `resultId` to each `textDocument/diagnostic` report
+   (from the document text and its diagnostics) and return `{ kind: "full", resultId,
+   items }`; when `params.previousResultId` matches the current id return
+   `{ kind: "unchanged", resultId }` instead, and when an edit changes the id a stale
+   `previousResultId` returns a fresh full report with the new id. Unknown URIs still
+   return a full empty report carrying their resultId. Tests request full, repeat with
+   the returned id and assert unchanged, edit the buffer and assert a full report with a
+   different id and the updated items, and assert the unknown-URI report; update
+   existing pull-diagnostic assertions, "What just landed", README, PLAN and the test
+   count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1392,7 +1399,10 @@ it if asynchronous tests become supported.
   `outgoingCalls`) lists workspace-function callers and callees with grouped call-site
   name ranges, `textDocument/diagnostic` returns `{ kind: "full", items }` pulled from
   the same workspace-analysis diagnostics as the push path, and `workspace/diagnostic`
-  returns one `{ uri, kind: "full", items }` report per workspace file sorted by URI:
+  returns one `{ uri, kind: "full", items }` report per workspace file sorted by URI,
+  handling `workspace/didChangeWorkspaceFolders` by updating the tracked root (falling
+  back from a removed root to the first added folder) and republishing open-document
+  diagnostics:
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close, on `workspace/didChangeWatchedFiles` and
   rebuilt for a different root), and an

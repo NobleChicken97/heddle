@@ -167,7 +167,8 @@ and every build is byte-for-byte reproducible.
 > workspace functions with grouped call-site name ranges, `textDocument/diagnostic`
 > returns `{ kind: "full", items }` for an open document pulled from the same
 > workspace-analysis diagnostics as the push path and `workspace/diagnostic` returns one
-> report per analysed workspace file sorted by URI, and
+> report per analysed workspace file sorted by URI, `workspace/didChangeWorkspaceFolders`
+> updates the tracked workspace root and republishes open-document diagnostics, and
 > `textDocument/selectionRange`
 > climbs from the identifier or brace block at a position through enclosing blocks to the
 > whole document, and `textDocument/linkedEditingRange` returns every same-file range that

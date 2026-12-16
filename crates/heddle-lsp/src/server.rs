@@ -303,6 +303,42 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     self.publish_diagnostics(uri)?;
                 }
             }
+            ("workspace/didChangeWorkspaceFolders", None) => {
+                let folders = |pointer: &str| -> Vec<PathBuf> {
+                    message
+                        .pointer(pointer)
+                        .and_then(Value::as_array)
+                        .map(|folders| {
+                            folders
+                                .iter()
+                                .filter_map(|folder| folder.get("uri").and_then(Value::as_str))
+                                .map(uri_to_path)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let added = folders("/params/event/added");
+                let removed = folders("/params/event/removed");
+                let mut changed = false;
+                match self.workspace_root.clone() {
+                    Some(root) if removed.iter().any(|path| same_path(path, &root)) => {
+                        self.workspace_root = added.first().cloned();
+                        changed = true;
+                    }
+                    None if !added.is_empty() => {
+                        self.workspace_root = added.first().cloned();
+                        changed = true;
+                    }
+                    _ => {}
+                }
+                if changed {
+                    self.cache = None;
+                    let open_uris: Vec<String> = self.documents.keys().cloned().collect();
+                    for uri in open_uris {
+                        self.publish_diagnostics(&uri)?;
+                    }
+                }
+            }
             ("workspace/didChangeWatchedFiles", None) => {
                 self.cache = None;
                 let open_uris: Vec<String> = self.documents.keys().cloned().collect();
@@ -6045,6 +6081,117 @@ mod tests {
             .find(|message| message["id"] == 2)
             .expect("response");
         assert_eq!(empty["result"], json!({"items": []}));
+    }
+
+    #[test]
+    fn workspace_folder_changes_update_root_and_republish_diagnostics() {
+        let base = std::env::temp_dir().join(format!("heddle-lsp-folders-{}", std::process::id()));
+        let root_a = base.join("a");
+        let root_b = base.join("b");
+        std::fs::create_dir_all(&root_a).expect("root a");
+        std::fs::create_dir_all(&root_b).expect("root b");
+        let main_text = "module a\nuse m.{f}\nfn g() -> str {f(1)}\n";
+        std::fs::write(root_b.join("main.hd"), main_text).expect("write main");
+        std::fs::write(
+            root_b.join("m.hd"),
+            "module m\nfn f() -> str {\n    \"x\"\n}\n",
+        )
+        .expect("write m");
+        let a_root_uri = path_to_uri(&root_a);
+        let b_root_uri = path_to_uri(&root_b);
+        let main_uri = path_to_uri(&root_b.join("main.hd"));
+        let expected_after = json!([{
+            "range": {
+                "start": {"line": 2, "character": 15},
+                "end": {"line": 2, "character": 19}
+            },
+            "severity": 1,
+            "source": "heddle",
+            "message": "`f` takes 0 argument(s), found 1"
+        }]);
+
+        let (code, responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": a_root_uri}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": main_uri, "text": main_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "workspace/didChangeWorkspaceFolders",
+                "params": {
+                    "event": {
+                        "removed": [{"uri": a_root_uri, "name": "a"}],
+                        "added": [{"uri": b_root_uri, "name": "b"}]
+                    }
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let published: Vec<&Value> = responses
+            .iter()
+            .filter(|message| {
+                message["method"] == "textDocument/publishDiagnostics"
+                    && message["params"]["uri"] == main_uri
+            })
+            .collect();
+        assert!(published.len() >= 2, "{published:?}");
+        let before = published[0]["params"]["diagnostics"]
+            .as_array()
+            .expect("before diagnostics");
+        assert!(
+            before.iter().any(|diagnostic| diagnostic["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("cannot find module"))),
+            "{before:?}"
+        );
+        assert_eq!(
+            published.last().expect("last")["params"]["diagnostics"],
+            expected_after
+        );
+
+        let (no_root_code, no_root_responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": main_uri, "text": main_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "workspace/didChangeWorkspaceFolders",
+                "params": {"event": {"added": [{"uri": b_root_uri, "name": "b"}], "removed": []}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        std::fs::remove_dir_all(&base).expect("cleanup");
+        assert_eq!(no_root_code, 0);
+        let published: Vec<&Value> = no_root_responses
+            .iter()
+            .filter(|message| {
+                message["method"] == "textDocument/publishDiagnostics"
+                    && message["params"]["uri"] == main_uri
+            })
+            .collect();
+        assert!(published.len() >= 2, "{published:?}");
+        assert_eq!(
+            published.last().expect("last")["params"]["diagnostics"],
+            expected_after
+        );
     }
 
     #[test]
