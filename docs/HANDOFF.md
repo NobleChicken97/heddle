@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   366 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `a052668`, working tree clean, CI run
+>   [49742924231](https://github.com/NobleChicken97/heddle/actions/runs/49742924231) green
+>   (gate + build/determinism/real VM); 366 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/documentLink` links each resolved `use`
 >   module path to its workspace module file URI through the workspace analysis; unresolved
 >   modules yield no link. Next slice handles `textDocument/semanticTokens/full/delta`.
