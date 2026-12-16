@@ -8,7 +8,9 @@ use heddle_driver::{
     Diagnostic, ParseCache, SourceFile, check_text, collect_sources, diagnostics_from_analysis,
     formatted,
 };
-use heddle_hir::{Analysis, BUILTINS, Def, FnDef, FnId, ModulePath, SpriteDef, StructDef, Ty};
+use heddle_hir::{
+    Analysis, BUILTINS, Def, FnDef, FnId, INTRINSICS, ModulePath, SpriteDef, StructDef, Ty,
+};
 use heddle_syntax::{SyntaxKind, SyntaxNode, TokenKind, lex, parse};
 use serde_json::{Value, json};
 
@@ -2378,7 +2380,8 @@ impl<R: BufRead, W: Write> Server<R, W> {
     ///
     /// The identifier prefix ending at the position filters declared structs, functions
     /// and sprites from the workspace analysis, case-insensitively, followed by matching
-    /// language builtins not already supplied by a workspace declaration.
+    /// language builtins not already supplied by a workspace declaration. After an
+    /// `intrinsic::` namespace only matching math intrinsics are offered.
     fn completions(&mut self, uri: &str, line: u64, character: u64) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
             return json!([]);
@@ -2395,6 +2398,20 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(cache) = self.analysis_cache(files) else {
             return json!([]);
         };
+        if follows_intrinsic_namespace(&text, offset as usize, &prefix) {
+            let items: Vec<Value> = INTRINSICS
+                .iter()
+                .filter(|name| name.to_lowercase().starts_with(&prefix))
+                .map(|name| {
+                    json!({
+                        "label": name,
+                        "kind": COMPLETION_KIND_FUNCTION,
+                        "detail": "intrinsic",
+                    })
+                })
+                .collect();
+            return Value::Array(items);
+        }
         let mut items = Vec::new();
         let mut declared = BTreeSet::new();
         for file_index in 0..cache.files.len() {
@@ -2962,6 +2979,13 @@ fn call_context(text: &str, offset: usize) -> Option<(String, usize)> {
         return None;
     }
     Some((name, commas))
+}
+
+/// True when the identifier prefix ending at `offset` is preceded by `intrinsic::`.
+fn follows_intrinsic_namespace(text: &str, offset: usize, prefix: &str) -> bool {
+    let offset = offset.min(text.len());
+    let start = offset.saturating_sub(prefix.len());
+    text[..start].ends_with("intrinsic::")
 }
 
 /// The `[A-Za-z0-9_]` characters ending at `offset`, lowercased for filtering.
@@ -4136,6 +4160,67 @@ mod tests {
         let items = deduplicated["result"].as_array().expect("completion array");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["detail"], "fn sqrt(x: f64) -> f64");
+    }
+
+    #[test]
+    fn completions_offer_intrinsics_after_namespace() {
+        let uri = "file:///tmp/intrinsic_completion.hd";
+        let text = "module demo\n\
+                    fn square(x: f64) -> f64 {\n    x\n}\n\
+                    fn sqrt(x: f64) -> f64 {\n    x\n}\n\
+                    fn use_intrinsic() -> f64 {\n    intrinsic::sq\n}\n";
+        let completion = |id: i64, uri: &str, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            completion(2, uri, 8, 17),
+            completion(3, uri, 1, 5),
+            completion(4, "file:///tmp/not-open.hd", 0, 0),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+        let labels = |response: &Value| -> Vec<String> {
+            response["result"]
+                .as_array()
+                .expect("completion array")
+                .iter()
+                .filter_map(|item| item["label"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let intrinsic = by_id(2);
+        assert_eq!(labels(&intrinsic), vec!["sqrt"]);
+        assert_eq!(intrinsic["result"][0]["kind"], 3);
+        assert_eq!(intrinsic["result"][0]["detail"], "intrinsic");
+
+        let plain = by_id(3);
+        assert_eq!(labels(&plain), vec!["square", "sqrt"]);
+        assert_eq!(plain["result"][1]["kind"], 3);
+        assert_eq!(plain["result"][1]["detail"], "fn sqrt(x: f64) -> f64");
+
+        assert!(labels(&by_id(4)).is_empty());
     }
 
     #[test]

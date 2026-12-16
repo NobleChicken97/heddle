@@ -137,7 +137,8 @@ and every build is byte-for-byte reproducible.
 > ranges, `textDocument/hover` shows the declaration signature when the cursor is on a
 > struct, function or sprite name, `textDocument/completion` filters workspace
 > declarations and matching language builtins by the identifier prefix at the cursor
-> (builtins deduplicated against declarations), `textDocument/formatting` returns
+> (builtins deduplicated against declarations), offers math intrinsics after `intrinsic::`,
+> `textDocument/formatting` returns
 > one whole-document edit of canonical formatting when it changes the text, and
 > `textDocument/definition` jumps from an identifier to its struct, function or sprite
 > declaration, including imported names, and hover resolves both declarations and
