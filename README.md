@@ -141,8 +141,9 @@ and every build is byte-for-byte reproducible.
 > declaration, including imported names, and hover resolves both declarations and
 > references through the same module lookup. `textDocument/references` lists every
 > workspace identifier token that resolves to the same struct, function or sprite
-> declaration, honoring `context.includeDeclaration`. The server caches the last
-> workspace inputs
+> declaration, honoring `context.includeDeclaration`, and `textDocument/rename` returns
+> a `WorkspaceEdit` replacing resolved references and the declaration with a valid
+> identifier. The server caches the last workspace inputs
 > (root plus each analysed file's path and text) and their `Analysis`, reusing it when the
 > inputs are identical and invalidating on open, change and close.
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.

@@ -1,15 +1,14 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `1cfa0c3`, working tree clean, CI run
->   [49726348798](https://github.com/NobleChicken97/heddle/actions/runs/49726348798) green
->   (gate + build/determinism/real VM); 350 tests. Quick check: `cargo test --workspace`; the
->   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/references` lists every workspace identifier
->   token whose module lookup resolves to the same struct, function or sprite declaration
->   as `Location`s (open-buffer URI when open, zero-based UTF-16 ranges), honoring
->   `context.includeDeclaration`, with unresolved names, whitespace and unknown URIs
->   returning `[]`; the capability is advertised. Next slice adds `textDocument/rename`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   351 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/rename` returns a `WorkspaceEdit` whose
+>   `changes` replace every module-resolved identifier token for the target struct,
+>   function or sprite declaration (including the declaration) with `newName`,
+>   rejecting invalid identifiers, keywords, unresolved names and unknown URIs with
+>   `null`; references and rename now share one `reference_locations` path. Next slice
+>   reuses unchanged file parses across edits.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +74,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 350 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 351 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 11 driver, 5 pkg,
-  27 lsp (25 unit plus the 2 stdio process tests).
+  28 lsp (26 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +252,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/rename`.** `heddle-lsp` advertises `renameProvider: true` and
+  answers `textDocument/rename` with a `WorkspaceEdit` (`changes` keyed by file URI)
+  whose `TextEdit`s replace every module-resolved identifier token for the target
+  struct, function or sprite declaration, including the declaration, with `newName`.
+  `references` and `rename` now share a `reference_locations` helper; an identifier not
+  matching `[A-Za-z_][A-Za-z0-9_]*`, a keyword, an unresolved name or an unknown URI
+  returns `null`. The unknown-method test now uses `textDocument/codeAction`. Server
+  unit tests cover a local rename, an imported rename across files, an invalid
+  identifier, a keyword and an unresolved name (351 tests).
 - **M8: LSP `textDocument/references`.** `heddle-lsp` advertises
   `referencesProvider: true` and answers `textDocument/references` by resolving the
   identifier at a zero-based UTF-16 position through its file module's lookup, then
@@ -1129,16 +1137,16 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/rename`.** Advertise `renameProvider: true` and answer
-   `textDocument/rename` with a `WorkspaceEdit` (`changes` keyed by file URI) whose
-   `TextEdit`s replace every identifier token that resolves through the same module
-   lookup to the target struct, function or sprite declaration, including the declaration
-   itself, with `newName`; an invalid identifier (not matching `[A-Za-z_][A-Za-z0-9_]*`),
-   an unresolved name, whitespace or an unknown URI returns `null`. Reuse the same
-   workspace-file and analysis cache path, add server unit tests covering a local rename,
-   an imported rename across files, an invalid new name and an unresolved name, keep
-   existing tests and the stdio process test green, and update "What just landed", README
-   status, PLAN and the test count.
+1. **M8: reuse unchanged file parses across edits.** Split `heddle-hir::analyze` so its
+   parsing phase can accept pre-parsed syntax roots (expose an `analyze_parsed`-style
+   entry point while keeping `analyze` as the parse+analyse wrapper), and keep each
+   file's parsed tree in a cache keyed by path plus text in the driver or LSP; after an
+   edit, re-parse only changed or new files and re-run resolution/type checks over the
+   cached roots so diagnostics, symbols, hover, completion, definition, references and
+   rename all reflect the edit. Prove with a test-only parse counter that editing one
+   file of a two-file workspace parses only that file, while the next read request sees
+   the new text; keep benchmark results and every existing test green, and update "What
+   just landed", README status, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1187,9 +1195,10 @@ it if asynchronous tests become supported.
   over workspace declarations as `SymbolInformation`), `textDocument/hover` (markdown
   signature on declarations and references), `textDocument/completion` (identifier-prefix
   filtered declarations with signature detail), `textDocument/formatting` (whole-document
-  canonical format edit), `textDocument/definition` (local and imported declarations) and
+  canonical format edit), `textDocument/definition` (local and imported declarations),
   `textDocument/references` (module-resolved identifier locations honoring
-  `includeDeclaration`);
+  `includeDeclaration`) and `textDocument/rename` (a `WorkspaceEdit` for those resolved
+  occurrences with a validated identifier);
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close and rebuilt for a different root), but an
   edit still re-parses and re-analyses every workspace file (no incremental query cache

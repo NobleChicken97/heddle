@@ -45,6 +45,16 @@ fn same_files(left: &[SourceFile], right: &[SourceFile]) -> bool {
             .all(|(left, right)| left.path == right.path && left.text == right.text)
 }
 
+fn is_valid_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && TokenKind::keyword(text).is_none()
+}
+
 /// Runs the language server until `exit` or end of stream.
 ///
 /// Returns the process exit code: `0` after a `shutdown` request, `1` when `exit`
@@ -145,6 +155,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "documentFormattingProvider": true,
                         "definitionProvider": true,
                         "referencesProvider": true,
+                        "renameProvider": true,
                     },
                     "serverInfo": {
                         "name": "heddle-lsp",
@@ -267,6 +278,25 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         self.references(uri, line, character, include_declaration)
                     }
                     _ => json!([]),
+                };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/rename", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let new_name = message.pointer("/params/newName").and_then(Value::as_str);
+                let result = match (uri, line, character, new_name) {
+                    (Some(uri), Some(line), Some(character), Some(new_name)) => {
+                        self.rename(uri, line, character, new_name)
+                    }
+                    _ => Value::Null,
                 };
                 self.send_result(id, result)?;
             }
@@ -606,34 +636,22 @@ impl<R: BufRead, W: Write> Server<R, W> {
         })
     }
 
-    /// Builds the `textDocument/references` result for a zero-based UTF-16 position.
-    ///
-    /// Every identifier token in the workspace whose module lookup resolves to the same
-    /// struct, function or sprite declaration becomes a `Location` with the open-buffer
-    /// URI when the file is open. The declaration itself is included only when
-    /// `include_declaration` is true.
-    fn references(
+    /// Resolves the identifier at `uri`/`line`/`character` and collects every workspace
+    /// identifier token that module lookup maps to the same struct, function or sprite
+    /// declaration as `(uri, start, end)` LSP positions.
+    fn reference_locations(
         &mut self,
         uri: &str,
         line: u64,
         character: u64,
         include_declaration: bool,
-    ) -> Value {
-        let Some(text) = self.documents.get(uri).cloned() else {
-            return json!([]);
-        };
-        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
-            return json!([]);
-        };
-        let Some(offset) = byte_offset(&text, line, character) else {
-            return json!([]);
-        };
-        let Some((start, end)) = identifier_span(&text, offset as usize) else {
-            return json!([]);
-        };
-        let Some(name) = text.get(start..end) else {
-            return json!([]);
-        };
+    ) -> Option<Vec<(String, Value, Value)>> {
+        let text = self.documents.get(uri)?.clone();
+        let line = usize::try_from(line).ok()?;
+        let character = usize::try_from(character).ok()?;
+        let offset = byte_offset(&text, line, character)?;
+        let (start, end) = identifier_span(&text, offset as usize)?;
+        let name = text.get(start..end)?;
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, &text);
         let open_paths: Vec<(String, PathBuf)> = self
@@ -641,51 +659,32 @@ impl<R: BufRead, W: Write> Server<R, W> {
             .keys()
             .map(|uri| (uri.clone(), uri_to_path(uri)))
             .collect();
-        let Some(cache) = self.analysis_cache(files) else {
-            return json!([]);
-        };
-        let Some(file_index) = cache
+        let cache = self.analysis_cache(files)?;
+        let file_index = cache
             .files
             .iter()
-            .position(|file| same_path(&file.path, &path))
-        else {
-            return json!([]);
-        };
-        let Some(module) = cache
+            .position(|file| same_path(&file.path, &path))?;
+        let module = cache
             .analysis
             .project
             .modules
             .iter()
-            .find(|module| module.file == file_index)
-        else {
-            return json!([]);
-        };
-        let Some(target) = module.lookup(name) else {
-            return json!([]);
-        };
-        let declaration = match target {
-            Def::Struct(id) => cache
-                .analysis
-                .project
-                .structs
-                .get(id.0 as usize)
-                .map(|item| (&item.module, item.span)),
-            Def::Fn(id) => cache
-                .analysis
-                .project
-                .fns
-                .get(id.0 as usize)
-                .map(|item| (&item.module, item.span)),
-            Def::Sprite(id) => cache
-                .analysis
-                .project
-                .sprites
-                .get(id.0 as usize)
-                .map(|item| (&item.module, item.span)),
-            _ => None,
-        };
-        let Some((declaring_module, declaration_span)) = declaration else {
-            return json!([]);
+            .find(|module| module.file == file_index)?;
+        let target = module.lookup(name)?;
+        let (declaring_module, declaration_span) = match target {
+            Def::Struct(id) => {
+                let item = cache.analysis.project.structs.get(id.0 as usize)?;
+                (&item.module, item.span)
+            }
+            Def::Fn(id) => {
+                let item = cache.analysis.project.fns.get(id.0 as usize)?;
+                (&item.module, item.span)
+            }
+            Def::Sprite(id) => {
+                let item = cache.analysis.project.sprites.get(id.0 as usize)?;
+                (&item.module, item.span)
+            }
+            _ => return None,
         };
         let declaring_index = cache
             .analysis
@@ -724,16 +723,64 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 {
                     continue;
                 }
-                locations.push(json!({
-                    "uri": candidate_uri,
-                    "range": {
-                        "start": position(&file.text, token.span.start()),
-                        "end": position(&file.text, token.span.end()),
-                    },
-                }));
+                locations.push((
+                    candidate_uri.clone(),
+                    position(&file.text, token.span.start()),
+                    position(&file.text, token.span.end()),
+                ));
             }
         }
-        Value::Array(locations)
+        Some(locations)
+    }
+
+    /// Builds the `textDocument/references` result for a zero-based UTF-16 position.
+    ///
+    /// Every identifier token in the workspace whose module lookup resolves to the same
+    /// struct, function or sprite declaration becomes a `Location` with the open-buffer
+    /// URI when the file is open. The declaration itself is included only when
+    /// `include_declaration` is true.
+    fn references(
+        &mut self,
+        uri: &str,
+        line: u64,
+        character: u64,
+        include_declaration: bool,
+    ) -> Value {
+        let Some(locations) = self.reference_locations(uri, line, character, include_declaration)
+        else {
+            return json!([]);
+        };
+        Value::Array(
+            locations
+                .into_iter()
+                .map(|(uri, start, end)| {
+                    json!({
+                        "uri": uri,
+                        "range": {"start": start, "end": end},
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// Builds the `textDocument/rename` result as a `WorkspaceEdit` replacing every
+    /// resolved reference and the declaration with `new_name`, or `null` when the name
+    /// is not an identifier or the cursor does not resolve to a supported declaration.
+    fn rename(&mut self, uri: &str, line: u64, character: u64, new_name: &str) -> Value {
+        if !is_valid_identifier(new_name) {
+            return Value::Null;
+        }
+        let Some(locations) = self.reference_locations(uri, line, character, true) else {
+            return Value::Null;
+        };
+        let mut changes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for (location_uri, start, end) in locations {
+            changes.entry(location_uri).or_default().push(json!({
+                "range": {"start": start, "end": end},
+                "newText": new_name,
+            }));
+        }
+        json!({ "changes": changes })
     }
 
     /// Builds the `textDocument/formatting` result: one whole-document edit when the
@@ -1315,6 +1362,10 @@ mod tests {
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["referencesProvider"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["renameProvider"],
             true
         );
         assert_eq!(responses[1]["id"], 2);
@@ -2431,11 +2482,130 @@ mod tests {
     }
 
     #[test]
+    fn rename_edits_local_and_imported_uses() {
+        let a_uri = "file:///tmp/rename-a.hd";
+        let b_uri = "file:///tmp/rename-b.hd";
+        let a_text = "module a\nuse b.{helper}\nfn local() -> f64 {\n  helper() + 1\n}\nfn caller() -> f64 {\n  local()\n}\n";
+        let b_text = "module b\nfn helper() -> f64 {\n  42\n}\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": b_uri, "text": b_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 3, "character": 2},
+                    "newName": "assist"
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 6, "character": 2},
+                    "newName": "mine"
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 3, "character": 2},
+                    "newName": "1bad"
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 3, "character": 2},
+                    "newName": "fn"
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 0, "character": 0},
+                    "newName": "renamed"
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: i64| -> Value {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .map(|message| message["result"].clone())
+                .unwrap_or(Value::Null)
+        };
+
+        let imported = response(2);
+        let a_edits = imported["changes"][a_uri].as_array().expect("a edits");
+        assert_eq!(a_edits.len(), 2, "{a_edits:?}");
+        assert!(a_edits.iter().all(|edit| edit["newText"] == "assist"));
+        assert!(a_edits.iter().any(|edit| edit["range"]["start"]
+            == json!({"line": 1, "character": 7})
+            && edit["range"]["end"] == json!({"line": 1, "character": 13})));
+        assert!(a_edits.iter().any(|edit| edit["range"]["start"]
+            == json!({"line": 3, "character": 2})
+            && edit["range"]["end"] == json!({"line": 3, "character": 8})));
+        let b_edits = imported["changes"][b_uri].as_array().expect("b edits");
+        assert_eq!(b_edits.len(), 1, "{b_edits:?}");
+        assert_eq!(b_edits[0]["newText"], "assist");
+        assert_eq!(
+            b_edits[0]["range"]["start"],
+            json!({"line": 1, "character": 3})
+        );
+        assert_eq!(
+            b_edits[0]["range"]["end"],
+            json!({"line": 1, "character": 9})
+        );
+
+        let local = response(3);
+        let local_edits = local["changes"][a_uri].as_array().expect("local edits");
+        assert_eq!(local_edits.len(), 2, "{local_edits:?}");
+        assert!(local_edits.iter().all(|edit| edit["newText"] == "mine"));
+        assert!(local_edits.iter().any(|edit| edit["range"]["start"]
+            == json!({"line": 2, "character": 3})
+            && edit["range"]["end"] == json!({"line": 2, "character": 8})));
+        assert!(local_edits.iter().any(|edit| edit["range"]["start"]
+            == json!({"line": 6, "character": 2})
+            && edit["range"]["end"] == json!({"line": 6, "character": 7})));
+        assert!(local["changes"].get(b_uri).is_none());
+
+        assert!(response(4).is_null(), "invalid identifier should be null");
+        assert!(response(5).is_null(), "keyword should be null");
+        assert!(response(6).is_null(), "unresolved name should be null");
+    }
+
+    #[test]
     fn unknown_request_gets_method_not_found() {
         let (_, responses) = run_until_exit(&[json!({
             "jsonrpc": "2.0",
             "id": 7,
-            "method": "textDocument/rename"
+            "method": "textDocument/codeAction"
         })]);
         assert_eq!(responses[0]["error"]["code"], -32601);
     }
