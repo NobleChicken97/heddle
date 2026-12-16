@@ -170,6 +170,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "completionProvider": {},
                         "signatureHelpProvider": {},
                         "documentHighlightProvider": true,
+                        "linkedEditingRangeProvider": true,
                         "foldingRangeProvider": true,
                         "selectionRangeProvider": true,
                         "documentFormattingProvider": true,
@@ -395,6 +396,24 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str);
                 let result = uri.map_or_else(|| json!([]), |uri| self.folding_ranges(uri));
+                self.send_result(id, result)?;
+            }
+            ("textDocument/linkedEditingRange", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let result = match (uri, line, character) {
+                    (Some(uri), Some(line), Some(character)) => {
+                        self.linked_editing_range(uri, line, character)
+                    }
+                    _ => Value::Null,
+                };
                 self.send_result(id, result)?;
             }
             ("textDocument/documentHighlight", Some(id)) => {
@@ -1039,6 +1058,77 @@ impl<R: BufRead, W: Write> Server<R, W> {
             previous_character = character;
         }
         json!({"data": data})
+    }
+
+    /// Builds the `textDocument/linkedEditingRange` result for a zero-based UTF-16
+    /// position.
+    ///
+    /// The identifier at the position resolves through its file module to a struct,
+    /// function or sprite declaration; the result carries the zero-based UTF-16 range of
+    /// every identifier token in the open document whose module lookup resolves to that
+    /// same declaration, plus the identifier `wordPattern`. Unknown URIs, non-identifier
+    /// positions, keywords, unresolved names and other definitions return `null`.
+    fn linked_editing_range(&mut self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return Value::Null;
+        };
+        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
+            return Value::Null;
+        };
+        let Some(offset) = byte_offset(&text, line, character) else {
+            return Value::Null;
+        };
+        let Some((start, end)) = identifier_span(&text, offset as usize) else {
+            return Value::Null;
+        };
+        let Some(name) = text.get(start..end) else {
+            return Value::Null;
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        let Some(cache) = self.analysis_cache(files) else {
+            return Value::Null;
+        };
+        let Some(file_index) = cache
+            .files
+            .iter()
+            .position(|file| same_path(&file.path, &path))
+        else {
+            return Value::Null;
+        };
+        let Some(module) = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file_index)
+        else {
+            return Value::Null;
+        };
+        let Some(target) = module.lookup(name) else {
+            return Value::Null;
+        };
+        if !matches!(target, Def::Struct(_) | Def::Fn(_) | Def::Sprite(_)) {
+            return Value::Null;
+        }
+        let mut ranges = Vec::new();
+        for token in lex(&text).tokens {
+            if token.kind != TokenKind::Ident {
+                continue;
+            }
+            let token_text = token.text(&text);
+            if token_text != name || module.lookup(token_text) != Some(target) {
+                continue;
+            }
+            ranges.push(json!({
+                "start": position(&text, token.span.start()),
+                "end": position(&text, token.span.end()),
+            }));
+        }
+        json!({
+            "ranges": ranges,
+            "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
+        })
     }
 
     /// Builds the `textDocument/selectionRange` result for the request positions.
@@ -1963,6 +2053,10 @@ mod tests {
         assert!(responses[0]["result"]["capabilities"]["signatureHelpProvider"].is_object());
         assert_eq!(
             responses[0]["result"]["capabilities"]["documentHighlightProvider"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["linkedEditingRangeProvider"],
             true
         );
         assert_eq!(
@@ -3491,6 +3585,98 @@ mod tests {
             ]
         );
         assert_eq!(response(3)["result"], json!({"data": []}));
+    }
+
+    #[test]
+    fn linked_editing_range_lists_same_file_resolved_occurrences() {
+        let uri = "file:///tmp/linked.hd";
+        let text = "module demo\n\
+                    fn local() -> f64 {\n\
+                    \x20   local() + 1\n\
+                    }\n\
+                    fn other() -> f64 {\n\
+                    \x20   missing\n\
+                    }\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/linkedEditingRange",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 1, "character": 4}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/linkedEditingRange",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 2, "character": 5}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/linkedEditingRange",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 1, "character": 0}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/linkedEditingRange",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 5, "character": 5}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/linkedEditingRange",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/linked-unknown.hd"},
+                    "position": {"line": 0, "character": 0}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        let expected = json!({
+            "ranges": [
+                {
+                    "start": {"line": 1, "character": 3},
+                    "end": {"line": 1, "character": 8},
+                },
+                {
+                    "start": {"line": 2, "character": 4},
+                    "end": {"line": 2, "character": 9},
+                },
+            ],
+            "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
+        });
+        assert_eq!(response(2)["result"], expected);
+        assert_eq!(response(3)["result"], expected);
+        assert!(response(4)["result"].is_null());
+        assert!(response(5)["result"].is_null());
+        assert!(response(6)["result"].is_null());
     }
 
     #[test]

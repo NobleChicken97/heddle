@@ -1,15 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `338fd30`, working tree clean, CI run
->   [49736728693](https://github.com/NobleChicken97/heddle/actions/runs/49736728693) green
->   (gate + build/determinism/real VM); 360 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/selectionRange` lexes the open document,
->   matches brace blocks with a stack and returns, per requested position, a
->   `SelectionRange` chain from the identifier covering it or the innermost brace block or
->   the whole-document range, climbing enclosing blocks to the whole-document range; an
->   unknown URI returns `[]`. Next slice adds `textDocument/linkedEditingRange`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   361 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/linkedEditingRange` resolves the identifier
+>   at the position through its file module to a struct, function or sprite declaration
+>   and returns every same-file identifier range resolving to it plus the identifier
+>   `wordPattern`, or `null` for keywords, unresolved names and unknown URIs. Next slice
+>   adds `textDocument/semanticTokens/range`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 360 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 361 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  35 lsp (33 unit plus the 2 stdio process tests).
+  36 lsp (34 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +251,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/linkedEditingRange`.** `heddle-lsp` advertises
+  `linkedEditingRangeProvider: true` and answers `textDocument/linkedEditingRange` by
+  resolving the identifier at the zero-based UTF-16 position through its file module to a
+  struct, function or sprite declaration, then returning `{"ranges": [...],
+  "wordPattern": "[A-Za-z_][A-Za-z0-9_]*"}` for every identifier token in the open
+  document whose module lookup resolves to the same declaration (declaration included);
+  unknown URIs, non-identifier positions, keywords, unresolved names and other definitions
+  return `null`. Server unit tests cover declaration and reference positions, a keyword,
+  an unresolved name and an unknown URI (361 tests).
 - **M8: LSP `textDocument/selectionRange`.** `heddle-lsp` advertises
   `selectionRangeProvider: true` and answers `textDocument/selectionRange` for the
   request's `positions` array by lexing the open document and matching brace tokens into
@@ -1207,17 +1214,16 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/linkedEditingRange`.** Advertise
-   `linkedEditingRangeProvider: true` and answer `textDocument/linkedEditingRange` for a
-   zero-based UTF-16 position by resolving the identifier at the cursor through its file
-   module to a struct, function or sprite declaration and returning
-   `{"ranges": [<zero-based UTF-16 range of every identifier token in the open document
-   whose module lookup resolves to the same declaration, declaration included>],
-   "wordPattern": "[A-Za-z_][A-Za-z0-9_]*"}`, or `null` for unknown URIs, non-identifier
-   positions, keywords, unresolved names and non-declaration definitions. Tests cover a
-   same-file declaration and reference, a keyword, an unresolved name and an unknown URI;
-   keep every existing test green and update "What just landed", README status, PLAN and
-   the test count.
+1. **M8: LSP `textDocument/semanticTokens/range`.** Set `range: true` in
+   `semanticTokensProvider` and answer `textDocument/semanticTokens/range` by lexing the
+   open document, classifying tokens exactly as `textDocument/semanticTokens/full` does,
+   keeping only tokens whose span lies inside the requested `range` (byte offsets derived
+   from its zero-based UTF-16 `start`/`end`), and returning `{"data": [...]}` with the same
+   five-integer delta encoding in token order; an unknown URI, an empty range or a request
+   without `range` returns `{"data": []}`. Tests cover a range containing a comment and a
+   keyword while excluding tokens outside it, an empty range and an unknown URI; keep
+   every existing test green and update "What just landed", README status, PLAN and the
+   test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1275,8 +1281,10 @@ it if asynchronous tests become supported.
   occurrences of the symbol at the cursor), `textDocument/foldingRange` (multi-line
   brace block fold ranges), `textDocument/prepareRename` (the identifier range and
   placeholder for a resolved declaration), `textDocument/semanticTokens/full` (the
-  delta-encoded UTF-16 token array against the advertised legend) and
-  `textDocument/selectionRange` (identifier/brace-block chains up to the document);
+  delta-encoded UTF-16 token array against the advertised legend),
+  `textDocument/selectionRange` (identifier/brace-block chains up to the document) and
+  `textDocument/linkedEditingRange` (same-file resolved identifier ranges plus word
+  pattern);
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close and rebuilt for a different root), and an
   edit re-parses only changed or new files from the path+text parse cache, but resolution

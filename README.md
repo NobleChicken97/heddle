@@ -153,7 +153,8 @@ and every build is byte-for-byte reproducible.
 > against the advertised legend (comments, keywords, strings, numbers, and identifiers
 > resolved to functions, types, classes or variables), and `textDocument/selectionRange`
 > climbs from the identifier or brace block at a position through enclosing blocks to the
-> whole document. The server
+> whole document, and `textDocument/linkedEditingRange` returns every same-file range that
+> resolves to the declaration under the cursor with an identifier word pattern. The server
 > caches the last workspace inputs
 > (root plus each analysed file's path and text) and their `Analysis`, reusing it when the
 > inputs are identical and invalidating on open, change and close; each file's parsed
