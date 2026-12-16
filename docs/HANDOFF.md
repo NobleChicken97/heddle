@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   341 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `c39ca6f`, working tree clean, CI run
+>   [49717502285](https://github.com/NobleChicken97/heddle/actions/runs/49717502285) green
+>   (gate + build/determinism/real VM); 341 tests. Quick check: `cargo test --workspace`; the
+>   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `heddle-lsp` advertises `documentSymbolProvider` and answers
 >   `textDocument/documentSymbol` from the workspace analysis with top-level structs,
 >   functions and sprites (name spans converted to zero-based UTF-16 ranges, source order),
