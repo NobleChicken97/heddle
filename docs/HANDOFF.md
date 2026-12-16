@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   372 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `d272e8b`, working tree clean, CI run
+>   [49779625504](https://github.com/NobleChicken97/heddle/actions/runs/49779625504) green
+>   (gate + build/determinism/real VM); 372 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** LSP `workspace/didChangeWorkspaceFolders` updates the
 >   tracked workspace root (removed root falls back to the first added folder or none;
 >   an added folder when no root is tracked becomes the root), clears the analysis cache
