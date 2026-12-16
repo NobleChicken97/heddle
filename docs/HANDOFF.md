@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   361 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `2b35ae9`, working tree clean, CI run
+>   [49737154641](https://github.com/NobleChicken97/heddle/actions/runs/49737154641) green
+>   (gate + build/determinism/real VM); 361 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/linkedEditingRange` resolves the identifier
 >   at the position through its file module to a struct, function or sprite declaration
 >   and returns every same-file identifier range resolving to it plus the identifier
