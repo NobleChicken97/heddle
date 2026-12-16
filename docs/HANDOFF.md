@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   349 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `b485cfa`, working tree clean, CI run
+>   [49725673460](https://github.com/NobleChicken97/heddle/actions/runs/49725673460) green
+>   (gate + build/determinism/real VM); 349 tests. Quick check: `cargo test --workspace`; the
+>   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `heddle-lsp` caches the last workspace inputs (root plus
 >   each analysed file's path and text) with their `Analysis` and reuses it when the
 >   inputs are identical, invalidating on `didOpen`/`didChange`/`didClose` and never
