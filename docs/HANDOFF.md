@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   350 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `1cfa0c3`, working tree clean, CI run
+>   [49726348798](https://github.com/NobleChicken97/heddle/actions/runs/49726348798) green
+>   (gate + build/determinism/real VM); 350 tests. Quick check: `cargo test --workspace`; the
+>   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/references` lists every workspace identifier
 >   token whose module lookup resolves to the same struct, function or sprite declaration
 >   as `Location`s (open-buffer URI when open, zero-based UTF-16 ranges), honoring
