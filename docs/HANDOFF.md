@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   360 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `338fd30`, working tree clean, CI run
+>   [49736728693](https://github.com/NobleChicken97/heddle/actions/runs/49736728693) green
+>   (gate + build/determinism/real VM); 360 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/selectionRange` lexes the open document,
 >   matches brace blocks with a stack and returns, per requested position, a
 >   `SelectionRange` chain from the identifier covering it or the innermost brace block or
