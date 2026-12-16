@@ -1,13 +1,11 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `3ba96c9`, working tree clean, CI run
->   [49786817850](https://github.com/NobleChicken97/heddle/actions/runs/49786817850) green
->   (gate + build/determinism/real VM); 379 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** local hover — `textDocument/hover` shows `let value: f64`
->   / `var ...` / `alpha: f64` for a local declaration or parameter before workspace
->   lookup. Next slice handles completion after an unknown `::` namespace.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   380 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** unknown namespace completion — a prefix after any `::`
+>   other than `intrinsic::` returns `[]`. Next slice handles documentHighlight for local
+>   declarations.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -73,9 +71,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 379 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 380 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  54 lsp (52 unit plus the 2 stdio processes).
+  55 lsp (53 unit plus the 2 stdio processes).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -251,6 +249,11 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP completion skips unknown namespaces.** When the identifier prefix is preceded
+  by a `::` that is not `intrinsic::`, `textDocument/completion` returns `[]` instead of
+  workspace declarations, builtins and keywords. A server unit test completes after
+  `demo::sq` and asserts empty while plain `sq` still returns workspace and builtin items
+  (380 tests).
 - **M8: LSP hover on local declarations.** `textDocument/hover` resolves a cursor on an
   enclosing function/handler parameter or `let`/`var` local declared before it to a
   markdown signature (`alpha: f64`, `let value: f64`, `var x: T`) before falling back to
@@ -1365,12 +1368,13 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP completion returns nothing after an unknown `::` namespace.** When the
-   identifier prefix is preceded by `::` and the namespace is not `intrinsic`, return
-   `[]` instead of workspace declarations, builtins and keywords; keep `intrinsic::`
-   behavior, comment/string suppression and unknown URI `[]` unchanged. Add a server
-   test completing after `demo::sq` (empty) while plain `sq` still returns items; update
-   "What just landed", README, PLAN and the test count.
+1. **M8: LSP documentHighlight resolves locals and parameters.** When the identifier at
+   the cursor matches a `let`/`var` local or parameter visible in the enclosing function
+   or handler, return every identifier token in that function with the same name (the
+   declaration and its references) as text-kind highlight ranges; keep workspace
+   declaration highlights, builtins/unresolved `[]` and unknown URI `[]` unchanged. Add
+   a server test whose cursor is on a local parameter and asserts the declaration and
+   reference ranges; update "What just landed", README, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1421,8 +1425,8 @@ it if asynchronous tests become supported.
   filtered declarations with signature detail, then matching builtins as `detail:
   "builtin"` deduplicated against workspace declarations, then matching keywords as
   `detail: "keyword"`, plus enclosing locals/parameters as `kind: 6` with type detail;
-  after `intrinsic::` only matching intrinsics as `detail: "intrinsic"`; nothing inside
-  comments or strings), `textDocument/formatting` (whole-document
+  after `intrinsic::` only matching intrinsics as `detail: "intrinsic"`; nothing after
+  an unknown `::` namespace or inside comments or strings), `textDocument/formatting` (whole-document
   canonical format edit), `textDocument/definition` (local and imported declarations),
   `textDocument/references` (module-resolved identifier locations honoring
   `includeDeclaration`), `textDocument/rename` (a `WorkspaceEdit` for those resolved

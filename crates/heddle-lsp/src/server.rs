@@ -2374,7 +2374,8 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// and sprites from the workspace analysis, case-insensitively, followed by matching
     /// language builtins and keywords not already supplied by a workspace declaration or
     /// earlier item. After an `intrinsic::` namespace only matching math intrinsics are
-    /// offered. A position inside a comment or string returns an empty array.
+    /// offered; after any other `::` namespace nothing is offered. A position inside a
+    /// comment or string returns an empty array.
     fn completions(&mut self, uri: &str, line: u64, character: u64) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
             return json!([]);
@@ -2407,6 +2408,9 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 })
                 .collect();
             return Value::Array(items);
+        }
+        if follows_unknown_namespace(&text, offset as usize, &prefix) {
+            return json!([]);
         }
         let mut items = Vec::new();
         let mut declared = BTreeSet::new();
@@ -3147,9 +3151,21 @@ fn in_comment_or_string(text: &str, offset: usize) -> bool {
 
 /// True when the identifier prefix ending at `offset` is preceded by `intrinsic::`.
 fn follows_intrinsic_namespace(text: &str, offset: usize, prefix: &str) -> bool {
+    text_before_prefix(text, offset, prefix).ends_with("intrinsic::")
+}
+
+/// True when the identifier prefix ending at `offset` is preceded by a `::` that is not
+/// the `intrinsic::` namespace.
+fn follows_unknown_namespace(text: &str, offset: usize, prefix: &str) -> bool {
+    let before = text_before_prefix(text, offset, prefix);
+    before.ends_with("::") && !before.ends_with("intrinsic::")
+}
+
+/// The source before the identifier prefix ending at `offset`.
+fn text_before_prefix<'a>(text: &'a str, offset: usize, prefix: &str) -> &'a str {
     let offset = offset.min(text.len());
     let start = offset.saturating_sub(prefix.len());
-    text[..start].ends_with("intrinsic::")
+    &text[..start]
 }
 
 /// The `[A-Za-z0-9_]` characters ending at `offset`, lowercased for filtering.
@@ -4633,6 +4649,58 @@ mod tests {
             by_id(4)["result"]["contents"]["value"],
             "```heddle\nalpha: f64\n```"
         );
+    }
+
+    #[test]
+    fn completions_skip_unknown_namespaces() {
+        let uri = "file:///tmp/namespace_completion.hd";
+        let text = "module demo\n\
+                    fn square(x: f64) -> f64 {\n    x\n}\n\
+                    fn use_demo() -> f64 {\n    demo::sq\n}\n";
+        let completion = |id: i64, uri: &str, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            completion(2, uri, 5, 12),
+            completion(3, uri, 1, 5),
+            completion(4, "file:///tmp/not-open.hd", 0, 0),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+        let labels = |response: &Value| -> Vec<String> {
+            response["result"]
+                .as_array()
+                .expect("completion array")
+                .iter()
+                .filter_map(|item| item["label"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        assert!(labels(&by_id(2)).is_empty());
+        assert_eq!(labels(&by_id(3)), vec!["square", "sqrt"]);
+        assert!(labels(&by_id(4)).is_empty());
     }
 
     #[test]

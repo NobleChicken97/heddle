@@ -139,7 +139,8 @@ and every build is byte-for-byte reproducible.
 > declarations and matching language builtins by the identifier prefix at the cursor
 > (builtins deduplicated against declarations), includes enclosing function locals and
 > parameters, appends matching language keywords, offers
-> math intrinsics after `intrinsic::` and returns nothing inside comments or strings,
+> math intrinsics after `intrinsic::`, returns nothing after an unknown `::` namespace
+> and inside comments or strings,
 > `textDocument/formatting` returns
 > one whole-document edit of canonical formatting when it changes the text, and
 > `textDocument/definition` jumps from an identifier to its struct, function or sprite
