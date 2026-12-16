@@ -3,8 +3,9 @@
 //! Minimal M8 stdio server: `Content-Length` framed JSON-RPC over stdio with the
 //! LSP lifecycle (`initialize`, `initialized`, `shutdown`, `exit`),
 //! `textDocument/publishDiagnostics` on `didOpen`/`didChange`,
-//! `textDocument/documentSymbol`, `workspace/symbol`, `textDocument/hover` and
-//! `textDocument/completion`, backed by `heddle-driver` analysis.
+//! `textDocument/documentSymbol`, `workspace/symbol`, `textDocument/hover`,
+//! `textDocument/completion` and `textDocument/formatting`, backed by
+//! `heddle-driver` analysis and formatting.
 
 pub mod server;
 pub mod transport;

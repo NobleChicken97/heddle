@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use heddle_driver::{
     Diagnostic, SourceFile, analyze_files, check_text, check_workspace_files_with, collect_sources,
+    formatted,
 };
 use heddle_hir::{Analysis, Def, Ty};
 use serde_json::{Value, json};
@@ -108,6 +109,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "workspaceSymbolProvider": true,
                         "hoverProvider": true,
                         "completionProvider": {},
+                        "documentFormattingProvider": true,
                     },
                     "serverInfo": {
                         "name": "heddle-lsp",
@@ -182,6 +184,13 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     }
                     _ => json!([]),
                 };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/formatting", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let result = uri.map_or_else(|| json!([]), |uri| self.formatting(uri));
                 self.send_result(id, result)?;
             }
             ("textDocument/hover", Some(id)) => {
@@ -375,6 +384,26 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 "end": position(text, symbol.end),
             },
         })
+    }
+
+    /// Builds the `textDocument/formatting` result: one whole-document edit when the
+    /// canonical formatter changes the text, otherwise no edits.
+    fn formatting(&self, uri: &str) -> Value {
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let formatted_text = formatted(text);
+        if formatted_text == *text {
+            return json!([]);
+        }
+        let end = position(text, u32::try_from(text.len()).unwrap_or(u32::MAX));
+        json!([{
+            "range": {
+                "start": {"line": 0, "character": 0},
+                "end": end,
+            },
+            "newText": formatted_text,
+        }])
     }
 
     /// Builds the `textDocument/completion` result for a zero-based UTF-16 position.
@@ -852,6 +881,10 @@ mod tests {
             true
         );
         assert!(responses[0]["result"]["capabilities"]["completionProvider"].is_object());
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["documentFormattingProvider"],
+            true
+        );
         assert_eq!(responses[1]["id"], 2);
         assert!(responses[1]["result"].is_null());
     }
@@ -1473,6 +1506,72 @@ mod tests {
         assert!(labels(&by_id(6)).is_empty());
         assert_eq!(labels(&by_id(7)), vec!["Vec2", "add", "Cat"]);
         assert!(labels(&by_id(8)).is_empty());
+    }
+
+    #[test]
+    fn formatting_edits_an_unformatted_document_and_skips_clean_ones() {
+        let dirty = "file:///tmp/dirty.hd";
+        let clean = "file:///tmp/clean.hd";
+        let unknown = "file:///tmp/not-open.hd";
+        let dirty_text = "module demo\nstruct Vec2 {\n  x: f64\n}\n";
+        let clean_text = "module demo\nfn f() {}\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": dirty, "text": dirty_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": clean, "text": clean_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/formatting",
+                "params": {"textDocument": {"uri": dirty}, "options": {"tabSize": 4, "insertSpaces": true}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/formatting",
+                "params": {"textDocument": {"uri": clean}, "options": {"tabSize": 4, "insertSpaces": true}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/formatting",
+                "params": {"textDocument": {"uri": unknown}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+
+        let edits = by_id(2);
+        let edits = edits["result"].as_array().expect("edit array");
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(
+            edits[0]["newText"],
+            "module demo\nstruct Vec2 {\n    x: f64\n}\n"
+        );
+        assert_eq!(
+            edits[0]["range"]["start"],
+            json!({"line": 0, "character": 0})
+        );
+        assert_eq!(edits[0]["range"]["end"], json!({"line": 4, "character": 0}));
+
+        assert_eq!(by_id(3)["result"], json!([]));
+        assert_eq!(by_id(4)["result"], json!([]));
     }
 
     #[test]
