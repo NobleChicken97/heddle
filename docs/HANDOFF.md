@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   374 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `10ac65c`, working tree clean, CI run
+>   [49783586264](https://github.com/NobleChicken97/heddle/actions/runs/49783586264) green
+>   (gate + build/determinism/real VM); 374 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** completion builtins — `textDocument/completion` now appends
 >   matching `heddle_hir::BUILTINS` names as function-kind items with `detail: "builtin"`,
 >   deduplicating any name already supplied by a workspace declaration. Next slice handles
