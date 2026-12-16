@@ -1,14 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `c3b3729`, working tree clean, CI run
->   [49776507945](https://github.com/NobleChicken97/heddle/actions/runs/49776507945) green
->   (gate + build/determinism/real VM); 368 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/inlayHint` returns `name:` parameter hints
->   (`kind: 2`, `paddingRight: true`) at the zero-based UTF-16 start of each call argument
->   mapped to a declared parameter when the callee resolves to a workspace function;
->   `inlayHintProvider: true` is advertised. Next slice handles LSP call hierarchy.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   369 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** LSP call hierarchy — `textDocument/prepareCallHierarchy`
+>   returns a workspace-function `CallHierarchyItem` (declaration range, name selection
+>   range, module+name `data`), and `callHierarchy/incomingCalls` / `outgoingCalls` list
+>   calling/called workspace functions with grouped call-site `fromRanges`;
+>   `callHierarchyProvider: true` is advertised. Next slice handles pull diagnostics.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -74,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 368 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 369 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  43 lsp (41 unit plus the 2 stdio process tests).
+  44 lsp (42 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -252,6 +251,21 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP call hierarchy.** `heddle-lsp` advertises `callHierarchyProvider: true` and
+  answers `textDocument/prepareCallHierarchy` by resolving the identifier at a position
+  through the file module to a workspace function, returning one `CallHierarchyItem`
+  with a whole-declaration `range`, the name `selectionRange` and `data` naming the
+  declaring module path key plus function name. `callHierarchy/incomingCalls` scans every
+  workspace file's call expressions whose callee resolves to the item's function and
+  returns one entry per calling workspace function with call-site name ranges grouped in
+  `fromRanges` (calls outside a workspace function are ignored), and
+  `callHierarchy/outgoingCalls` scans the item's function body for called workspace
+  functions with grouped ranges. Unresolved names, builtins, non-function positions and
+  unknown URIs yield `[]`. A server unit test opens two files and asserts the prepared
+  item (declaration and call-reference positions), the incoming caller with two grouped
+  ranges (the top-level handler call excluded), outgoing callees with grouped ranges, an
+  empty outgoing list, an imported callee's incoming call and the empty builtin,
+  unresolved and unknown-URI results (369 tests).
 - **M8: LSP `textDocument/inlayHint` for call parameter names.** `heddle-lsp` advertises
   `inlayHintProvider: true` and answers `textDocument/inlayHint` by parsing the open
   document and, for each `CallExpr` whose callee resolves through the file module to a
@@ -1276,19 +1290,16 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP call hierarchy.** Advertise `callHierarchyProvider: true` and answer
-   `textDocument/prepareCallHierarchy` by resolving the identifier at a position through
-   the file module to a workspace function and returning one `CallHierarchyItem`
-   (`name`, `kind: 12` function, declaration `uri`/`range`, `selectionRange` on the
-   name). Answer `callHierarchy/incomingCalls` and `callHierarchy/outgoingCalls` from
-   that item by scanning every workspace file's `CallExpr`s whose callee resolves through
-   the file module: incoming returns one item per calling workspace function with the
-   call-site ranges in `fromRanges` (grouped per caller); outgoing returns one item per
-   called workspace function with the call-site ranges in `fromRanges`. Unresolved names,
-   builtins, non-function positions and unknown URIs yield `[]`. Tests open two files
-   with a function called from another function and a top-level call, assert the
-   prepared item's name/range, the incoming caller and grouped ranges, the outgoing callee
-   and range, and the empty results for a builtin, unresolved call and unknown URI; update
+1. **M8: LSP pull diagnostics (`textDocument/diagnostic`).** Advertise
+   `diagnosticProvider: { interFileDependencies: true, workspaceDiagnostics: false }` and
+   answer `textDocument/diagnostic` for an open document by running the same
+   workspace-analysis diagnostic inputs the push path uses (open-buffer overlays win),
+   returning `{ kind: "full", items: [...] }` with `lsp_diagnostics`-shaped items
+   (severity, source, message, zero-based UTF-16 range) for that document's path, falling
+   back to `check_text` when the document is outside the workspace and returning
+   `{ kind: "full", items: [] }` for an unknown URI. Keep push diagnostics unchanged.
+   Tests open two files with a cross-file type error and assert the returned item's
+   message and exact range on each file plus the empty unknown-URI result; update
    capability assertions, "What just landed", README, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
@@ -1354,8 +1365,11 @@ it if asynchronous tests become supported.
   `textDocument/moniker` (module-path declaration monikers) and
   `textDocument/documentLink` (resolved `use` module paths to workspace module files);
   `textDocument/semanticTokens/full` and `semanticTokens/full/delta` share the
-  per-document token array and cached resultId, and `textDocument/inlayHint` labels
-  workspace-function call arguments with their declared parameter names;
+  per-document token array and cached resultId, `textDocument/inlayHint` labels
+  workspace-function call arguments with their declared parameter names, and call
+  hierarchy (`textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls` /
+  `outgoingCalls`) lists workspace-function callers and callees with grouped call-site
+  name ranges;
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close, on `workspace/didChangeWatchedFiles` and
   rebuilt for a different root), and an

@@ -8,7 +8,7 @@ use heddle_driver::{
     Diagnostic, ParseCache, SourceFile, check_text, collect_sources, diagnostics_from_analysis,
     formatted,
 };
-use heddle_hir::{Analysis, Def, FnDef, SpriteDef, StructDef, Ty};
+use heddle_hir::{Analysis, Def, FnDef, FnId, ModulePath, SpriteDef, StructDef, Ty};
 use heddle_syntax::{SyntaxKind, SyntaxNode, TokenKind, lex, parse};
 use serde_json::{Value, json};
 
@@ -225,6 +225,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "completionProvider": {},
                         "signatureHelpProvider": {},
                         "inlayHintProvider": true,
+                        "callHierarchyProvider": true,
                         "documentHighlightProvider": true,
                         "linkedEditingRangeProvider": true,
                         "monikerProvider": true,
@@ -565,6 +566,34 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 let result = uri.map_or_else(|| json!([]), |uri| self.inlay_hints(uri));
                 self.send_result(id, result)?;
             }
+            ("textDocument/prepareCallHierarchy", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let result = match (uri, line, character) {
+                    (Some(uri), Some(line), Some(character)) => {
+                        self.prepare_call_hierarchy(uri, line, character)
+                    }
+                    _ => json!([]),
+                };
+                self.send_result(id, result)?;
+            }
+            ("callHierarchy/incomingCalls", Some(id)) => {
+                let item = message.pointer("/params/item");
+                let result = item.map_or_else(|| json!([]), |item| self.incoming_calls(item));
+                self.send_result(id, result)?;
+            }
+            ("callHierarchy/outgoingCalls", Some(id)) => {
+                let item = message.pointer("/params/item");
+                let result = item.map_or_else(|| json!([]), |item| self.outgoing_calls(item));
+                self.send_result(id, result)?;
+            }
             ("textDocument/signatureHelp", Some(id)) => {
                 let uri = message
                     .pointer("/params/textDocument/uri")
@@ -898,6 +927,263 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 "end": position(&text, end),
             },
         })
+    }
+
+    /// Builds the `textDocument/prepareCallHierarchy` result for a zero-based UTF-16
+    /// position.
+    ///
+    /// The identifier at the position resolves through its file module to a workspace
+    /// function; the result is one `CallHierarchyItem` whose `range` spans the
+    /// declaration, whose `selectionRange` covers the function name and whose `data`
+    /// names the declaring module and function. Non-function positions, unresolved
+    /// names, builtins and unknown URIs yield `[]`.
+    fn prepare_call_hierarchy(&mut self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return json!([]);
+        };
+        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
+            return json!([]);
+        };
+        let Some(offset) = byte_offset(&text, line, character) else {
+            return json!([]);
+        };
+        let Some((start, end)) = identifier_span(&text, offset as usize) else {
+            return json!([]);
+        };
+        let Some(name) = text.get(start..end) else {
+            return json!([]);
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        let open_paths = self.open_paths();
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!([]);
+        };
+        let Some(file_index) = cache
+            .files
+            .iter()
+            .position(|file| same_path(&file.path, &path))
+        else {
+            return json!([]);
+        };
+        let Some(module) = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file_index)
+        else {
+            return json!([]);
+        };
+        let Some(Def::Fn(id)) = module.lookup(name) else {
+            return json!([]);
+        };
+        let roots: Vec<SyntaxNode> = cache
+            .files
+            .iter()
+            .map(|file| parse(&file.text).syntax())
+            .collect();
+        let Some(item) =
+            call_hierarchy_item(&cache.analysis, &cache.files, &roots, &open_paths, id)
+        else {
+            return json!([]);
+        };
+        json!([item])
+    }
+
+    /// Builds the `callHierarchy/incomingCalls` result for a `CallHierarchyItem`.
+    ///
+    /// Scans every workspace file for call expressions whose callee resolves through
+    /// that file's module to the item's function and returns one entry per calling
+    /// workspace function, with the call-site name ranges grouped under `fromRanges`.
+    /// Calls outside a workspace function are ignored; an unresolved item yields `[]`.
+    fn incoming_calls(&mut self, item: &Value) -> Value {
+        let Some((module_key, name)) = hierarchy_target(item) else {
+            return json!([]);
+        };
+        let files = self.workspace_sources();
+        if files.is_empty() {
+            return json!([]);
+        }
+        let open_paths = self.open_paths();
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!([]);
+        };
+        let Some(target) = hierarchy_fn_id(&cache.analysis, &module_key, &name) else {
+            return json!([]);
+        };
+        let roots: Vec<SyntaxNode> = cache
+            .files
+            .iter()
+            .map(|file| parse(&file.text).syntax())
+            .collect();
+        let mut callers: BTreeMap<FnId, Vec<(usize, u32, u32)>> = BTreeMap::new();
+        for (file_index, _) in cache.files.iter().enumerate() {
+            let Some(module) = cache
+                .analysis
+                .project
+                .modules
+                .iter()
+                .find(|module| module.file == file_index)
+            else {
+                continue;
+            };
+            for call in roots[file_index].descendants() {
+                if call.kind() != SyntaxKind::CallExpr {
+                    continue;
+                }
+                let Some(callee) = callee_name(&call) else {
+                    continue;
+                };
+                if module.lookup(&callee) != Some(Def::Fn(target)) {
+                    continue;
+                }
+                let Some(enclosing) = call
+                    .ancestors()
+                    .skip(1)
+                    .find(|node| node.kind() == SyntaxKind::FnDef)
+                else {
+                    continue;
+                };
+                let Some(caller) = fn_def_id(&cache.analysis, &module.path, &enclosing) else {
+                    continue;
+                };
+                let Some((start, end)) = call_site_range(&call) else {
+                    continue;
+                };
+                callers
+                    .entry(caller)
+                    .or_default()
+                    .push((file_index, start, end));
+            }
+        }
+        let mut results = Vec::new();
+        for (caller, mut sites) in callers {
+            let Some(from) =
+                call_hierarchy_item(&cache.analysis, &cache.files, &roots, &open_paths, caller)
+            else {
+                continue;
+            };
+            sites.sort_by_key(|(file_index, start, _)| (*file_index, *start));
+            let from_ranges: Vec<Value> = sites
+                .into_iter()
+                .filter_map(|(file_index, start, end)| {
+                    let file = cache.files.get(file_index)?;
+                    Some(json!({
+                        "start": position(&file.text, start),
+                        "end": position(&file.text, end),
+                    }))
+                })
+                .collect();
+            results.push(json!({"from": from, "fromRanges": from_ranges}));
+        }
+        Value::Array(results)
+    }
+
+    /// Builds the `callHierarchy/outgoingCalls` result for a `CallHierarchyItem`.
+    ///
+    /// Scans the item's function body for call expressions whose callee resolves
+    /// through the declaring file module to a workspace function and returns one entry
+    /// per called function, with the call-site name ranges grouped under `fromRanges`.
+    /// Unresolved calls and builtins are ignored; an unresolved item yields `[]`.
+    fn outgoing_calls(&mut self, item: &Value) -> Value {
+        let Some((module_key, name)) = hierarchy_target(item) else {
+            return json!([]);
+        };
+        let files = self.workspace_sources();
+        if files.is_empty() {
+            return json!([]);
+        }
+        let open_paths = self.open_paths();
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!([]);
+        };
+        let Some(target) = hierarchy_fn_id(&cache.analysis, &module_key, &name) else {
+            return json!([]);
+        };
+        let Some(target_def) = cache.analysis.project.fns.get(target.0 as usize) else {
+            return json!([]);
+        };
+        let target_start = target_def.span.start();
+        let target_end = target_def.span.end();
+        let Some(source_index) = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.path == target_def.module)
+            .map(|module| module.file)
+        else {
+            return json!([]);
+        };
+        let roots: Vec<SyntaxNode> = cache
+            .files
+            .iter()
+            .map(|file| parse(&file.text).syntax())
+            .collect();
+        let Some(source_module) = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == source_index)
+        else {
+            return json!([]);
+        };
+        let Some(source_file) = cache.files.get(source_index) else {
+            return json!([]);
+        };
+        let Some(fn_node) = fn_def_node(&roots[source_index], target_start, target_end) else {
+            return json!([]);
+        };
+        let mut callees: BTreeMap<FnId, Vec<(u32, u32)>> = BTreeMap::new();
+        for call in fn_node.descendants() {
+            if call.kind() != SyntaxKind::CallExpr {
+                continue;
+            }
+            let Some(callee) = callee_name(&call) else {
+                continue;
+            };
+            let Some(Def::Fn(callee_id)) = source_module.lookup(&callee) else {
+                continue;
+            };
+            let enclosed_by_target = call
+                .ancestors()
+                .skip(1)
+                .find(|node| node.kind() == SyntaxKind::FnDef)
+                .is_some_and(|enclosing| enclosing.text_range() == fn_node.text_range());
+            if !enclosed_by_target {
+                continue;
+            }
+            let Some((start, end)) = call_site_range(&call) else {
+                continue;
+            };
+            callees.entry(callee_id).or_default().push((start, end));
+        }
+        let mut results = Vec::new();
+        for (callee_id, mut sites) in callees {
+            let Some(to) = call_hierarchy_item(
+                &cache.analysis,
+                &cache.files,
+                &roots,
+                &open_paths,
+                callee_id,
+            ) else {
+                continue;
+            };
+            sites.sort_by_key(|(start, _)| *start);
+            let from_ranges: Vec<Value> = sites
+                .into_iter()
+                .map(|(start, end)| {
+                    json!({
+                        "start": position(&source_file.text, start),
+                        "end": position(&source_file.text, end),
+                    })
+                })
+                .collect();
+            results.push(json!({"to": to, "fromRanges": from_ranges}));
+        }
+        Value::Array(results)
     }
 
     /// Builds the `textDocument/inlayHint` result for an open document.
@@ -1991,6 +2277,14 @@ impl<R: BufRead, W: Write> Server<R, W> {
         Value::Array(result)
     }
 
+    /// The open documents as `(uri, path)` pairs, in URI order.
+    fn open_paths(&self) -> Vec<(String, PathBuf)> {
+        self.documents
+            .keys()
+            .map(|uri| (uri.clone(), uri_to_path(uri)))
+            .collect()
+    }
+
     /// Loads every file the analysis should see: the workspace tree when a root is
     /// known, otherwise the open documents.
     fn workspace_sources(&self) -> Vec<SourceFile> {
@@ -2252,6 +2546,143 @@ fn completion_kind(symbol_kind: u32) -> u32 {
         SYMBOL_KIND_FUNCTION => COMPLETION_KIND_FUNCTION,
         _ => COMPLETION_KIND_CLASS,
     }
+}
+
+/// The declaring module key and function name carried in a call hierarchy item's `data`.
+fn hierarchy_target(item: &Value) -> Option<(String, String)> {
+    Some((
+        item.pointer("/data/module")?.as_str()?.to_owned(),
+        item.pointer("/data/name")?.as_str()?.to_owned(),
+    ))
+}
+
+/// Resolves a hierarchy item's module path key and name to a workspace function id.
+fn hierarchy_fn_id(analysis: &Analysis, module_key: &str, name: &str) -> Option<FnId> {
+    let module = analysis
+        .project
+        .modules
+        .iter()
+        .find(|module| module.path.key() == module_key)?;
+    match module.lookup(name)? {
+        Def::Fn(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// Builds one `CallHierarchyItem` for a workspace function.
+///
+/// `range` spans the whole declaration, `selectionRange` covers the function name and
+/// `data` carries the declaring module path key plus the name so later hierarchy
+/// requests can resolve the item.
+fn call_hierarchy_item(
+    analysis: &Analysis,
+    files: &[SourceFile],
+    roots: &[SyntaxNode],
+    open_paths: &[(String, PathBuf)],
+    id: FnId,
+) -> Option<Value> {
+    let item = analysis.project.fns.get(id.0 as usize)?;
+    let declaring_index = analysis
+        .project
+        .modules
+        .iter()
+        .find(|module| module.path == item.module)
+        .map(|module| module.file)?;
+    let file = files.get(declaring_index)?;
+    let root = roots.get(declaring_index)?;
+    let uri = open_paths
+        .iter()
+        .find(|(_, path)| same_path(path, &file.path))
+        .map(|(uri, _)| uri.clone())
+        .unwrap_or_else(|| path_to_uri(&file.path));
+    let name_start = item.span.start();
+    let name_end = item.span.end();
+    let (range_start, range_end) = fn_def_node(root, name_start, name_end)
+        .and_then(|node| trimmed_token_range(&node))
+        .unwrap_or((name_start, name_end));
+    Some(json!({
+        "name": item.name,
+        "kind": SYMBOL_KIND_FUNCTION,
+        "uri": uri,
+        "range": {
+            "start": position(&file.text, range_start),
+            "end": position(&file.text, range_end),
+        },
+        "selectionRange": {
+            "start": position(&file.text, name_start),
+            "end": position(&file.text, name_end),
+        },
+        "data": {
+            "module": item.module.key(),
+            "name": item.name,
+        },
+    }))
+}
+
+/// Finds the `FnDef` node in `root` whose name token spans `start..end`.
+fn fn_def_node(root: &SyntaxNode, start: u32, end: u32) -> Option<SyntaxNode> {
+    root.descendants().find(|node| {
+        node.kind() == SyntaxKind::FnDef
+            && fn_name_span(node).is_some_and(|span| span == (start, end))
+    })
+}
+
+/// The byte range of a `FnDef` node's name token.
+fn fn_name_span(node: &SyntaxNode) -> Option<(u32, u32)> {
+    let token = node
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == SyntaxKind::Ident)?;
+    let range = token.text_range();
+    Some((range.start().into(), range.end().into()))
+}
+
+/// Resolves a `FnDef` syntax node to the workspace function it declares.
+fn fn_def_id(analysis: &Analysis, module: &ModulePath, node: &SyntaxNode) -> Option<FnId> {
+    let (start, end) = fn_name_span(node)?;
+    let index = analysis.project.fns.iter().position(|item| {
+        item.module == *module && item.span.start() == start && item.span.end() == end
+    })?;
+    u32::try_from(index).ok().map(FnId)
+}
+
+/// The byte range of the callee identifier naming a call.
+fn call_site_range(call: &SyntaxNode) -> Option<(u32, u32)> {
+    let callee = call.children().next()?;
+    if callee.kind() != SyntaxKind::PathExpr {
+        return None;
+    }
+    let token = callee
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == SyntaxKind::Ident)
+        .last()?;
+    let range = token.text_range();
+    Some((range.start().into(), range.end().into()))
+}
+
+/// The byte range from a syntax node's first to last non-trivia token.
+fn trimmed_token_range(node: &SyntaxNode) -> Option<(u32, u32)> {
+    let mut range: Option<(u32, u32)> = None;
+    for token in node
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| {
+            !matches!(
+                token.kind(),
+                SyntaxKind::Whitespace | SyntaxKind::LineComment | SyntaxKind::BlockComment
+            )
+        })
+    {
+        let token_range = token.text_range();
+        let start: u32 = token_range.start().into();
+        let end: u32 = token_range.end().into();
+        range = Some(match range {
+            None => (start, end),
+            Some((first, _)) => (first, end),
+        });
+    }
+    range
 }
 
 /// The identifier naming a call's callee: the last `Ident` token of a leading
@@ -2582,6 +3013,10 @@ mod tests {
         assert!(responses[0]["result"]["capabilities"]["signatureHelpProvider"].is_object());
         assert_eq!(
             responses[0]["result"]["capabilities"]["inlayHintProvider"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["callHierarchyProvider"],
             true
         );
         assert_eq!(
@@ -5149,6 +5584,215 @@ mod tests {
             ])
         );
         assert_eq!(response(3)["result"], json!([]));
+    }
+
+    #[test]
+    fn call_hierarchy_prepares_functions_and_lists_incoming_outgoing_calls() {
+        let a_uri = "file:///tmp/call-a.hd";
+        let b_uri = "file:///tmp/call-b.hd";
+        let a_text = "module a\nuse b.{scale}\nfn helper(x: f64) -> f64 {\n    x + 1\n}\nfn caller(n: f64) -> f64 {\n    helper(n) + helper(n + 1) + scale(n)\n}\nsprite Cat {\n    when flag {\n        say(helper(1))\n        say(missing(2))\n    }\n}\n";
+        let b_text = "module b\nfn scale(x: f64) -> f64 {\n    x * 2\n}\n";
+        let helper_item = json!({
+            "name": "helper",
+            "kind": 12,
+            "uri": a_uri,
+            "range": {
+                "start": {"line": 2, "character": 0},
+                "end": {"line": 4, "character": 1}
+            },
+            "selectionRange": {
+                "start": {"line": 2, "character": 3},
+                "end": {"line": 2, "character": 9}
+            },
+            "data": {"module": "a", "name": "helper"}
+        });
+        let caller_item = json!({
+            "name": "caller",
+            "kind": 12,
+            "uri": a_uri,
+            "range": {
+                "start": {"line": 5, "character": 0},
+                "end": {"line": 7, "character": 1}
+            },
+            "selectionRange": {
+                "start": {"line": 5, "character": 3},
+                "end": {"line": 5, "character": 9}
+            },
+            "data": {"module": "a", "name": "caller"}
+        });
+        let scale_item = json!({
+            "name": "scale",
+            "kind": 12,
+            "uri": b_uri,
+            "range": {
+                "start": {"line": 1, "character": 0},
+                "end": {"line": 3, "character": 1}
+            },
+            "selectionRange": {
+                "start": {"line": 1, "character": 3},
+                "end": {"line": 1, "character": 8}
+            },
+            "data": {"module": "b", "name": "scale"}
+        });
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": b_uri, "text": b_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/prepareCallHierarchy",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 2, "character": 4}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/prepareCallHierarchy",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 6, "character": 4}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/prepareCallHierarchy",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 10, "character": 9}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/prepareCallHierarchy",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 11, "character": 14}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/prepareCallHierarchy",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/call-unknown.hd"},
+                    "position": {"line": 0, "character": 0}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "callHierarchy/incomingCalls",
+                "params": {"item": helper_item.clone()}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "callHierarchy/outgoingCalls",
+                "params": {"item": caller_item.clone()}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "callHierarchy/outgoingCalls",
+                "params": {"item": helper_item.clone()}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "callHierarchy/incomingCalls",
+                "params": {"item": scale_item.clone()}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "callHierarchy/incomingCalls",
+                "params": {"item": {"data": {"module": "a", "name": "missing"}}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 12, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(response(2)["result"], json!([helper_item.clone()]));
+        assert_eq!(response(3)["result"], json!([helper_item.clone()]));
+        assert_eq!(response(4)["result"], json!([]));
+        assert_eq!(response(5)["result"], json!([]));
+        assert_eq!(response(6)["result"], json!([]));
+        assert_eq!(
+            response(7)["result"],
+            json!([{
+                "from": caller_item.clone(),
+                "fromRanges": [
+                    {
+                        "start": {"line": 6, "character": 4},
+                        "end": {"line": 6, "character": 10}
+                    },
+                    {
+                        "start": {"line": 6, "character": 16},
+                        "end": {"line": 6, "character": 22}
+                    }
+                ]
+            }])
+        );
+        assert_eq!(
+            response(8)["result"],
+            json!([
+                {
+                    "to": helper_item.clone(),
+                    "fromRanges": [
+                        {
+                            "start": {"line": 6, "character": 4},
+                            "end": {"line": 6, "character": 10}
+                        },
+                        {
+                            "start": {"line": 6, "character": 16},
+                            "end": {"line": 6, "character": 22}
+                        }
+                    ]
+                },
+                {
+                    "to": scale_item.clone(),
+                    "fromRanges": [
+                        {
+                            "start": {"line": 6, "character": 32},
+                            "end": {"line": 6, "character": 37}
+                        }
+                    ]
+                }
+            ])
+        );
+        assert_eq!(response(9)["result"], json!([]));
+        assert_eq!(
+            response(10)["result"],
+            json!([{
+                "from": caller_item.clone(),
+                "fromRanges": [
+                    {
+                        "start": {"line": 6, "character": 32},
+                        "end": {"line": 6, "character": 37}
+                    }
+                ]
+            }])
+        );
+        assert_eq!(response(11)["result"], json!([]));
     }
 
     #[test]

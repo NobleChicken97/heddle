@@ -161,7 +161,10 @@ and every build is byte-for-byte reproducible.
 > `textDocument/inlayHint` labels each call argument that maps to a workspace function's
 > declared parameter with a `name:` hint (`kind: 2`, `paddingRight: true`) at the
 > argument expression's zero-based UTF-16 start, returning hints only where the callee
-> resolves to a workspace function, and
+> resolves to a workspace function, `textDocument/prepareCallHierarchy` returns a
+> workspace function's `CallHierarchyItem` (declaration range, name selection range) and
+> `callHierarchy/incomingCalls` / `callHierarchy/outgoingCalls` list calling and called
+> workspace functions with grouped call-site name ranges, and
 > `textDocument/selectionRange`
 > climbs from the identifier or brace block at a position through enclosing blocks to the
 > whole document, and `textDocument/linkedEditingRange` returns every same-file range that
