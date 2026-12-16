@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   346 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `f176ae9`, working tree clean, CI run
+>   [49719931633](https://github.com/NobleChicken97/heddle/actions/runs/49719931633) green
+>   (gate + build/determinism/real VM); 346 tests. Quick check: `cargo test --workspace`; the
+>   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `heddle-lsp` advertises `documentFormattingProvider` and
 >   answers `textDocument/formatting` with a single whole-document edit of
 >   `heddle-driver::formatted` text over the full UTF-16 range (or `[]` when unchanged or
