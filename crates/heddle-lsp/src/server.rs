@@ -110,6 +110,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "hoverProvider": true,
                         "completionProvider": {},
                         "documentFormattingProvider": true,
+                        "definitionProvider": true,
                     },
                     "serverInfo": {
                         "name": "heddle-lsp",
@@ -183,6 +184,24 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         self.completions(uri, line, character)
                     }
                     _ => json!([]),
+                };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/definition", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let result = match (uri, line, character) {
+                    (Some(uri), Some(line), Some(character)) => {
+                        self.definition(uri, line, character)
+                    }
+                    _ => Value::Null,
                 };
                 self.send_result(id, result)?;
             }
@@ -382,6 +401,89 @@ impl<R: BufRead, W: Write> Server<R, W> {
             "range": {
                 "start": position(text, symbol.start),
                 "end": position(text, symbol.end),
+            },
+        })
+    }
+
+    /// Builds the `textDocument/definition` result for a zero-based UTF-16 position.
+    ///
+    /// The identifier at the position is resolved through the file's module, including
+    /// resolved imports, and its struct, function or sprite declaration becomes a
+    /// `Location` in the declaring file.
+    fn definition(&self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri) else {
+            return Value::Null;
+        };
+        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
+            return Value::Null;
+        };
+        let Some(offset) = byte_offset(text, line, character) else {
+            return Value::Null;
+        };
+        let Some(name) = identifier_at(text, offset as usize) else {
+            return Value::Null;
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, text);
+        let analysis = analyze_files(&files);
+        let Some(file_index) = files.iter().position(|file| same_path(&file.path, &path)) else {
+            return Value::Null;
+        };
+        let Some(module) = analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file_index)
+        else {
+            return Value::Null;
+        };
+        let Some(definition) = module.lookup(&name) else {
+            return Value::Null;
+        };
+        let (declaring_module, span) = match definition {
+            Def::Struct(id) => {
+                let Some(item) = analysis.project.structs.get(id.0 as usize) else {
+                    return Value::Null;
+                };
+                (&item.module, item.span)
+            }
+            Def::Fn(id) => {
+                let Some(item) = analysis.project.fns.get(id.0 as usize) else {
+                    return Value::Null;
+                };
+                (&item.module, item.span)
+            }
+            Def::Sprite(id) => {
+                let Some(item) = analysis.project.sprites.get(id.0 as usize) else {
+                    return Value::Null;
+                };
+                (&item.module, item.span)
+            }
+            _ => return Value::Null,
+        };
+        let Some(declaring_index) = analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.path == *declaring_module)
+            .map(|module| module.file)
+        else {
+            return Value::Null;
+        };
+        let Some(declaring_file) = files.get(declaring_index) else {
+            return Value::Null;
+        };
+        let declaring_uri = self
+            .documents
+            .keys()
+            .find(|doc_uri| same_path(&uri_to_path(doc_uri), &declaring_file.path))
+            .cloned()
+            .unwrap_or_else(|| path_to_uri(&declaring_file.path));
+        json!({
+            "uri": declaring_uri,
+            "range": {
+                "start": position(&declaring_file.text, span.start()),
+                "end": position(&declaring_file.text, span.end()),
             },
         })
     }
@@ -715,6 +817,27 @@ fn identifier_prefix(text: &str, offset: usize) -> String {
     before[start..].to_ascii_lowercase()
 }
 
+/// The `[A-Za-z0-9_]` identifier containing `offset`, or ending just before it.
+fn identifier_at(text: &str, offset: usize) -> Option<String> {
+    fn is_ident(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+    let bytes = text.as_bytes();
+    let offset = offset.min(bytes.len());
+    let mut start = offset;
+    while start > 0 && is_ident(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = offset;
+    while end < bytes.len() && is_ident(bytes[end]) {
+        end += 1;
+    }
+    if start == end {
+        return None;
+    }
+    text.get(start..end).map(str::to_owned)
+}
+
 /// Converts a zero-based UTF-16 LSP position to a byte offset in `text`.
 fn byte_offset(text: &str, line: usize, character: usize) -> Option<u32> {
     let mut line_start = 0usize;
@@ -883,6 +1006,10 @@ mod tests {
         assert!(responses[0]["result"]["capabilities"]["completionProvider"].is_object());
         assert_eq!(
             responses[0]["result"]["capabilities"]["documentFormattingProvider"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["definitionProvider"],
             true
         );
         assert_eq!(responses[1]["id"], 2);
@@ -1575,6 +1702,112 @@ mod tests {
     }
 
     #[test]
+    fn definition_resolves_same_file_and_imported_declarations() {
+        let dir =
+            std::env::temp_dir().join(format!("heddle-lsp-definition-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let a_text =
+            "module alpha\nstruct Vec2 {\n    x: f64\n}\nfn helper() -> f64 {\n    1.0\n}\n";
+        let b_text = "module beta\nuse alpha.{Vec2, helper}\nsprite Cat {\n    when flag {\n        let v: Vec2 = .{ x: helper() }\n    }\n}\n";
+        std::fs::write(dir.join("a.hd"), a_text).expect("write");
+        std::fs::write(dir.join("b.hd"), b_text).expect("write");
+        let root_uri = path_to_uri(&dir);
+        let a_uri = path_to_uri(&dir.join("a.hd"));
+        let b_uri = path_to_uri(&dir.join("b.hd"));
+        let definition = |id: i64, uri: &str, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": root_uri}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": b_uri, "text": b_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            definition(2, &b_uri, 4, 16),
+            definition(3, &b_uri, 4, 29),
+            definition(4, &a_uri, 1, 8),
+            definition(5, &b_uri, 4, 9),
+            definition(6, &b_uri, 3, 0),
+            definition(7, "file:///tmp/not-open.hd", 0, 0),
+            definition(8, &b_uri, 2, 8),
+            json!({"jsonrpc": "2.0", "id": 9, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+
+        let struct_reference = by_id(2);
+        assert_eq!(struct_reference["result"]["uri"], a_uri);
+        assert_eq!(
+            struct_reference["result"]["range"]["start"],
+            json!({"line": 1, "character": 7})
+        );
+        assert_eq!(
+            struct_reference["result"]["range"]["end"],
+            json!({"line": 1, "character": 11})
+        );
+
+        let function_reference = by_id(3);
+        assert_eq!(function_reference["result"]["uri"], a_uri);
+        assert_eq!(
+            function_reference["result"]["range"]["start"],
+            json!({"line": 4, "character": 3})
+        );
+        assert_eq!(
+            function_reference["result"]["range"]["end"],
+            json!({"line": 4, "character": 9})
+        );
+
+        let declaration = by_id(4);
+        assert_eq!(declaration["result"]["uri"], a_uri);
+        assert_eq!(
+            declaration["result"]["range"]["start"],
+            json!({"line": 1, "character": 7})
+        );
+
+        let sprite_declaration = by_id(8);
+        assert_eq!(sprite_declaration["result"]["uri"], b_uri);
+        assert_eq!(
+            sprite_declaration["result"]["range"]["start"],
+            json!({"line": 2, "character": 7})
+        );
+        assert_eq!(
+            sprite_declaration["result"]["range"]["end"],
+            json!({"line": 2, "character": 10})
+        );
+
+        assert!(by_id(5)["result"].is_null());
+        assert!(by_id(6)["result"].is_null());
+        assert!(by_id(7)["result"].is_null());
+    }
+
+    #[test]
     fn document_symbols_empty_for_unknown_uri_and_symbolless_document() {
         let uri = "file:///tmp/empty.hd";
         let unknown = "file:///tmp/not-open.hd";
@@ -1618,7 +1851,7 @@ mod tests {
         let (_, responses) = run_until_exit(&[json!({
             "jsonrpc": "2.0",
             "id": 7,
-            "method": "textDocument/definition"
+            "method": "textDocument/rename"
         })]);
         assert_eq!(responses[0]["error"]["code"], -32601);
     }
