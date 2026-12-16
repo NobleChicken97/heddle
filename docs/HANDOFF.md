@@ -1,14 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `bfa55fa`, working tree clean, CI run
->   [49732314032](https://github.com/NobleChicken97/heddle/actions/runs/49732314032) green
->   (gate + build/determinism/real VM); 357 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/foldingRange` lexes the open document,
->   matches `{`/`}` tokens with a stack and returns one range per multi-line block sorted
->   by `startLine`, omitting one-line blocks and unclosed braces. Next slice adds
->   `textDocument/prepareRename`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   358 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/prepareRename` resolves the identifier at the
+>   cursor through its file module to a struct, function or sprite declaration and returns
+>   its UTF-16 range plus placeholder, or `null` for keywords, unresolved names and
+>   unknown URIs; `renameProvider` advertises `prepareProvider: true`. Next slice adds
+>   `textDocument/semanticTokens/full`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -74,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 357 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 358 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  32 lsp (30 unit plus the 2 stdio process tests).
+  33 lsp (31 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -252,6 +251,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/prepareRename`.** `heddle-lsp` advertises `renameProvider:
+  {prepareProvider: true}` and answers `textDocument/prepareRename` by resolving the
+  identifier at the zero-based UTF-16 position through its file module's lookup: a struct,
+  function or sprite declaration returns `{"range": <zero-based UTF-16 identifier range>,
+  "placeholder": <name>}`, while unknown URIs, non-identifier positions, keywords,
+  unresolved names and other definitions return `null`. Server unit tests cover a
+  declaration, a resolved imported reference, a keyword, an unresolved name and an
+  unknown URI (358 tests).
 - **M8: LSP `textDocument/foldingRange`.** `heddle-lsp` advertises
   `foldingRangeProvider: true` and answers `textDocument/foldingRange` by lexing the open
   document with `heddle-syntax`, matching `LBrace`/`RBrace` tokens into a stack and emitting
@@ -1178,15 +1185,19 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/prepareRename`.** Advertise `renameProvider` with
-   `prepareProvider: true` and answer `textDocument/prepareRename` by resolving the
-   identifier at the zero-based UTF-16 position through its file module's lookup: when it
-   resolves to a struct, function or sprite declaration return
-   `{"range": <zero-based UTF-16 identifier range>, "placeholder": <the name>}`, otherwise
-   `null` for unknown URIs, non-identifier positions, keywords, unresolved names and
-   non-declaration definitions. Tests cover a declaration, a resolved reference, a
-   keyword, an unresolved name and an unknown URI; keep every existing test green and
-   update "What just landed", README status, PLAN and the test count.
+1. **M8: LSP `textDocument/semanticTokens/full`.** Advertise `semanticTokensProvider`
+   with a legend (token types `comment`, `keyword`, `string`, `number`, `function`, `type`,
+   `class`, `variable`; empty modifiers) and `full: true`, and answer
+   `textDocument/semanticTokens/full` for an open document by lexing it with
+   `heddle-syntax`, classifying each non-trivia token (comments as `comment`, keywords as
+   `keyword`, string tokens as `string`, number tokens as `number`, and identifiers as
+   `function`/`type`/`class` when module lookup resolves to a function/struct/sprite or
+   `variable` otherwise), and returning `{"data": [...]}` of five integers per token
+   (delta line, delta start character in UTF-16, UTF-16 length, token type index, 0
+   modifiers) in token order; an unknown URI returns `{"data": []}`. Tests cover a
+   document with a keyword, a comment, a function name, a string and a number plus an
+   unknown URI; keep every existing test green and update "What just landed", README
+   status, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1241,8 +1252,9 @@ it if asynchronous tests become supported.
   occurrences with a validated identifier), `textDocument/signatureHelp` (the called
   function's signature, parameters and active parameter index when the cursor is inside a
   call's argument list), `textDocument/documentHighlight` (same-file resolved
-  occurrences of the symbol at the cursor) and `textDocument/foldingRange` (multi-line
-  brace block fold ranges);
+  occurrences of the symbol at the cursor), `textDocument/foldingRange` (multi-line
+  brace block fold ranges) and `textDocument/prepareRename` (the identifier range and
+  placeholder for a resolved declaration);
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close and rebuilt for a different root), and an
   edit re-parses only changed or new files from the path+text parse cache, but resolution

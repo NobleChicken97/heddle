@@ -143,7 +143,8 @@ and every build is byte-for-byte reproducible.
 > workspace identifier token that resolves to the same struct, function or sprite
 > declaration, honoring `context.includeDeclaration`, and `textDocument/rename` returns
 > a `WorkspaceEdit` replacing resolved references and the declaration with a valid
-> identifier, `textDocument/signatureHelp` returns a called function's signature,
+> identifier, `textDocument/prepareRename` reports the identifier range and placeholder
+> for a resolved declaration at the cursor, `textDocument/signatureHelp` returns a called function's signature,
 > its parameters and the active parameter index when the cursor is inside its argument
 > list, `textDocument/documentHighlight` marks every identifier in the open document
 > that resolves to the same struct, function or sprite declaration, and

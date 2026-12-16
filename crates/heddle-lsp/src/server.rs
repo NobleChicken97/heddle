@@ -164,7 +164,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "documentFormattingProvider": true,
                         "definitionProvider": true,
                         "referencesProvider": true,
-                        "renameProvider": true,
+                        "renameProvider": { "prepareProvider": true },
                     },
                     "serverInfo": {
                         "name": "heddle-lsp",
@@ -287,6 +287,24 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         self.references(uri, line, character, include_declaration)
                     }
                     _ => json!([]),
+                };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/prepareRename", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let result = match (uri, line, character) {
+                    (Some(uri), Some(line), Some(character)) => {
+                        self.prepare_rename(uri, line, character)
+                    }
+                    _ => Value::Null,
                 };
                 self.send_result(id, result)?;
             }
@@ -990,6 +1008,68 @@ impl<R: BufRead, W: Write> Server<R, W> {
         Value::Array(highlights)
     }
 
+    /// Builds the `textDocument/prepareRename` result for a zero-based UTF-16 position.
+    ///
+    /// The identifier at the position resolves through its file module to a struct,
+    /// function or sprite declaration; that identifier becomes `range` plus `placeholder`.
+    /// Unknown URIs, non-identifier positions, keywords, unresolved names and other
+    /// definitions return `null`.
+    fn prepare_rename(&mut self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return Value::Null;
+        };
+        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
+            return Value::Null;
+        };
+        let Some(offset) = byte_offset(&text, line, character) else {
+            return Value::Null;
+        };
+        let Some((start, end)) = identifier_span(&text, offset as usize) else {
+            return Value::Null;
+        };
+        let Some(name) = text.get(start..end) else {
+            return Value::Null;
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        let Some(cache) = self.analysis_cache(files) else {
+            return Value::Null;
+        };
+        let Some(file_index) = cache
+            .files
+            .iter()
+            .position(|file| same_path(&file.path, &path))
+        else {
+            return Value::Null;
+        };
+        let Some(module) = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file_index)
+        else {
+            return Value::Null;
+        };
+        let Some(target) = module.lookup(name) else {
+            return Value::Null;
+        };
+        if !matches!(target, Def::Struct(_) | Def::Fn(_) | Def::Sprite(_)) {
+            return Value::Null;
+        }
+        let (start, end) = (
+            u32::try_from(start).unwrap_or(u32::MAX),
+            u32::try_from(end).unwrap_or(u32::MAX),
+        );
+        json!({
+            "range": {
+                "start": position(&text, start),
+                "end": position(&text, end),
+            },
+            "placeholder": name,
+        })
+    }
+
     /// Builds the `textDocument/rename` result as a `WorkspaceEdit` replacing every
     /// resolved reference and the declaration with `new_name`, or `null` when the name
     /// is not an identifier or the cursor does not resolve to a supported declaration.
@@ -1676,7 +1756,7 @@ mod tests {
             true
         );
         assert_eq!(
-            responses[0]["result"]["capabilities"]["renameProvider"],
+            responses[0]["result"]["capabilities"]["renameProvider"]["prepareProvider"],
             true
         );
         assert_eq!(responses[1]["id"], 2);
@@ -2984,6 +3064,104 @@ mod tests {
         assert!(response(4).is_null(), "invalid identifier should be null");
         assert!(response(5).is_null(), "keyword should be null");
         assert!(response(6).is_null(), "unresolved name should be null");
+    }
+
+    #[test]
+    fn prepare_rename_returns_identifier_range_for_resolved_symbols() {
+        let a_uri = "file:///tmp/prepare-a.hd";
+        let b_uri = "file:///tmp/prepare-b.hd";
+        let a_text = "module a\nuse b.{helper}\nfn local() -> f64 {\n  helper() + 1\n}\nfn other() -> f64 {\n  missing\n}\n";
+        let b_text = "module b\nfn helper() -> f64 {\n  42\n}\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": b_uri, "text": b_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 2, "character": 4}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 3, "character": 3}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 2, "character": 1}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 6, "character": 3}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/prepare-unknown.hd"},
+                    "position": {"line": 0, "character": 0}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!({
+                "range": {
+                    "start": {"line": 2, "character": 3},
+                    "end": {"line": 2, "character": 8},
+                },
+                "placeholder": "local",
+            })
+        );
+        assert_eq!(
+            response(3)["result"],
+            json!({
+                "range": {
+                    "start": {"line": 3, "character": 2},
+                    "end": {"line": 3, "character": 8},
+                },
+                "placeholder": "helper",
+            })
+        );
+        assert!(response(4)["result"].is_null());
+        assert!(response(5)["result"].is_null());
+        assert!(response(6)["result"].is_null());
     }
 
     #[test]
