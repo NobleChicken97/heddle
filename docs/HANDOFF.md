@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   373 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `1b359cd`, working tree clean, CI run
+>   [49780424802](https://github.com/NobleChicken97/heddle/actions/runs/49780424802) green
+>   (gate + build/determinism/real VM); 373 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** pull-diagnostic result caching — `textDocument/diagnostic`
 >   reports carry a deterministic content-derived `resultId`, return
 >   `{ kind: "unchanged", resultId }` for a matching `previousResultId` and a fresh full
