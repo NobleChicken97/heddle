@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   370 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `3ed546d`, working tree clean, CI run
+>   [49778338390](https://github.com/NobleChicken97/heddle/actions/runs/49778338390) green
+>   (gate + build/determinism/real VM); 370 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** LSP pull diagnostics — `diagnosticProvider`
 >   (`interFileDependencies: true`, `workspaceDiagnostics: false`) and
 >   `textDocument/diagnostic` return `{ kind: "full", items }` for an open document from
