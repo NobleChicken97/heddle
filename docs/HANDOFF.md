@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   357 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `bfa55fa`, working tree clean, CI run
+>   [49732314032](https://github.com/NobleChicken97/heddle/actions/runs/49732314032) green
+>   (gate + build/determinism/real VM); 357 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/foldingRange` lexes the open document,
 >   matches `{`/`}` tokens with a stack and returns one range per multi-line block sorted
 >   by `startLine`, omitting one-line blocks and unclosed braces. Next slice adds
