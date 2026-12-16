@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   348 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `16add8e`, working tree clean, CI run
+>   [49721267951](https://github.com/NobleChicken97/heddle/actions/runs/49721267951) green
+>   (gate + build/determinism/real VM); 348 tests. Quick check: `cargo test --workspace`; the
+>   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/hover` now resolves the identifier at the
 >   position through the file's module lookup (local declarations and resolved imports),
 >   so references and imported names show the same markdown signature as declarations,
