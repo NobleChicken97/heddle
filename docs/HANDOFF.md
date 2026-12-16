@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   369 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `67d7bfa`, working tree clean, CI run
+>   [49777571364](https://github.com/NobleChicken97/heddle/actions/runs/49777571364) green
+>   (gate + build/determinism/real VM); 369 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** LSP call hierarchy — `textDocument/prepareCallHierarchy`
 >   returns a workspace-function `CallHierarchyItem` (declaration range, name selection
 >   range, module+name `data`), and `callHierarchy/incomingCalls` / `outgoingCalls` list
