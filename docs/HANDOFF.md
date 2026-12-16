@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   358 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `bdfba73`, working tree clean, CI run
+>   [49732669259](https://github.com/NobleChicken97/heddle/actions/runs/49732669259) green
+>   (gate + build/determinism/real VM); 358 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/prepareRename` resolves the identifier at the
 >   cursor through its file module to a struct, function or sprite declaration and returns
 >   its UTF-16 range plus placeholder, or `null` for keywords, unresolved names and
