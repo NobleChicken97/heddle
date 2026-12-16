@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   364 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `8a98e5c`, working tree clean, CI run
+>   [49738661420](https://github.com/NobleChicken97/heddle/actions/runs/49738661420) green
+>   (gate + build/determinism/real VM); 364 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/foldingRange` also folds runs of at least two
 >   consecutive line-leading `//` comments on adjacent lines with `kind: comment`, leaving
 >   the brace-block ranges unchanged. Next slice handles `workspace/didChangeWatchedFiles`.
