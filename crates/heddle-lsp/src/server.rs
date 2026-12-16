@@ -41,6 +41,8 @@ const COMPLETION_KIND_FUNCTION: u32 = 3;
 const COMPLETION_KIND_CLASS: u32 = 7;
 /// LSP `CompletionItemKind` for a struct declaration.
 const COMPLETION_KIND_STRUCT: u32 = 22;
+/// LSP `CompletionItemKind` for a variable or local declaration.
+const COMPLETION_KIND_VARIABLE: u32 = 6;
 
 /// The last full token array for one open document.
 #[derive(Clone)]
@@ -2430,6 +2432,17 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 }
             }
         }
+        for (name, detail) in local_declarations(&text, offset) {
+            let lower = name.to_lowercase();
+            if lower.starts_with(&prefix) && !declared.contains(&lower) {
+                declared.insert(lower);
+                items.push(json!({
+                    "label": name,
+                    "kind": COMPLETION_KIND_VARIABLE,
+                    "detail": detail,
+                }));
+            }
+        }
         for builtin in BUILTINS {
             let name = builtin.to_lowercase();
             if name.starts_with(&prefix) && !declared.contains(&name) {
@@ -2995,6 +3008,75 @@ fn call_context(text: &str, offset: usize) -> Option<(String, usize)> {
         return None;
     }
     Some((name, commas))
+}
+
+/// Local parameter and `let`/`var` declarations visible before `offset` in the
+/// enclosing function or handler, in source order as `(name, type)`.
+fn local_declarations(text: &str, offset: u32) -> Vec<(String, String)> {
+    let root = parse(text).syntax().clone();
+    let Some(enclosing) = root
+        .descendants()
+        .filter(|node| {
+            matches!(node.kind(), SyntaxKind::FnDef | SyntaxKind::HandlerDef)
+                && u32::from(node.text_range().start()) <= offset
+                && offset <= u32::from(node.text_range().end())
+        })
+        .max_by_key(|node| node.text_range().start())
+    else {
+        return Vec::new();
+    };
+    let mut locals: Vec<(u32, String, String)> = Vec::new();
+    for node in enclosing.descendants() {
+        if u32::from(node.text_range().start()) > offset {
+            continue;
+        }
+        if !matches!(
+            node.kind(),
+            SyntaxKind::Param | SyntaxKind::LetStmt | SyntaxKind::VarDecl
+        ) {
+            continue;
+        }
+        let Some(name) = node
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .find(|token| token.kind() == SyntaxKind::Ident)
+            .map(|token| token.text().to_owned())
+        else {
+            continue;
+        };
+        let detail = node
+            .children()
+            .find(|child| child.kind() == SyntaxKind::TypeRef)
+            .map(|child| child.text().to_string().trim().to_owned())
+            .unwrap_or_else(|| initialiser_type(&node));
+        locals.push((u32::from(node.text_range().start()), name, detail));
+    }
+    locals.sort_by_key(|(start, _, _)| *start);
+    locals
+        .into_iter()
+        .map(|(_, name, detail)| (name, detail))
+        .collect()
+}
+
+/// The declared type from an initialiser, falling back to `unknown`.
+fn initialiser_type(node: &SyntaxNode) -> String {
+    let mut after_eq = false;
+    for token in node
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+    {
+        if token.kind() == SyntaxKind::Eq {
+            after_eq = true;
+        } else if after_eq && token.kind() != SyntaxKind::Whitespace {
+            return match token.kind() {
+                SyntaxKind::Int | SyntaxKind::Float => "f64".into(),
+                SyntaxKind::Str => "str".into(),
+                SyntaxKind::True | SyntaxKind::False => "bool".into(),
+                _ => "unknown".into(),
+            };
+        }
+    }
+    "unknown".into()
 }
 
 /// True when the byte `offset` lies inside a comment or string token.
@@ -4381,6 +4463,68 @@ mod tests {
         assert!(labels(&by_id(2)).is_empty());
         assert!(labels(&by_id(3)).is_empty());
         assert_eq!(labels(&by_id(4)), vec!["format", "forever", "for"]);
+    }
+
+    #[test]
+    fn completions_include_local_declarations() {
+        let uri = "file:///tmp/local_completion.hd";
+        let text = "module demo\n\
+                    fn compute(alpha: f64) -> f64 {\n\
+                        let value: f64 = 1\n\
+                        let second: str = \"x\"\n\
+                        val\n\
+                        al\n\
+                        value\n\
+                    }\n";
+        let completion = |id: i64, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            completion(2, 4, 7),
+            completion(3, 5, 6),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+        let labels = |response: &Value| -> Vec<String> {
+            response["result"]
+                .as_array()
+                .expect("completion array")
+                .iter()
+                .filter_map(|item| item["label"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let value = by_id(2);
+        assert_eq!(labels(&value), vec!["value"]);
+        assert_eq!(value["result"][0]["kind"], 6);
+        assert_eq!(value["result"][0]["detail"], "f64");
+
+        let parameter = by_id(3);
+        assert_eq!(labels(&parameter), vec!["alpha"]);
+        assert_eq!(parameter["result"][0]["kind"], 6);
+        assert_eq!(parameter["result"][0]["detail"], "f64");
     }
 
     #[test]

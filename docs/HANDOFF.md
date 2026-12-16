@@ -1,13 +1,12 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `d4c70c8`, working tree clean, CI run
->   [49785658998](https://github.com/NobleChicken97/heddle/actions/runs/49785658998) green
->   (gate + build/determinism/real VM); 377 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** completion skips comments and strings — a cursor inside a
->   line comment, block comment or string token returns `[]`. Next slice handles local
->   declarations in completion.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   378 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** local completion — `textDocument/completion` offers
+>   enclosing function/handler parameters and `let`/`var` locals declared before the
+>   cursor as variable-kind items with their type detail. Next slice handles hover on
+>   local declarations.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -73,9 +72,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 377 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 378 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  52 lsp (50 unit plus the 2 stdio processes).
+  53 lsp (51 unit plus the 2 stdio processes).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -251,6 +250,13 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP completion includes local declarations.** Normal completions walk the syntax
+  tree to the enclosing `FnDef`/`HandlerDef` and offer `Param`, `LetStmt` and `VarDecl`
+  names declared before the cursor matching the identifier prefix, as variable-kind
+  (`kind: 6`) items with their declared or initialiser-literal type as `detail`,
+  deduplicated against workspace declarations. A server unit test completes `val` and
+  `al` inside a function and asserts the local `value` and parameter `alpha` respectively
+  (378 tests).
 - **M8: LSP completion skips comments and strings.** `textDocument/completion` lexes the
   open document and returns `[]` when the cursor's byte offset lies inside a line comment,
   block comment or string token; unknown URIs still return `[]`. A server unit test
@@ -1353,14 +1359,13 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP completion includes local declarations.** Extend normal (non-`intrinsic::`)
-   completions to also offer local `let`, `var` and function-parameter names declared in
-   the enclosing function or handler before the cursor, matching the identifier prefix
-   case-insensitively, as variable-kind (`kind: 6`) items with their inferred or declared
-   type as `detail`, deduplicated against workspace declarations; keep comment/string
-   suppression, `intrinsic::` behavior and unknown URI `[]` unchanged. Add a server test
-   whose cursor follows a local `let value: f64 = 1` and prefix `val` and asserts the
-   local item; update "What just landed", README, PLAN and the test count.
+1. **M8: LSP hover on local declarations.** Extend `textDocument/hover` so a cursor on
+   a `let`/`var` local or function parameter name declared in the enclosing function or
+   handler returns a markdown signature (`let value: f64` / `alpha: f64`) instead of
+   `null`; keep workspace declaration hover, unknown URI `null` and unresolved names
+   `null` unchanged. Add a server test whose cursor is on a local and on a parameter and
+   asserts the hover contents; update "What just landed", README, PLAN and the test
+   count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1410,8 +1415,9 @@ it if asynchronous tests become supported.
   signature on declarations and references), `textDocument/completion` (identifier-prefix
   filtered declarations with signature detail, then matching builtins as `detail:
   "builtin"` deduplicated against workspace declarations, then matching keywords as
-  `detail: "keyword"`; after `intrinsic::` only matching intrinsics as
-  `detail: "intrinsic"`; nothing inside comments or strings), `textDocument/formatting` (whole-document
+  `detail: "keyword"`, plus enclosing locals/parameters as `kind: 6` with type detail;
+  after `intrinsic::` only matching intrinsics as `detail: "intrinsic"`; nothing inside
+  comments or strings), `textDocument/formatting` (whole-document
   canonical format edit), `textDocument/definition` (local and imported declarations),
   `textDocument/references` (module-resolved identifier locations honoring
   `includeDeclaration`), `textDocument/rename` (a `WorkspaceEdit` for those resolved
