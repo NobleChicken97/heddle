@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   356 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `dca0e8e`, working tree clean, CI run
+>   [49732003053](https://github.com/NobleChicken97/heddle/actions/runs/49732003053) green
+>   (gate + build/determinism/real VM); 356 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/documentHighlight` resolves the identifier at
 >   the cursor through its file module to a struct, function or sprite declaration and
 >   marks every identifier token in the open document that resolves to the same
