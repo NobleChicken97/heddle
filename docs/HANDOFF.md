@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   381 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `af316c5`, working tree clean, CI run
+>   [49787923421](https://github.com/NobleChicken97/heddle/actions/runs/49787923421) green
+>   (gate + build/determinism/real VM); 381 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** local document highlights — `textDocument/documentHighlight`
 >   returns every same-name identifier in the enclosing function/handler when the cursor
 >   is on a local or parameter. Next slice handles linkedEditingRange for locals.
