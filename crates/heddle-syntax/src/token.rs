@@ -2,6 +2,13 @@
 
 use crate::Span;
 
+/// Every reserved word spelling, in [`TokenKind::keyword`] order.
+pub const KEYWORDS: &[&str] = &[
+    "module", "use", "sprite", "stage", "struct", "enum", "fn", "warp", "let", "var", "global",
+    "when", "if", "else", "while", "forever", "repeat", "for", "in", "return", "true", "false",
+    "mut", "costume", "pub", "as",
+];
+
 /// The lexical class of a token.
 ///
 /// Trivia ([`TokenKind::Whitespace`], comments) is a first-class token kind: the CST is

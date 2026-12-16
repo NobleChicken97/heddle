@@ -369,6 +369,14 @@ mod tests {
                 TokenKind::Eof,
             ]
         );
+        let mut seen = std::collections::BTreeSet::new();
+        for keyword in crate::token::KEYWORDS {
+            assert!(seen.insert(*keyword), "duplicate keyword {keyword}");
+            let token = TokenKind::keyword(keyword).expect("listed keyword resolves");
+            assert!(token.is_keyword(), "{keyword} is not marked a keyword");
+            assert_eq!(kinds(keyword), vec![token, TokenKind::Eof]);
+        }
+        assert_eq!(seen.len(), 26);
     }
 
     #[test]

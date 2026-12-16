@@ -11,7 +11,7 @@ use heddle_driver::{
 use heddle_hir::{
     Analysis, BUILTINS, Def, FnDef, FnId, INTRINSICS, ModulePath, SpriteDef, StructDef, Ty,
 };
-use heddle_syntax::{SyntaxKind, SyntaxNode, TokenKind, lex, parse};
+use heddle_syntax::{KEYWORDS, SyntaxKind, SyntaxNode, TokenKind, lex, parse};
 use serde_json::{Value, json};
 
 use crate::transport::{FrameReader, write_message};
@@ -2380,8 +2380,9 @@ impl<R: BufRead, W: Write> Server<R, W> {
     ///
     /// The identifier prefix ending at the position filters declared structs, functions
     /// and sprites from the workspace analysis, case-insensitively, followed by matching
-    /// language builtins not already supplied by a workspace declaration. After an
-    /// `intrinsic::` namespace only matching math intrinsics are offered.
+    /// language builtins and keywords not already supplied by a workspace declaration or
+    /// earlier item. After an `intrinsic::` namespace only matching math intrinsics are
+    /// offered.
     fn completions(&mut self, uri: &str, line: u64, character: u64) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
             return json!([]);
@@ -2429,10 +2430,22 @@ impl<R: BufRead, W: Write> Server<R, W> {
         for builtin in BUILTINS {
             let name = builtin.to_lowercase();
             if name.starts_with(&prefix) && !declared.contains(&name) {
+                declared.insert(name);
                 items.push(json!({
                     "label": builtin,
                     "kind": COMPLETION_KIND_FUNCTION,
                     "detail": "builtin",
+                }));
+            }
+        }
+        for keyword in KEYWORDS {
+            let name = keyword.to_lowercase();
+            if name.starts_with(&prefix) && !declared.contains(&name) {
+                declared.insert(name);
+                items.push(json!({
+                    "label": keyword,
+                    "kind": COMPLETION_KIND_FUNCTION,
+                    "detail": "keyword",
                 }));
             }
         }
@@ -3169,6 +3182,7 @@ mod tests {
     use super::{Server, position, serve_counting, uri_to_path};
     use crate::transport::{FrameReader, write_message};
     use heddle_hir::BUILTINS;
+    use heddle_syntax::KEYWORDS;
     use serde_json::{Value, json};
     use std::io::{BufReader, Cursor};
 
@@ -4056,8 +4070,9 @@ mod tests {
         };
 
         let structure = by_id(2);
-        assert_eq!(labels(&structure), vec!["Vec2"]);
+        assert_eq!(labels(&structure), vec!["Vec2", "var"]);
         assert_eq!(structure["result"][0]["kind"], 22);
+        assert_eq!(structure["result"][1]["detail"], "keyword");
         assert_eq!(
             structure["result"][0]["detail"],
             "struct Vec2 {\n    x: f64\n}"
@@ -4080,6 +4095,12 @@ mod tests {
                 .filter(|name| name.starts_with('c'))
                 .map(|name| (*name).to_owned()),
         );
+        sprite_labels.extend(
+            KEYWORDS
+                .iter()
+                .filter(|name| name.starts_with('c') && !BUILTINS.contains(name))
+                .map(|name| (*name).to_owned()),
+        );
         assert_eq!(labels(&sprite), sprite_labels);
         assert_eq!(sprite["result"][0]["kind"], 7);
         assert_eq!(sprite["result"][0]["detail"], "sprite Cat");
@@ -4087,10 +4108,19 @@ mod tests {
         let all_labels = || {
             let mut expected: Vec<String> = vec!["Vec2".into(), "add".into(), "Cat".into()];
             expected.extend(BUILTINS.iter().map(|name| (*name).to_owned()));
+            expected.extend(
+                KEYWORDS
+                    .iter()
+                    .filter(|name| !BUILTINS.contains(name))
+                    .map(|name| (*name).to_owned()),
+            );
             expected
         };
         assert_eq!(labels(&by_id(5)), all_labels());
-        assert!(labels(&by_id(6)).is_empty());
+        let keyword = by_id(6);
+        assert_eq!(labels(&keyword), vec!["module"]);
+        assert_eq!(keyword["result"][0]["kind"], 3);
+        assert_eq!(keyword["result"][0]["detail"], "keyword");
         assert_eq!(labels(&by_id(7)), all_labels());
         assert!(labels(&by_id(8)).is_empty());
     }
@@ -4221,6 +4251,66 @@ mod tests {
         assert_eq!(plain["result"][1]["detail"], "fn sqrt(x: f64) -> f64");
 
         assert!(labels(&by_id(4)).is_empty());
+    }
+
+    #[test]
+    fn completions_include_keywords_and_skip_builtin_duplicates() {
+        let uri = "file:///tmp/keyword_completion.hd";
+        let text = "module demo\n\
+                    fn format(x: f64) -> f64 {\n    x\n}\n\
+                    fn start(x: f64) -> f64 {\n    x\n}\n";
+        let completion = |id: i64, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            completion(2, 1, 5),
+            completion(3, 4, 5),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+        let labels = |response: &Value| -> Vec<String> {
+            response["result"]
+                .as_array()
+                .expect("completion array")
+                .iter()
+                .filter_map(|item| item["label"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let keyword = by_id(2);
+        assert_eq!(labels(&keyword), vec!["format", "forever", "for"]);
+        assert_eq!(keyword["result"][1]["kind"], 3);
+        assert_eq!(keyword["result"][1]["detail"], "keyword");
+
+        let shared = by_id(3);
+        assert_eq!(
+            labels(&shared),
+            vec!["start", "stage", "stop_all", "stop_this_script", "struct"]
+        );
+        assert_eq!(shared["result"][1]["detail"], "builtin");
+        assert_eq!(shared["result"][4]["detail"], "keyword");
     }
 
     #[test]

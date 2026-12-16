@@ -15,4 +15,4 @@ pub use kind::{HeddleLanguage, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToke
 pub use lexer::{LexError, LexErrorKind, Lexed, lex};
 pub use parser::{Parse, SyntaxError, parse};
 pub use span::Span;
-pub use token::{Token, TokenKind};
+pub use token::{KEYWORDS, Token, TokenKind};
