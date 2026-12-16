@@ -158,6 +158,10 @@ and every build is byte-for-byte reproducible.
 > with the range request keeping only tokens inside the given range and the delta request
 > returning a single splice edit against a matching cached `resultId` (or the full data when
 > missing or stale), and
+> `textDocument/inlayHint` labels each call argument that maps to a workspace function's
+> declared parameter with a `name:` hint (`kind: 2`, `paddingRight: true`) at the
+> argument expression's zero-based UTF-16 start, returning hints only where the callee
+> resolves to a workspace function, and
 > `textDocument/selectionRange`
 > climbs from the identifier or brace block at a position through enclosing blocks to the
 > whole document, and `textDocument/linkedEditingRange` returns every same-file range that

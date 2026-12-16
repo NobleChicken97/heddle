@@ -1,14 +1,12 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `77c9158`, working tree clean, CI run
->   [49743723325](https://github.com/NobleChicken97/heddle/actions/runs/49743723325) green
->   (gate + build/determinism/real VM); 367 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/semanticTokens/full/delta` returns a single
->   splice edit against a cached content-derived `resultId` or full data when the id is
->   missing or stale; `full` now advertises `{ delta: true }`. Next slice handles
->   `textDocument/inlayHint` for call parameter names.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   368 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/inlayHint` returns `name:` parameter hints
+>   (`kind: 2`, `paddingRight: true`) at the zero-based UTF-16 start of each call argument
+>   mapped to a declared parameter when the callee resolves to a workspace function;
+>   `inlayHintProvider: true` is advertised. Next slice handles LSP call hierarchy.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -74,9 +72,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 367 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 368 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  42 lsp (40 unit plus the 2 stdio process tests).
+  43 lsp (41 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -252,6 +250,17 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/inlayHint` for call parameter names.** `heddle-lsp` advertises
+  `inlayHintProvider: true` and answers `textDocument/inlayHint` by parsing the open
+  document and, for each `CallExpr` whose callee resolves through the file module to a
+  workspace function, returning one hint labelled `name:` (`kind: 2`,
+  `paddingRight: true`) at the zero-based UTF-16 start of each argument expression that
+  maps to a declared parameter. Calls with no arguments, unresolved or builtin callees,
+  extra arguments beyond the parameters and unknown URIs yield no hint for those
+  positions. A server unit test opens a document with two-parameter and one-parameter
+  functions and asserts the exact hint positions and labels across nested and top-level
+  calls, no hint for the extra argument, unresolved/builtin/zero-argument calls and an
+  unknown URI (368 tests).
 - **M8: LSP `textDocument/semanticTokens/full/delta`.** `heddle-lsp` advertises
   `semanticTokensProvider.full: { delta: true }` and caches each open document's full
   token array with a deterministic content-derived `resultId`; `textDocument/semanticTokens/full`
@@ -1265,17 +1274,20 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/inlayHint` for call parameter names.** Advertise
-   `inlayHintProvider: true` and answer `textDocument/inlayHint` for an open document by
-   parsing it, finding each `CallExpr` whose callee resolves through the workspace
-   analysis to a workspace function, and returning one hint labelled `name:` (with
-   `kind: 2` parameter and `paddingRight: true`) at each argument expression's zero-based
-   UTF-16 start position that maps to a declared parameter position. Calls with no
-   arguments, unresolved callees, builtins, extra arguments beyond the parameters and
-   unknown URIs yield no hints. Tests open a file with a two-parameter function and calls,
-   assert the two exact hint positions/labels, and assert no hints for an unresolved call,
-   an extra argument and an unknown URI; update capability assertions, "What just landed",
-   README, PLAN and the test count.
+1. **M8: LSP call hierarchy.** Advertise `callHierarchyProvider: true` and answer
+   `textDocument/prepareCallHierarchy` by resolving the identifier at a position through
+   the file module to a workspace function and returning one `CallHierarchyItem`
+   (`name`, `kind: 12` function, declaration `uri`/`range`, `selectionRange` on the
+   name). Answer `callHierarchy/incomingCalls` and `callHierarchy/outgoingCalls` from
+   that item by scanning every workspace file's `CallExpr`s whose callee resolves through
+   the file module: incoming returns one item per calling workspace function with the
+   call-site ranges in `fromRanges` (grouped per caller); outgoing returns one item per
+   called workspace function with the call-site ranges in `fromRanges`. Unresolved names,
+   builtins, non-function positions and unknown URIs yield `[]`. Tests open two files
+   with a function called from another function and a top-level call, assert the
+   prepared item's name/range, the incoming caller and grouped ranges, the outgoing callee
+   and range, and the empty results for a builtin, unresolved call and unknown URI; update
+   capability assertions, "What just landed", README, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1340,7 +1352,8 @@ it if asynchronous tests become supported.
   `textDocument/moniker` (module-path declaration monikers) and
   `textDocument/documentLink` (resolved `use` module paths to workspace module files);
   `textDocument/semanticTokens/full` and `semanticTokens/full/delta` share the
-  per-document token array and cached resultId;
+  per-document token array and cached resultId, and `textDocument/inlayHint` labels
+  workspace-function call arguments with their declared parameter names;
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close, on `workspace/didChangeWatchedFiles` and
   rebuilt for a different root), and an

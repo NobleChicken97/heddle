@@ -9,7 +9,7 @@ use heddle_driver::{
     formatted,
 };
 use heddle_hir::{Analysis, Def, FnDef, SpriteDef, StructDef, Ty};
-use heddle_syntax::{SyntaxKind, TokenKind, lex, parse};
+use heddle_syntax::{SyntaxKind, SyntaxNode, TokenKind, lex, parse};
 use serde_json::{Value, json};
 
 use crate::transport::{FrameReader, write_message};
@@ -224,6 +224,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "hoverProvider": true,
                         "completionProvider": {},
                         "signatureHelpProvider": {},
+                        "inlayHintProvider": true,
                         "documentHighlightProvider": true,
                         "linkedEditingRangeProvider": true,
                         "monikerProvider": true,
@@ -555,6 +556,13 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     }
                     _ => json!([]),
                 };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/inlayHint", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let result = uri.map_or_else(|| json!([]), |uri| self.inlay_hints(uri));
                 self.send_result(id, result)?;
             }
             ("textDocument/signatureHelp", Some(id)) => {
@@ -890,6 +898,79 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 "end": position(&text, end),
             },
         })
+    }
+
+    /// Builds the `textDocument/inlayHint` result for an open document.
+    ///
+    /// Parses the document and, for every call expression whose callee resolves
+    /// through the file module to a workspace function, returns one parameter hint
+    /// labelled `name:` at the zero-based UTF-16 start of each argument expression
+    /// that maps to a declared parameter, with `kind: 2` and `paddingRight: true`.
+    /// Calls with no arguments, unresolved or builtin callees, arguments beyond the
+    /// parameters and unknown URIs contribute no hints.
+    fn inlay_hints(&mut self, uri: &str) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return json!([]);
+        };
+        let parsed = parse(&text);
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!([]);
+        };
+        let Some(file_index) = cache
+            .files
+            .iter()
+            .position(|file| same_path(&file.path, &path))
+        else {
+            return json!([]);
+        };
+        let Some(module) = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file_index)
+        else {
+            return json!([]);
+        };
+        let mut hints: Vec<(u32, Value)> = Vec::new();
+        for call in parsed.syntax().descendants() {
+            if call.kind() != SyntaxKind::CallExpr {
+                continue;
+            }
+            let Some(name) = callee_name(&call) else {
+                continue;
+            };
+            let Some(Def::Fn(id)) = module.lookup(&name) else {
+                continue;
+            };
+            let Some(item) = cache.analysis.project.fns.get(id.0 as usize) else {
+                continue;
+            };
+            let Some(arguments) = call
+                .children()
+                .find(|child| child.kind() == SyntaxKind::ArgList)
+            else {
+                continue;
+            };
+            for (argument, parameter) in arguments.children().zip(item.params.iter()) {
+                let Some(offset) = first_token_start(&argument) else {
+                    continue;
+                };
+                hints.push((
+                    offset,
+                    json!({
+                        "position": position(&text, offset),
+                        "label": format!("{}:", parameter.name),
+                        "kind": 2,
+                        "paddingRight": true,
+                    }),
+                ));
+            }
+        }
+        hints.sort_by_key(|(offset, _)| *offset);
+        Value::Array(hints.into_iter().map(|(_, hint)| hint).collect())
     }
 
     /// Builds the `textDocument/signatureHelp` result for a zero-based UTF-16 position.
@@ -2173,6 +2254,34 @@ fn completion_kind(symbol_kind: u32) -> u32 {
     }
 }
 
+/// The identifier naming a call's callee: the last `Ident` token of a leading
+/// `PathExpr`, or `None` for any other callee shape.
+fn callee_name(call: &SyntaxNode) -> Option<String> {
+    let callee = call.children().next()?;
+    if callee.kind() != SyntaxKind::PathExpr {
+        return None;
+    }
+    callee
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == SyntaxKind::Ident)
+        .last()
+        .map(|token| token.text().to_owned())
+}
+
+/// The byte start of a syntax node's first non-trivia token.
+fn first_token_start(node: &SyntaxNode) -> Option<u32> {
+    node.descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| {
+            !matches!(
+                token.kind(),
+                SyntaxKind::Whitespace | SyntaxKind::LineComment | SyntaxKind::BlockComment
+            )
+        })
+        .map(|token| token.text_range().start().into())
+}
+
 /// Finds the call whose argument list contains `offset`: the identifier before the
 /// enclosing unmatched `(` and the number of top-level commas between `(` and the cursor.
 /// Returns `None` for positions outside any call, for `fn name(...)` declarations and for
@@ -2471,6 +2580,10 @@ mod tests {
         );
         assert!(responses[0]["result"]["capabilities"]["completionProvider"].is_object());
         assert!(responses[0]["result"]["capabilities"]["signatureHelpProvider"].is_object());
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["inlayHintProvider"],
+            true
+        );
         assert_eq!(
             responses[0]["result"]["capabilities"]["documentHighlightProvider"],
             true
@@ -4965,6 +5078,77 @@ mod tests {
         assert!(response(4)["result"].is_null());
         assert!(response(5)["result"].is_null());
         assert!(response(6)["result"].is_null());
+    }
+
+    #[test]
+    fn inlay_hints_label_call_arguments_with_parameter_names() {
+        let uri = "file:///tmp/hints.hd";
+        let text = "module hints\nfn scale(value: f64, factor: f64) -> f64 {\n    value * factor\n}\nfn extra(value: f64) -> f64 {\n    value\n}\nfn nothing() -> f64 {\n    0\n}\nsprite Cat {\n    when flag {\n        say(scale(2, 3))\n        say(extra(1, 4))\n        say(missing(5, 6))\n        say(nothing())\n    }\n}\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/inlayHint",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 17, "character": 0}
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/inlayHint",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/hints-unknown.hd"},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 0}
+                    }
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!([
+                {
+                    "position": {"line": 12, "character": 18},
+                    "label": "value:",
+                    "kind": 2,
+                    "paddingRight": true
+                },
+                {
+                    "position": {"line": 12, "character": 21},
+                    "label": "factor:",
+                    "kind": 2,
+                    "paddingRight": true
+                },
+                {
+                    "position": {"line": 13, "character": 18},
+                    "label": "value:",
+                    "kind": 2,
+                    "paddingRight": true
+                }
+            ])
+        );
+        assert_eq!(response(3)["result"], json!([]));
     }
 
     #[test]
