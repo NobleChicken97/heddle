@@ -158,6 +158,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "workspaceSymbolProvider": true,
                         "hoverProvider": true,
                         "completionProvider": {},
+                        "signatureHelpProvider": {},
                         "documentFormattingProvider": true,
                         "definitionProvider": true,
                         "referencesProvider": true,
@@ -301,6 +302,24 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 let result = match (uri, line, character, new_name) {
                     (Some(uri), Some(line), Some(character), Some(new_name)) => {
                         self.rename(uri, line, character, new_name)
+                    }
+                    _ => Value::Null,
+                };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/signatureHelp", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let result = match (uri, line, character) {
+                    (Some(uri), Some(line), Some(character)) => {
+                        self.signature_help(uri, line, character)
                     }
                     _ => Value::Null,
                 };
@@ -538,6 +557,77 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 "start": position(&text, start),
                 "end": position(&text, end),
             },
+        })
+    }
+
+    /// Builds the `textDocument/signatureHelp` result for a zero-based UTF-16 position.
+    ///
+    /// The cursor must sit inside a function call's argument list: the enclosing `(` is
+    /// found by scanning backwards, the identifier before it resolves through the file
+    /// module to a function declaration, and the result carries that function's signature,
+    /// one parameter per declared parameter, and the active parameter index (top-level
+    /// commas between `(` and the cursor, clamped to the parameter count).
+    fn signature_help(&mut self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return Value::Null;
+        };
+        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
+            return Value::Null;
+        };
+        let Some(offset) = byte_offset(&text, line, character) else {
+            return Value::Null;
+        };
+        let Some((name, active_parameter)) = call_context(&text, offset as usize) else {
+            return Value::Null;
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        let Some(cache) = self.analysis_cache(files) else {
+            return Value::Null;
+        };
+        let Some(file_index) = cache
+            .files
+            .iter()
+            .position(|file| same_path(&file.path, &path))
+        else {
+            return Value::Null;
+        };
+        let Some(module) = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file_index)
+        else {
+            return Value::Null;
+        };
+        let Some(Def::Fn(id)) = module.lookup(&name) else {
+            return Value::Null;
+        };
+        let Some(item) = cache.analysis.project.fns.get(id.0 as usize) else {
+            return Value::Null;
+        };
+        let parameters: Vec<Value> = item
+            .params
+            .iter()
+            .map(|param| {
+                json!({
+                    "label": format!("{}: {}", param.name, type_name(&cache.analysis, &param.ty)),
+                })
+            })
+            .collect();
+        let active = if item.params.is_empty() {
+            0
+        } else {
+            active_parameter.min(item.params.len() - 1)
+        };
+        json!({
+            "signatures": [{
+                "label": fn_signature(&cache.analysis, item),
+                "parameters": parameters,
+            }],
+            "activeSignature": 0,
+            "activeParameter": active,
         })
     }
 
@@ -1154,6 +1244,70 @@ fn completion_kind(symbol_kind: u32) -> u32 {
     }
 }
 
+/// Finds the call whose argument list contains `offset`: the identifier before the
+/// enclosing unmatched `(` and the number of top-level commas between `(` and the cursor.
+/// Returns `None` for positions outside any call, for `fn name(...)` declarations and for
+/// positions inside a bracket index expression.
+fn call_context(text: &str, offset: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut cursor = offset.min(bytes.len());
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut commas = 0usize;
+    let mut open = None;
+    while cursor > 0 {
+        cursor -= 1;
+        match bytes[cursor] {
+            b')' => paren_depth += 1,
+            b'(' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                } else if bracket_depth == 0 {
+                    open = Some(cursor);
+                    break;
+                }
+            }
+            b']' => bracket_depth += 1,
+            b'[' => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1;
+                } else if paren_depth == 0 {
+                    return None;
+                }
+            }
+            b',' if paren_depth == 0 && bracket_depth == 0 => commas += 1,
+            _ => {}
+        }
+    }
+    let open = open?;
+    let mut end = open;
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    let name = text.get(start..end)?.to_owned();
+    let mut before = start;
+    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+        before -= 1;
+    }
+    let mut word_start = before;
+    while word_start > 0
+        && (bytes[word_start - 1].is_ascii_alphanumeric() || bytes[word_start - 1] == b'_')
+    {
+        word_start -= 1;
+    }
+    if text.get(word_start..before) == Some("fn") {
+        return None;
+    }
+    Some((name, commas))
+}
+
 /// The `[A-Za-z0-9_]` characters ending at `offset`, lowercased for filtering.
 fn identifier_prefix(text: &str, offset: usize) -> String {
     let offset = offset.min(text.len());
@@ -1358,6 +1512,7 @@ mod tests {
             true
         );
         assert!(responses[0]["result"]["capabilities"]["completionProvider"].is_object());
+        assert!(responses[0]["result"]["capabilities"]["signatureHelpProvider"].is_object());
         assert_eq!(
             responses[0]["result"]["capabilities"]["documentFormattingProvider"],
             true
@@ -2679,6 +2834,107 @@ mod tests {
         assert!(response(4).is_null(), "invalid identifier should be null");
         assert!(response(5).is_null(), "keyword should be null");
         assert!(response(6).is_null(), "unresolved name should be null");
+    }
+
+    #[test]
+    fn signature_help_reports_function_signatures_and_active_parameter() {
+        let a_uri = "file:///tmp/sig-a.hd";
+        let b_uri = "file:///tmp/sig-b.hd";
+        let a_text = "module a\nuse b.{add}\nfn helper(first: f64, second: str) -> f64 {\n    first\n}\nsprite Cat {\n    when flag {\n        say(add(helper(1, \"x\"), 2))\n    }\n}\n";
+        let b_text = "module b\nfn add(x: f64, y: f64) -> f64 {\n    x + y\n}\n";
+        let call_line = a_text.lines().nth(7).expect("call line");
+        let nested_column = call_line.find("helper(").expect("helper call") + "helper(".len();
+        let imported_column = call_line.find(", 2").expect("second arg") + 2;
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": b_uri, "text": b_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/signatureHelp",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 7, "character": nested_column}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/signatureHelp",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 7, "character": imported_column}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/signatureHelp",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 3, "character": 5}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/signatureHelp",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 2, "character": 12}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/signatureHelp",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/sig-unknown.hd"},
+                    "position": {"line": 0, "character": 0}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        let nested = response(2);
+        assert_eq!(
+            nested["result"]["signatures"][0]["label"],
+            "fn helper(first: f64, second: str) -> f64"
+        );
+        assert_eq!(
+            nested["result"]["signatures"][0]["parameters"][0]["label"],
+            "first: f64"
+        );
+        assert_eq!(nested["result"]["activeParameter"], 0);
+        let imported = response(3);
+        assert_eq!(
+            imported["result"]["signatures"][0]["label"],
+            "fn add(x: f64, y: f64) -> f64"
+        );
+        assert_eq!(
+            imported["result"]["signatures"][0]["parameters"][1]["label"],
+            "y: f64"
+        );
+        assert_eq!(imported["result"]["activeParameter"], 1);
+        assert!(response(4)["result"].is_null());
+        assert!(response(5)["result"].is_null());
+        assert!(response(6)["result"].is_null());
     }
 
     #[test]
