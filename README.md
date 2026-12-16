@@ -138,7 +138,8 @@ and every build is byte-for-byte reproducible.
 > declarations by the identifier prefix at the cursor, `textDocument/formatting` returns
 > one whole-document edit of canonical formatting when it changes the text, and
 > `textDocument/definition` jumps from an identifier to its struct, function or sprite
-> declaration, including imported names.
+> declaration, including imported names, and hover resolves both declarations and
+> references through the same module lookup.
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why

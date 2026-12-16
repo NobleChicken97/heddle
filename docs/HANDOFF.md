@@ -1,15 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `ca59013`, working tree clean, CI run
->   [49720759354](https://github.com/NobleChicken97/heddle/actions/runs/49720759354) green
->   (gate + build/determinism/real VM); 347 tests. Quick check: `cargo test --workspace`; the
->   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `heddle-lsp` advertises `definitionProvider` and answers
->   `textDocument/definition` by resolving the identifier at the zero-based UTF-16
->   position through the file's module (local and imported names) to the declaring file's
->   URI and name range for structs, functions and sprites (`null` for no identifier,
->   unresolved names or unknown URIs). Next slice extends hover to references.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   348 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/hover` now resolves the identifier at the
+>   position through the file's module lookup (local declarations and resolved imports),
+>   so references and imported names show the same markdown signature as declarations,
+>   with `range` covering the hovered token. Next slice caches the workspace analysis
+>   between LSP requests.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 347 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 348 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 11 driver, 5 pkg,
-  24 lsp (22 unit plus the 2 stdio process tests).
+  25 lsp (23 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +251,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/hover` on references.** Hover now resolves the
+  `[A-Za-z0-9_]` identifier at the position through the file's module (`Module::lookup`,
+  local declarations and resolved imports) instead of matching declaration name spans, so
+  a function call or imported name shows the same markdown signature as the declaration;
+  `range` covers the hovered identifier token and unresolved names/builtins stay `null`.
+  Signature rendering is shared through `struct_signature`/`fn_signature`/
+  `sprite_signature`/`definition_signature` helpers. Server unit tests cover an imported
+  function reference, a local reference and an unresolved keyword (348 tests).
 - **M8: LSP `textDocument/definition`.** `heddle-lsp` advertises `definitionProvider:
   true` and answers `textDocument/definition` by taking the `[A-Za-z0-9_]` identifier at
   the zero-based UTF-16 position, resolving it with the file module's `lookup` (local
@@ -1102,16 +1108,16 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/hover` on references.** Make hover resolve the identifier
-   at the position through the file's module (`Module::lookup`, local declarations and
-   resolved imports) rather than only matching declaration name spans, so hovering a
-   reference (such as a function call or an imported name) returns the same markdown
-   signature as hovering the declaration, with `range` covering the hovered identifier
-   token; unresolved identifiers, builtins and unknown URIs still return `null`. Reuse
-   the signature rendering from `module_symbols` instead of duplicating it. Add server
-   unit tests for hovering a local reference and an imported function reference; keep
-   existing hover, definition and stdio tests green; update "What just landed", README
-   status, PLAN and the test count.
+1. **M8: cache the workspace analysis between LSP requests.** Store the last workspace
+   inputs (root plus each analysed file's path and text) and the resulting `Analysis` on
+   the server, and reuse it when the inputs are identical; invalidate on
+   `didOpen`/`didChange`/`didClose` and never reuse across a different workspace root, so
+   diagnostics, document/workspace symbols, hover, completion, formatting and definition
+   all go through one cached analysis path. Prove reuse with a test-only build counter
+   (thread-local or a `#[cfg(test)]` field) in a server unit test: two read requests
+   without edits build the analysis once, an edit rebuilds it and the next request
+   reflects the new text. Keep all existing tests and the stdio process test green;
+   update "What just landed", README status, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1158,10 +1164,10 @@ it if asynchronous tests become supported.
   root), `textDocument/documentSymbol` (top-level structs, functions and sprites with
   their name span as the range), `workspace/symbol` (case-insensitive substring filter
   over workspace declarations as `SymbolInformation`), `textDocument/hover` (markdown
-  signature on a declaration name), `textDocument/completion` (identifier-prefix filtered
-  declarations with signature detail), `textDocument/formatting` (whole-document
+  signature on declarations and references), `textDocument/completion` (identifier-prefix
+  filtered declarations with signature detail), `textDocument/formatting` (whole-document
   canonical format edit) and `textDocument/definition` (local and imported declarations);
-  it has no salsa database yet. Diagnostics
+  it has no salsa database yet (each request still re-analyses the workspace). Diagnostics
   latency meets the gate on the generated 5,020-line workspace (~56 ms release median on
   Windows 11), but each change still re-parses and re-analyses every workspace file (no
   incremental query cache yet).

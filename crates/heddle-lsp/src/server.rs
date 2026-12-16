@@ -8,7 +8,7 @@ use heddle_driver::{
     Diagnostic, SourceFile, analyze_files, check_text, check_workspace_files_with, collect_sources,
     formatted,
 };
-use heddle_hir::{Analysis, Def, Ty};
+use heddle_hir::{Analysis, Def, FnDef, SpriteDef, StructDef, Ty};
 use serde_json::{Value, json};
 
 use crate::transport::{FrameReader, write_message};
@@ -369,8 +369,9 @@ impl<R: BufRead, W: Write> Server<R, W> {
 
     /// Builds the `textDocument/hover` result for a zero-based UTF-16 position.
     ///
-    /// A position on the name of a top-level struct, function or sprite returns its
-    /// declaration signature as markdown; anywhere else returns `null`.
+    /// The identifier at the position is resolved through the file's module (local
+    /// declarations and resolved imports); a struct, function or sprite resolves to its
+    /// declaration signature as markdown, anything else returns `null`.
     fn hover(&self, uri: &str, line: u64, character: u64) -> Value {
         let Some(text) = self.documents.get(uri) else {
             return Value::Null;
@@ -381,26 +382,44 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(offset) = byte_offset(text, line, character) else {
             return Value::Null;
         };
+        let Some((start, end)) = identifier_span(text, offset as usize) else {
+            return Value::Null;
+        };
+        let Some(name) = text.get(start..end) else {
+            return Value::Null;
+        };
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, text);
         let analysis = analyze_files(&files);
         let Some(file_index) = files.iter().position(|file| same_path(&file.path, &path)) else {
             return Value::Null;
         };
-        let Some(symbol) = module_symbols(&analysis, file_index)
-            .into_iter()
-            .find(|symbol| symbol.start <= offset && offset < symbol.end)
+        let Some(module) = analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file_index)
         else {
             return Value::Null;
         };
+        let Some(definition) = module.lookup(name) else {
+            return Value::Null;
+        };
+        let Some(signature) = definition_signature(&analysis, definition) else {
+            return Value::Null;
+        };
+        let (start, end) = (
+            u32::try_from(start).unwrap_or(u32::MAX),
+            u32::try_from(end).unwrap_or(u32::MAX),
+        );
         json!({
             "contents": {
                 "kind": "markdown",
-                "value": format!("```heddle\n{}\n```", symbol.signature),
+                "value": format!("```heddle\n{signature}\n```"),
             },
             "range": {
-                "start": position(text, symbol.start),
-                "end": position(text, symbol.end),
+                "start": position(text, start),
+                "end": position(text, end),
             },
         })
     }
@@ -420,7 +439,10 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(offset) = byte_offset(text, line, character) else {
             return Value::Null;
         };
-        let Some(name) = identifier_at(text, offset as usize) else {
+        let Some((start, end)) = identifier_span(text, offset as usize) else {
+            return Value::Null;
+        };
+        let Some(name) = text.get(start..end) else {
             return Value::Null;
         };
         let path = uri_to_path(uri);
@@ -437,7 +459,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
         else {
             return Value::Null;
         };
-        let Some(definition) = module.lookup(&name) else {
+        let Some(definition) = module.lookup(name) else {
             return Value::Null;
         };
         let (declaring_module, span) = match definition {
@@ -705,41 +727,23 @@ fn module_symbols<'a>(analysis: &'a Analysis, file_index: usize) -> Vec<FileSymb
         match def {
             Def::Struct(id) => {
                 if let Some(struct_def) = analysis.project.structs.get(id.0 as usize) {
-                    let mut signature = format!("struct {} {{", struct_def.name);
-                    for field in &struct_def.fields {
-                        signature.push_str(&format!(
-                            "\n    {}: {}",
-                            field.name,
-                            type_name(analysis, &field.ty)
-                        ));
-                    }
-                    signature.push_str("\n}");
                     symbols.push(FileSymbol {
                         name: &struct_def.name,
                         kind: SYMBOL_KIND_STRUCT,
                         start: struct_def.span.start(),
                         end: struct_def.span.end(),
-                        signature,
+                        signature: struct_signature(analysis, struct_def),
                     });
                 }
             }
             Def::Fn(id) => {
                 if let Some(fn_def) = analysis.project.fns.get(id.0 as usize) {
-                    let params: Vec<String> = fn_def
-                        .params
-                        .iter()
-                        .map(|param| format!("{}: {}", param.name, type_name(analysis, &param.ty)))
-                        .collect();
-                    let mut signature = format!("fn {}({})", fn_def.name, params.join(", "));
-                    if fn_def.ret != Ty::Unit {
-                        signature.push_str(&format!(" -> {}", type_name(analysis, &fn_def.ret)));
-                    }
                     symbols.push(FileSymbol {
                         name: &fn_def.name,
                         kind: SYMBOL_KIND_FUNCTION,
                         start: fn_def.span.start(),
                         end: fn_def.span.end(),
-                        signature,
+                        signature: fn_signature(analysis, fn_def),
                     });
                 }
             }
@@ -748,22 +752,76 @@ fn module_symbols<'a>(analysis: &'a Analysis, file_index: usize) -> Vec<FileSymb
     }
     for sprite_id in &module.sprites {
         if let Some(sprite) = analysis.project.sprites.get(sprite_id.0 as usize) {
-            let signature = if sprite.is_stage {
-                "stage".to_owned()
-            } else {
-                format!("sprite {}", sprite.name)
-            };
             symbols.push(FileSymbol {
                 name: &sprite.name,
                 kind: SYMBOL_KIND_CLASS,
                 start: sprite.span.start(),
                 end: sprite.span.end(),
-                signature,
+                signature: sprite_signature(sprite),
             });
         }
     }
     symbols.sort_by_key(|symbol| symbol.start);
     symbols
+}
+
+/// Renders a struct declaration signature.
+fn struct_signature(analysis: &Analysis, item: &StructDef) -> String {
+    let mut signature = format!("struct {} {{", item.name);
+    for field in &item.fields {
+        signature.push_str(&format!(
+            "\n    {}: {}",
+            field.name,
+            type_name(analysis, &field.ty)
+        ));
+    }
+    signature.push_str("\n}");
+    signature
+}
+
+/// Renders a function declaration signature.
+fn fn_signature(analysis: &Analysis, item: &FnDef) -> String {
+    let params: Vec<String> = item
+        .params
+        .iter()
+        .map(|param| format!("{}: {}", param.name, type_name(analysis, &param.ty)))
+        .collect();
+    let mut signature = format!("fn {}({})", item.name, params.join(", "));
+    if item.ret != Ty::Unit {
+        signature.push_str(&format!(" -> {}", type_name(analysis, &item.ret)));
+    }
+    signature
+}
+
+/// Renders a sprite or stage declaration signature.
+fn sprite_signature(item: &SpriteDef) -> String {
+    if item.is_stage {
+        "stage".to_owned()
+    } else {
+        format!("sprite {}", item.name)
+    }
+}
+
+/// Renders the signature of a resolved declaration, if it has one.
+fn definition_signature(analysis: &Analysis, definition: Def) -> Option<String> {
+    match definition {
+        Def::Struct(id) => analysis
+            .project
+            .structs
+            .get(id.0 as usize)
+            .map(|item| struct_signature(analysis, item)),
+        Def::Fn(id) => analysis
+            .project
+            .fns
+            .get(id.0 as usize)
+            .map(|item| fn_signature(analysis, item)),
+        Def::Sprite(id) => analysis
+            .project
+            .sprites
+            .get(id.0 as usize)
+            .map(sprite_signature),
+        _ => None,
+    }
 }
 
 /// Renders a type as Heddle source spells it.
@@ -817,8 +875,9 @@ fn identifier_prefix(text: &str, offset: usize) -> String {
     before[start..].to_ascii_lowercase()
 }
 
-/// The `[A-Za-z0-9_]` identifier containing `offset`, or ending just before it.
-fn identifier_at(text: &str, offset: usize) -> Option<String> {
+/// The byte range of the `[A-Za-z0-9_]` identifier containing `offset`, or ending
+/// just before it.
+fn identifier_span(text: &str, offset: usize) -> Option<(usize, usize)> {
     fn is_ident(byte: u8) -> bool {
         byte.is_ascii_alphanumeric() || byte == b'_'
     }
@@ -832,10 +891,7 @@ fn identifier_at(text: &str, offset: usize) -> Option<String> {
     while end < bytes.len() && is_ident(bytes[end]) {
         end += 1;
     }
-    if start == end {
-        return None;
-    }
-    text.get(start..end).map(str::to_owned)
+    (start != end).then_some((start, end))
 }
 
 /// Converts a zero-based UTF-16 LSP position to a byte offset in `text`.
@@ -1805,6 +1861,83 @@ mod tests {
         assert!(by_id(5)["result"].is_null());
         assert!(by_id(6)["result"].is_null());
         assert!(by_id(7)["result"].is_null());
+    }
+
+    #[test]
+    fn hover_resolves_local_and_imported_references() {
+        let dir =
+            std::env::temp_dir().join(format!("heddle-lsp-hover-refs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let a_text = "module alpha\nfn helper() -> f64 {\n    1.0\n}\n";
+        let b_text = "module beta\nuse alpha.{helper}\nfn local() -> f64 {\n    2.0\n}\nsprite Cat {\n    when flag {\n        say(helper() + local())\n    }\n}\n";
+        std::fs::write(dir.join("a.hd"), a_text).expect("write");
+        std::fs::write(dir.join("b.hd"), b_text).expect("write");
+        let root_uri = path_to_uri(&dir);
+        let b_uri = path_to_uri(&dir.join("b.hd"));
+        let hover = |id: i64, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": b_uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": root_uri}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": b_uri, "text": b_text}}
+            }),
+            hover(2, 7, 13),
+            hover(3, 7, 24),
+            hover(4, 0, 0),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+
+        let imported = by_id(2);
+        assert_eq!(
+            imported["result"]["contents"]["value"],
+            "```heddle\nfn helper() -> f64\n```"
+        );
+        assert_eq!(
+            imported["result"]["range"]["start"],
+            json!({"line": 7, "character": 12})
+        );
+        assert_eq!(
+            imported["result"]["range"]["end"],
+            json!({"line": 7, "character": 18})
+        );
+
+        let local = by_id(3);
+        assert_eq!(
+            local["result"]["contents"]["value"],
+            "```heddle\nfn local() -> f64\n```"
+        );
+        assert_eq!(
+            local["result"]["range"]["start"],
+            json!({"line": 7, "character": 23})
+        );
+
+        assert!(by_id(4)["result"].is_null());
     }
 
     #[test]
