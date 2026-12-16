@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use heddle_driver::{
     Diagnostic, SourceFile, analyze_files, check_text, check_workspace_files_with, collect_sources,
 };
-use heddle_hir::{Analysis, Def};
+use heddle_hir::{Analysis, Def, Ty};
 use serde_json::{Value, json};
 
 use crate::transport::{FrameReader, write_message};
@@ -99,6 +99,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "textDocumentSync": 1,
                         "documentSymbolProvider": true,
                         "workspaceSymbolProvider": true,
+                        "hoverProvider": true,
                     },
                     "serverInfo": {
                         "name": "heddle-lsp",
@@ -155,6 +156,22 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let result = self.workspace_symbols(query);
+                self.send_result(id, result)?;
+            }
+            ("textDocument/hover", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let result = match (uri, line, character) {
+                    (Some(uri), Some(line), Some(character)) => self.hover(uri, line, character),
+                    _ => Value::Null,
+                };
                 self.send_result(id, result)?;
             }
             ("textDocument/didClose", None) => {
@@ -294,6 +311,44 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 })
                 .collect(),
         )
+    }
+
+    /// Builds the `textDocument/hover` result for a zero-based UTF-16 position.
+    ///
+    /// A position on the name of a top-level struct, function or sprite returns its
+    /// declaration signature as markdown; anywhere else returns `null`.
+    fn hover(&self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri) else {
+            return Value::Null;
+        };
+        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
+            return Value::Null;
+        };
+        let Some(offset) = byte_offset(text, line, character) else {
+            return Value::Null;
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, text);
+        let analysis = analyze_files(&files);
+        let Some(file_index) = files.iter().position(|file| same_path(&file.path, &path)) else {
+            return Value::Null;
+        };
+        let Some(symbol) = module_symbols(&analysis, file_index)
+            .into_iter()
+            .find(|symbol| symbol.start <= offset && offset < symbol.end)
+        else {
+            return Value::Null;
+        };
+        json!({
+            "contents": {
+                "kind": "markdown",
+                "value": format!("```heddle\n{}\n```", symbol.signature),
+            },
+            "range": {
+                "start": position(text, symbol.start),
+                "end": position(text, symbol.end),
+            },
+        })
     }
 
     /// Builds the `workspace/symbol` result: every matching struct, function or sprite
@@ -442,6 +497,7 @@ struct FileSymbol<'a> {
     kind: u32,
     start: u32,
     end: u32,
+    signature: String,
 }
 
 /// Collects the structs, functions and sprites a module declares, in source order.
@@ -459,21 +515,41 @@ fn module_symbols<'a>(analysis: &'a Analysis, file_index: usize) -> Vec<FileSymb
         match def {
             Def::Struct(id) => {
                 if let Some(struct_def) = analysis.project.structs.get(id.0 as usize) {
+                    let mut signature = format!("struct {} {{", struct_def.name);
+                    for field in &struct_def.fields {
+                        signature.push_str(&format!(
+                            "\n    {}: {}",
+                            field.name,
+                            type_name(analysis, &field.ty)
+                        ));
+                    }
+                    signature.push_str("\n}");
                     symbols.push(FileSymbol {
                         name: &struct_def.name,
                         kind: SYMBOL_KIND_STRUCT,
                         start: struct_def.span.start(),
                         end: struct_def.span.end(),
+                        signature,
                     });
                 }
             }
             Def::Fn(id) => {
                 if let Some(fn_def) = analysis.project.fns.get(id.0 as usize) {
+                    let params: Vec<String> = fn_def
+                        .params
+                        .iter()
+                        .map(|param| format!("{}: {}", param.name, type_name(analysis, &param.ty)))
+                        .collect();
+                    let mut signature = format!("fn {}({})", fn_def.name, params.join(", "));
+                    if fn_def.ret != Ty::Unit {
+                        signature.push_str(&format!(" -> {}", type_name(analysis, &fn_def.ret)));
+                    }
                     symbols.push(FileSymbol {
                         name: &fn_def.name,
                         kind: SYMBOL_KIND_FUNCTION,
                         start: fn_def.span.start(),
                         end: fn_def.span.end(),
+                        signature,
                     });
                 }
             }
@@ -482,16 +558,76 @@ fn module_symbols<'a>(analysis: &'a Analysis, file_index: usize) -> Vec<FileSymb
     }
     for sprite_id in &module.sprites {
         if let Some(sprite) = analysis.project.sprites.get(sprite_id.0 as usize) {
+            let signature = if sprite.is_stage {
+                "stage".to_owned()
+            } else {
+                format!("sprite {}", sprite.name)
+            };
             symbols.push(FileSymbol {
                 name: &sprite.name,
                 kind: SYMBOL_KIND_CLASS,
                 start: sprite.span.start(),
                 end: sprite.span.end(),
+                signature,
             });
         }
     }
     symbols.sort_by_key(|symbol| symbol.start);
     symbols
+}
+
+/// Renders a type as Heddle source spells it.
+fn type_name(analysis: &Analysis, ty: &Ty) -> String {
+    match ty {
+        Ty::Error => "error".to_owned(),
+        Ty::Unknown => "_".to_owned(),
+        Ty::Unit => "unit".to_owned(),
+        Ty::Bool => "bool".to_owned(),
+        Ty::I64 => "i64".to_owned(),
+        Ty::F64 => "f64".to_owned(),
+        Ty::Str => "str".to_owned(),
+        Ty::List(inner) => format!("list<{}>", type_name(analysis, inner)),
+        Ty::Struct(id) => analysis
+            .project
+            .structs
+            .get(id.0 as usize)
+            .map_or_else(|| "struct".to_owned(), |item| item.name.clone()),
+        Ty::Enum(id) => analysis
+            .project
+            .enums
+            .get(id.0 as usize)
+            .map_or_else(|| "enum".to_owned(), |item| item.name.clone()),
+        Ty::Sprite(id) => analysis
+            .project
+            .sprites
+            .get(id.0 as usize)
+            .map_or_else(|| "sprite".to_owned(), |item| item.name.clone()),
+    }
+}
+
+/// Converts a zero-based UTF-16 LSP position to a byte offset in `text`.
+fn byte_offset(text: &str, line: usize, character: usize) -> Option<u32> {
+    let mut line_start = 0usize;
+    for (index, content) in text.split_inclusive('\n').enumerate() {
+        if index == line {
+            let mut units = 0usize;
+            let mut offset = 0usize;
+            for ch in content.chars() {
+                if units >= character || ch == '\n' || ch == '\r' {
+                    break;
+                }
+                let next = units + ch.len_utf16();
+                if next > character {
+                    break;
+                }
+                units = next;
+                offset += ch.len_utf8();
+            }
+            return u32::try_from(line_start + offset).ok();
+        }
+        line_start += content.len();
+    }
+    None
 }
 
 /// Builds one LSP `DocumentSymbol`.
@@ -628,6 +764,10 @@ mod tests {
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["workspaceSymbolProvider"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["hoverProvider"],
             true
         );
         assert_eq!(responses[1]["id"], 2);
@@ -1074,6 +1214,104 @@ mod tests {
             .filter_map(|symbol| symbol["name"].as_str())
             .collect();
         assert_eq!(names, vec!["alpha_fn", "beta_fn"]);
+    }
+
+    #[test]
+    fn hover_shows_declaration_signatures() {
+        let uri = "file:///tmp/hover.hd";
+        let text = "module demo\n\
+                    struct Vec2 {\n    x: f64\n    y: f64\n}\n\n\
+                    fn add(a: f64, b: f64) -> f64 {\n    a + b\n}\n\n\
+                    sprite Cat {\n    costume \"costume1\"\n    when flag {\n        say(\"hi\")\n    }\n}\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 1, "character": 8}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 6, "character": 4}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 10, "character": 8}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 0, "character": 0}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/not-open.hd"},
+                    "position": {"line": 0, "character": 0}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+
+        let structure = by_id(2);
+        assert_eq!(structure["result"]["contents"]["kind"], "markdown");
+        assert_eq!(
+            structure["result"]["contents"]["value"],
+            "```heddle\nstruct Vec2 {\n    x: f64\n    y: f64\n}\n```"
+        );
+        assert_eq!(
+            structure["result"]["range"]["start"],
+            json!({"line": 1, "character": 7})
+        );
+
+        let function = by_id(3);
+        assert_eq!(
+            function["result"]["contents"]["value"],
+            "```heddle\nfn add(a: f64, b: f64) -> f64\n```"
+        );
+
+        let sprite = by_id(4);
+        assert_eq!(
+            sprite["result"]["contents"]["value"],
+            "```heddle\nsprite Cat\n```"
+        );
+
+        assert!(by_id(5)["result"].is_null());
+        assert!(by_id(6)["result"].is_null());
     }
 
     #[test]
