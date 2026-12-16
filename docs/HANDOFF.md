@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   379 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `3ba96c9`, working tree clean, CI run
+>   [49786817850](https://github.com/NobleChicken97/heddle/actions/runs/49786817850) green
+>   (gate + build/determinism/real VM); 379 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** local hover — `textDocument/hover` shows `let value: f64`
 >   / `var ...` / `alpha: f64` for a local declaration or parameter before workspace
 >   lookup. Next slice handles completion after an unknown `::` namespace.
