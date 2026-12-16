@@ -228,7 +228,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "callHierarchyProvider": true,
                         "diagnosticProvider": {
                             "interFileDependencies": true,
-                            "workspaceDiagnostics": false,
+                            "workspaceDiagnostics": true,
                         },
                         "documentHighlightProvider": true,
                         "linkedEditingRangeProvider": true,
@@ -568,6 +568,10 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str);
                 let result = uri.map_or_else(|| json!([]), |uri| self.inlay_hints(uri));
+                self.send_result(id, result)?;
+            }
+            ("workspace/diagnostic", Some(id)) => {
+                let result = self.workspace_diagnostics();
                 self.send_result(id, result)?;
             }
             ("textDocument/diagnostic", Some(id)) => {
@@ -940,6 +944,54 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 "start": position(&text, start),
                 "end": position(&text, end),
             },
+        })
+    }
+
+    /// Builds the `workspace/diagnostic` result for the workspace sources.
+    ///
+    /// Every analysed workspace file becomes one `{ uri, kind: "full", items }` report
+    /// sorted by URI, using the open document's URI when open and the file URI otherwise;
+    /// diagnostics come from the whole-workspace analysis with open-buffer overlays
+    /// winning. An empty workspace yields `{ items: [] }`.
+    fn workspace_diagnostics(&mut self) -> Value {
+        let files = self.workspace_sources();
+        if files.is_empty() {
+            return json!({"items": []});
+        }
+        let open_paths = self.open_paths();
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!({"items": []});
+        };
+        let mut by_path: BTreeMap<PathBuf, Vec<Diagnostic>> = BTreeMap::new();
+        for diagnostic in diagnostics_from_analysis(&cache.files, &cache.analysis) {
+            by_path
+                .entry(diagnostic.path.clone())
+                .or_default()
+                .push(diagnostic);
+        }
+        let mut reports: Vec<(String, Value)> = Vec::new();
+        for file in &cache.files {
+            let uri = open_paths
+                .iter()
+                .find(|(_, path)| same_path(path, &file.path))
+                .map(|(uri, _)| uri.clone())
+                .unwrap_or_else(|| path_to_uri(&file.path));
+            let diagnostics = by_path.remove(&file.path).unwrap_or_default();
+            reports.push((
+                uri.clone(),
+                json!({
+                    "uri": uri,
+                    "kind": "full",
+                    "items": lsp_diagnostics(&file.text, &diagnostics),
+                }),
+            ));
+        }
+        reports.sort_by(|left, right| left.0.cmp(&right.0));
+        json!({
+            "items": reports
+                .into_iter()
+                .map(|(_, report)| report)
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -3066,7 +3118,7 @@ mod tests {
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["diagnosticProvider"],
-            json!({"interFileDependencies": true, "workspaceDiagnostics": false})
+            json!({"interFileDependencies": true, "workspaceDiagnostics": true})
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["documentHighlightProvider"],
@@ -5906,6 +5958,93 @@ mod tests {
         );
         assert_eq!(response(3)["result"], json!({"kind": "full", "items": []}));
         assert_eq!(response(4)["result"], json!({"kind": "full", "items": []}));
+    }
+
+    #[test]
+    fn workspace_diagnostic_reports_every_workspace_file() {
+        let dir = std::env::temp_dir().join(format!("heddle-lsp-pull-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let a_text = "module a\nuse b.{f}\nfn g() -> str {f(1)}\n";
+        let b_text = "module b\nfn f() -> str {\n    \"x\"\n}\n";
+        std::fs::write(dir.join("a.hd"), a_text).expect("write");
+        std::fs::write(dir.join("b.hd"), b_text).expect("write");
+        let root_uri = path_to_uri(&dir);
+        let a_uri = path_to_uri(&dir.join("a.hd"));
+        let b_uri = path_to_uri(&dir.join("b.hd"));
+        let (code, responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": root_uri}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "workspace/diagnostic"
+            }),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!({
+                "items": [
+                    {
+                        "uri": a_uri,
+                        "kind": "full",
+                        "items": [{
+                            "range": {
+                                "start": {"line": 2, "character": 15},
+                                "end": {"line": 2, "character": 19}
+                            },
+                            "severity": 1,
+                            "source": "heddle",
+                            "message": "`f` takes 0 argument(s), found 1"
+                        }]
+                    },
+                    {
+                        "uri": b_uri,
+                        "kind": "full",
+                        "items": []
+                    }
+                ]
+            })
+        );
+        let (empty_code, empty_responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "workspace/diagnostic"
+            }),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(empty_code, 0);
+        let empty = empty_responses
+            .iter()
+            .find(|message| message["id"] == 2)
+            .expect("response");
+        assert_eq!(empty["result"], json!({"items": []}));
     }
 
     #[test]
