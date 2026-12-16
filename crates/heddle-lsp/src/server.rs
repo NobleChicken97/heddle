@@ -160,6 +160,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "completionProvider": {},
                         "signatureHelpProvider": {},
                         "documentHighlightProvider": true,
+                        "foldingRangeProvider": true,
                         "documentFormattingProvider": true,
                         "definitionProvider": true,
                         "referencesProvider": true,
@@ -306,6 +307,13 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     }
                     _ => Value::Null,
                 };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/foldingRange", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let result = uri.map_or_else(|| json!([]), |uri| self.folding_ranges(uri));
                 self.send_result(id, result)?;
             }
             ("textDocument/documentHighlight", Some(id)) => {
@@ -874,6 +882,40 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "range": {"start": start, "end": end},
                     })
                 })
+                .collect(),
+        )
+    }
+
+    /// Builds the `textDocument/foldingRange` result for an open document.
+    ///
+    /// Lexing the document gives every `{` and `}` token; a stack matches them into one
+    /// `FoldingRange` per block that spans more than one line, sorted by `startLine`.
+    /// One-line blocks and unclosed braces produce no range.
+    fn folding_ranges(&self, uri: &str) -> Value {
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let mut stack: Vec<usize> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for token in lex(text).tokens {
+            match token.kind {
+                TokenKind::LBrace => stack.push(line_number(text, token.span.start())),
+                TokenKind::RBrace => {
+                    if let Some(start) = stack.pop() {
+                        let end = line_number(text, token.span.start());
+                        if end > start {
+                            ranges.push((start, end));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ranges.sort_by_key(|(start, _)| *start);
+        Value::Array(
+            ranges
+                .into_iter()
+                .map(|(start, end)| json!({"startLine": start, "endLine": end}))
                 .collect(),
         )
     }
@@ -1470,6 +1512,17 @@ fn document_symbol(text: &str, name: &str, kind: u32, start: u32, end: u32) -> V
     })
 }
 
+/// The zero-based line containing `offset`.
+fn line_number(text: &str, offset: u32) -> usize {
+    let mut offset = usize::try_from(offset)
+        .unwrap_or(text.len())
+        .min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    text[..offset].bytes().filter(|byte| *byte == b'\n').count()
+}
+
 /// Converts a byte offset to a zero-based LSP position (`character` in UTF-16 units).
 fn position(text: &str, offset: u32) -> Value {
     let mut offset = usize::try_from(offset)
@@ -1604,6 +1657,10 @@ mod tests {
         assert!(responses[0]["result"]["capabilities"]["signatureHelpProvider"].is_object());
         assert_eq!(
             responses[0]["result"]["capabilities"]["documentHighlightProvider"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["foldingRangeProvider"],
             true
         );
         assert_eq!(
@@ -2927,6 +2984,67 @@ mod tests {
         assert!(response(4).is_null(), "invalid identifier should be null");
         assert!(response(5).is_null(), "keyword should be null");
         assert!(response(6).is_null(), "unresolved name should be null");
+    }
+
+    #[test]
+    fn folding_ranges_span_multiline_brace_blocks() {
+        let uri = "file:///tmp/fold.hd";
+        let bad_uri = "file:///tmp/fold-bad.hd";
+        let text = "module demo\nsprite Cat {\n    when flag {\n        if x > 0 {\n            say(\"hi\")\n        }\n    }\n}\nfn one() {}\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": bad_uri,
+                    "text": "module bad\nfn f() {\n    let x = 1\n"
+                }}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/foldingRange",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/foldingRange",
+                "params": {"textDocument": {"uri": bad_uri}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/foldingRange",
+                "params": {"textDocument": {"uri": "file:///tmp/fold-unknown.hd"}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        let ranges = response(2)["result"].as_array().expect("ranges");
+        assert_eq!(
+            ranges,
+            &vec![
+                json!({"startLine": 1, "endLine": 7}),
+                json!({"startLine": 2, "endLine": 6}),
+                json!({"startLine": 3, "endLine": 5}),
+            ]
+        );
+        assert_eq!(response(3)["result"], json!([]));
+        assert_eq!(response(4)["result"], json!([]));
     }
 
     #[test]
