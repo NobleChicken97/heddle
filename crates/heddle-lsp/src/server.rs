@@ -192,6 +192,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                                 "tokenModifiers": [],
                             },
                             "full": true,
+                            "range": true,
                         },
                     },
                     "serverInfo": {
@@ -360,8 +361,29 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str);
                 let result = match uri {
-                    Some(uri) => self.semantic_tokens(uri),
+                    Some(uri) => self.semantic_tokens(uri, None),
                     None => json!({"data": []}),
+                };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/semanticTokens/range", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let bounds = message.pointer("/params/range").and_then(|range| {
+                    let start = range.get("start")?;
+                    let end = range.get("end")?;
+                    Some((
+                        (
+                            start.get("line")?.as_u64()?,
+                            start.get("character")?.as_u64()?,
+                        ),
+                        (end.get("line")?.as_u64()?, end.get("character")?.as_u64()?),
+                    ))
+                });
+                let result = match (uri, bounds) {
+                    (Some(uri), Some(bounds)) => self.semantic_tokens(uri, Some(bounds)),
+                    _ => json!({"data": []}),
                 };
                 self.send_result(id, result)?;
             }
@@ -986,18 +1008,40 @@ impl<R: BufRead, W: Write> Server<R, W> {
         )
     }
 
-    /// Builds the `textDocument/semanticTokens/full` result for an open document.
+    /// Builds a `textDocument/semanticTokens` result for an open document.
     ///
     /// Lexing the document with `heddle-syntax` yields every token; whitespace, EOF,
     /// errors and punctuation are skipped, comments are `comment`, keywords `keyword`,
     /// strings `string`, numbers `number`, and identifiers resolve through the file
     /// module to `function`/`type`/`class` for a function/struct/sprite or `variable`
     /// otherwise. Tokens are encoded as five integers (delta line, delta start character
-    /// in UTF-16, UTF-16 length, legend index, 0 modifiers) in token order. An unknown
-    /// URI yields an empty data array.
-    fn semantic_tokens(&mut self, uri: &str) -> Value {
+    /// in UTF-16, UTF-16 length, legend index, 0 modifiers) in token order. When a
+    /// requested range is given only tokens whose span lies inside it are kept. An
+    /// unknown URI yields an empty data array.
+    fn semantic_tokens(
+        &mut self,
+        uri: &str,
+        requested_range: Option<((u64, u64), (u64, u64))>,
+    ) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
             return json!({"data": []});
+        };
+        let byte_range = match requested_range {
+            None => None,
+            Some(((start_line, start_character), (end_line, end_character))) => {
+                let start = usize::try_from(start_line)
+                    .ok()
+                    .zip(usize::try_from(start_character).ok())
+                    .and_then(|(line, character)| byte_offset(&text, line, character));
+                let end = usize::try_from(end_line)
+                    .ok()
+                    .zip(usize::try_from(end_character).ok())
+                    .and_then(|(line, character)| byte_offset(&text, line, character));
+                let (Some(start), Some(end)) = (start, end) else {
+                    return json!({"data": []});
+                };
+                Some((start, end))
+            }
         };
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, &text);
@@ -1020,6 +1064,11 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let mut previous_line = 0u32;
         let mut previous_character = 0u32;
         for token in lex(&text).tokens {
+            if let Some((range_start, range_end)) = byte_range {
+                if token.span.start() < range_start || token.span.end() > range_end {
+                    continue;
+                }
+            }
             let token_type = match token.kind {
                 TokenKind::Whitespace | TokenKind::Eof | TokenKind::Error => continue,
                 TokenKind::LineComment | TokenKind::BlockComment => SEMANTIC_COMMENT,
@@ -2095,6 +2144,10 @@ mod tests {
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["semanticTokensProvider"]["full"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["semanticTokensProvider"]["range"],
             true
         );
         assert_eq!(responses[1]["id"], 2);
@@ -3585,6 +3638,82 @@ mod tests {
             ]
         );
         assert_eq!(response(3)["result"], json!({"data": []}));
+    }
+
+    #[test]
+    fn semantic_tokens_range_keeps_only_tokens_inside_the_range() {
+        let uri = "file:///tmp/semantic-range.hd";
+        let text = "module demo\n\
+                    // note\n\
+                    fn run() -> f64 {\n\
+                    \x20   42\n\
+                    }\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/semanticTokens/range",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 1, "character": 0},
+                        "end": {"line": 2, "character": 6}
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/semanticTokens/range",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 3, "character": 4},
+                        "end": {"line": 3, "character": 4}
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/semanticTokens/range",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/semantic-range-unknown.hd"},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 1, "character": 0}
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/semanticTokens/range",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!({"data": [1, 0, 7, 0, 0, 1, 0, 2, 1, 0, 0, 3, 3, 4, 0]})
+        );
+        assert_eq!(response(3)["result"], json!({"data": []}));
+        assert_eq!(response(4)["result"], json!({"data": []}));
+        assert_eq!(response(5)["result"], json!({"data": []}));
     }
 
     #[test]

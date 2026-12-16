@@ -1,15 +1,12 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `2b35ae9`, working tree clean, CI run
->   [49737154641](https://github.com/NobleChicken97/heddle/actions/runs/49737154641) green
->   (gate + build/determinism/real VM); 361 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/linkedEditingRange` resolves the identifier
->   at the position through its file module to a struct, function or sprite declaration
->   and returns every same-file identifier range resolving to it plus the identifier
->   `wordPattern`, or `null` for keywords, unresolved names and unknown URIs. Next slice
->   adds `textDocument/semanticTokens/range`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   362 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/semanticTokens/range` classifies tokens
+>   exactly as the full request does and returns the delta-encoded array filtered to
+>   tokens whose span lies inside the requested UTF-16 range; an unknown URI, empty range
+>   or missing range returns `{"data": []}`. Next slice adds `textDocument/moniker`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +72,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 361 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 362 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  36 lsp (34 unit plus the 2 stdio process tests).
+  37 lsp (35 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +250,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/semanticTokens/range`.** `heddle-lsp` advertises
+  `semanticTokensProvider` with `range: true` and answers
+  `textDocument/semanticTokens/range` by reusing the full-request lexer and classifier
+  while keeping only tokens whose byte span lies inside the requested zero-based UTF-16
+  range, returning the same five-integer delta encoding; an unknown URI, an empty range
+  or a request without `range` yields `{"data": []}`. Server unit tests cover a range
+  with a comment and keyword inside and outside tokens excluded, an empty range, a
+  missing range and an unknown URI (362 tests).
 - **M8: LSP `textDocument/linkedEditingRange`.** `heddle-lsp` advertises
   `linkedEditingRangeProvider: true` and answers `textDocument/linkedEditingRange` by
   resolving the identifier at the zero-based UTF-16 position through its file module to a
@@ -1216,16 +1221,16 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/semanticTokens/range`.** Set `range: true` in
-   `semanticTokensProvider` and answer `textDocument/semanticTokens/range` by lexing the
-   open document, classifying tokens exactly as `textDocument/semanticTokens/full` does,
-   keeping only tokens whose span lies inside the requested `range` (byte offsets derived
-   from its zero-based UTF-16 `start`/`end`), and returning `{"data": [...]}` with the same
-   five-integer delta encoding in token order; an unknown URI, an empty range or a request
-   without `range` returns `{"data": []}`. Tests cover a range containing a comment and a
-   keyword while excluding tokens outside it, an empty range and an unknown URI; keep
-   every existing test green and update "What just landed", README status, PLAN and the
-   test count.
+1. **M8: LSP `textDocument/moniker`.** Advertise `monikerProvider: true` and answer
+   `textDocument/moniker` for a zero-based UTF-16 position by resolving the identifier at
+   the cursor through its file module to a struct, function or sprite declaration and
+   returning a one-element array `[{"scheme": "heddle", "identifier":
+   "heddle/<declaring module path>/<kind>/<name>", "unique": "document"}]` with `kind` one
+   of `struct`, `function` or `sprite`, or `[]` for unknown URIs, non-identifier
+   positions, keywords, unresolved names and non-declaration definitions. Tests cover a
+   same-file declaration, an imported reference (using the declaring module path), a
+   keyword, an unresolved name and an unknown URI; keep every existing test green and
+   update "What just landed", README status, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1284,9 +1289,9 @@ it if asynchronous tests become supported.
   brace block fold ranges), `textDocument/prepareRename` (the identifier range and
   placeholder for a resolved declaration), `textDocument/semanticTokens/full` (the
   delta-encoded UTF-16 token array against the advertised legend),
-  `textDocument/selectionRange` (identifier/brace-block chains up to the document) and
+  `textDocument/selectionRange` (identifier/brace-block chains up to the document),
   `textDocument/linkedEditingRange` (same-file resolved identifier ranges plus word
-  pattern);
+  pattern) and `textDocument/semanticTokens/range` (range-filtered token array);
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close and rebuilt for a different root), and an
   edit re-parses only changed or new files from the path+text parse cache, but resolution

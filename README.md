@@ -149,9 +149,11 @@ and every build is byte-for-byte reproducible.
 > list, `textDocument/documentHighlight` marks every identifier in the open document
 > that resolves to the same struct, function or sprite declaration, and
 > `textDocument/foldingRange` returns fold ranges for multi-line brace blocks, and
-> `textDocument/semanticTokens/full` returns the delta-encoded token array classified
-> against the advertised legend (comments, keywords, strings, numbers, and identifiers
-> resolved to functions, types, classes or variables), and `textDocument/selectionRange`
+> `textDocument/semanticTokens/full` and `textDocument/semanticTokens/range` return the
+> delta-encoded token array classified against the advertised legend (comments, keywords,
+> strings, numbers, and identifiers resolved to functions, types, classes or variables),
+> with the range request keeping only tokens inside the given range, and
+> `textDocument/selectionRange`
 > climbs from the identifier or brace block at a position through enclosing blocks to the
 > whole document, and `textDocument/linkedEditingRange` returns every same-file range that
 > resolves to the declaration under the cursor with an identifier word pattern. The server
