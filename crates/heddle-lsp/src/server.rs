@@ -9,7 +9,7 @@ use heddle_driver::{
     formatted,
 };
 use heddle_hir::{Analysis, Def, FnDef, SpriteDef, StructDef, Ty};
-use heddle_syntax::{TokenKind, lex};
+use heddle_syntax::{SyntaxKind, TokenKind, lex, parse};
 use serde_json::{Value, json};
 
 use crate::transport::{FrameReader, write_message};
@@ -173,6 +173,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "linkedEditingRangeProvider": true,
                         "monikerProvider": true,
                         "foldingRangeProvider": true,
+                        "documentLinkProvider": { "resolveProvider": false },
                         "selectionRangeProvider": true,
                         "documentFormattingProvider": true,
                         "definitionProvider": true,
@@ -246,6 +247,13 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 for uri in open_uris {
                     self.publish_diagnostics(&uri)?;
                 }
+            }
+            ("textDocument/documentLink", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let result = uri.map_or_else(|| json!([]), |uri| self.document_links(uri));
+                self.send_result(id, result)?;
             }
             ("textDocument/documentSymbol", Some(id)) => {
                 let uri = message
@@ -634,6 +642,87 @@ impl<R: BufRead, W: Write> Server<R, W> {
             }
         }
         plan
+    }
+
+    /// Builds the `textDocument/documentLink` result for an open document.
+    ///
+    /// Each `use` module path that resolves to a workspace module links to that
+    /// module's file URI over the path's zero-based UTF-16 range. Unresolved modules
+    /// and documents without `use` declarations yield no links; an unknown URI yields
+    /// an empty list.
+    fn document_links(&mut self, uri: &str) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return json!([]);
+        };
+        let parsed = parse(&text);
+        let mut imports: Vec<(String, u32, u32)> = Vec::new();
+        for node in parsed.syntax().descendants() {
+            if node.kind() != SyntaxKind::UseDecl {
+                continue;
+            }
+            let Some(path_node) = node
+                .children()
+                .find(|child| child.kind() == SyntaxKind::Path)
+            else {
+                continue;
+            };
+            let mut segments: Vec<String> = Vec::new();
+            let mut range: Option<(u32, u32)> = None;
+            for token in path_node
+                .children_with_tokens()
+                .filter_map(|element| element.into_token())
+                .filter(|token| !token.kind().is_trivia())
+            {
+                let token_range = token.text_range();
+                let start: u32 = token_range.start().into();
+                let end: u32 = token_range.end().into();
+                range = Some(match range {
+                    None => (start, end),
+                    Some((first, _)) => (first, end),
+                });
+                if token.kind() == SyntaxKind::Ident {
+                    segments.push(token.text().to_owned());
+                }
+            }
+            let key = segments.join("/");
+            if let Some((start, end)) = range.filter(|_| !key.is_empty()) {
+                imports.push((key, start, end));
+            }
+        }
+        if imports.is_empty() {
+            return json!([]);
+        }
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!([]);
+        };
+        let targets: BTreeMap<String, PathBuf> = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .filter_map(|module| {
+                cache
+                    .files
+                    .get(module.file)
+                    .map(|file| (module.path.key(), file.path.clone()))
+            })
+            .collect();
+        let links: Vec<Value> = imports
+            .into_iter()
+            .filter_map(|(key, start, end)| {
+                let target = targets.get(&key)?;
+                Some(json!({
+                    "range": {
+                        "start": position(&text, start),
+                        "end": position(&text, end),
+                    },
+                    "target": path_to_uri(target),
+                }))
+            })
+            .collect();
+        json!(links)
     }
 
     /// Builds the `textDocument/documentSymbol` result for an open document.
@@ -2270,6 +2359,10 @@ mod tests {
             true
         );
         assert_eq!(
+            responses[0]["result"]["capabilities"]["documentLinkProvider"]["resolveProvider"],
+            false
+        );
+        assert_eq!(
             responses[0]["result"]["capabilities"]["selectionRangeProvider"],
             true
         );
@@ -2503,6 +2596,77 @@ mod tests {
                 .is_some_and(|message| message.contains("cannot find `f` in module `b`"))),
             "{diagnostics:?}"
         );
+    }
+
+    #[test]
+    fn document_links_resolve_use_module_paths_to_workspace_files() {
+        let dir = std::env::temp_dir().join(format!("heddle-lsp-links-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("p")).expect("temp dir");
+        let a_text = "module a\nuse b.{f}\nuse p/c.{g}\nuse ghost.{h}\nfn run() -> f64 {\n    f() + g()\n}\n";
+        std::fs::write(dir.join("a.hd"), a_text).expect("write");
+        std::fs::write(dir.join("b.hd"), "module b\nfn f() -> f64 {\n    1\n}\n").expect("write");
+        std::fs::write(
+            dir.join("p").join("c.hd"),
+            "module p/c\nfn g() -> f64 {\n    2\n}\n",
+        )
+        .expect("write");
+        let root_uri = path_to_uri(&dir);
+        let a_uri = path_to_uri(&dir.join("a.hd"));
+        let b_uri = path_to_uri(&dir.join("b.hd"));
+        let c_uri = path_to_uri(&dir.join("p").join("c.hd"));
+
+        let (code, responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": root_uri}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/documentLink",
+                "params": {"textDocument": {"uri": a_uri}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/documentLink",
+                "params": {"textDocument": {"uri": "file:///tmp/missing-links.hd"}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(code, 0);
+        let response = responses
+            .iter()
+            .find(|message| message["id"] == 2)
+            .expect("documentLink response");
+        let links = response["result"].as_array().expect("links");
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert_eq!(
+            links[0]["range"]["start"],
+            json!({"line": 1, "character": 4})
+        );
+        assert_eq!(links[0]["range"]["end"], json!({"line": 1, "character": 5}));
+        assert_eq!(links[0]["target"], b_uri);
+        assert_eq!(
+            links[1]["range"]["start"],
+            json!({"line": 2, "character": 4})
+        );
+        assert_eq!(links[1]["range"]["end"], json!({"line": 2, "character": 7}));
+        assert_eq!(links[1]["target"], c_uri);
+        let unknown = responses
+            .iter()
+            .find(|message| message["id"] == 3)
+            .expect("unknown documentLink response");
+        assert_eq!(unknown["result"], json!([]));
     }
 
     #[test]

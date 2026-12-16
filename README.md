@@ -160,7 +160,8 @@ and every build is byte-for-byte reproducible.
 > whole document, and `textDocument/linkedEditingRange` returns every same-file range that
 > resolves to the declaration under the cursor with an identifier word pattern, and
 > `textDocument/moniker` returns a `heddle` moniker naming the resolved declaration's
-> module path, kind and name. The server
+> module path, kind and name, and `textDocument/documentLink` links each `use` module path
+> that resolves in the workspace to that module's file URI. The server
 > caches the last workspace inputs
 > (root plus each analysed file's path and text) and their `Analysis`, reusing it when the
 > inputs are identical and invalidating on open, change, close and a watched-file change,

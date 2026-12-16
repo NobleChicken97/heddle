@@ -5,9 +5,9 @@
 //! `textDocument/publishDiagnostics` on `didOpen`/`didChange`/`didClose` and
 //! `workspace/didChangeWatchedFiles`,
 //! `textDocument/documentSymbol`, `workspace/symbol`, `textDocument/hover`,
-//! `textDocument/completion`, `textDocument/formatting` and
-//! `textDocument/definition`, backed by `heddle-driver` analysis and
-//! formatting.
+//! `textDocument/completion`, `textDocument/formatting`, `textDocument/definition` and
+//! `textDocument/documentLink` for resolved module imports, backed by `heddle-driver`
+//! analysis and formatting.
 
 pub mod server;
 pub mod transport;

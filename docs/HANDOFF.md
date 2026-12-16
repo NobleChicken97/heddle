@@ -1,14 +1,11 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `a032268`, working tree clean, CI run
->   [49741949128](https://github.com/NobleChicken97/heddle/actions/runs/49741949128) green
->   (gate + build/determinism/real VM); 365 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `workspace/didChangeWatchedFiles` invalidates the cached
->   workspace `Analysis` and republishes diagnostics for the open documents, so a watched
->   file changed on disk updates an open importer (open-buffer overlays still win). Next
->   slice handles `textDocument/documentLink` for module imports.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   366 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/documentLink` links each resolved `use`
+>   module path to its workspace module file URI through the workspace analysis; unresolved
+>   modules yield no link. Next slice handles `textDocument/semanticTokens/full/delta`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -74,9 +71,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 365 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 366 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  40 lsp (38 unit plus the 2 stdio process tests).
+  41 lsp (39 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -252,6 +249,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/documentLink` for module imports.** `heddle-lsp` advertises
+  `documentLinkProvider: { resolveProvider: false }` and answers
+  `textDocument/documentLink` by parsing the open document and, for each `use` module
+  path that resolves through the workspace analysis to a module, returning a link with
+  the path token's zero-based UTF-16 range and the resolved module file's URI; unresolved
+  modules are omitted and an unknown URI returns `[]`. A server unit test opens a temp
+  workspace importing a top-level and a nested module plus an unresolved one and asserts
+  both links' exact ranges and targets and the unknown-URI empty result (366 tests).
 - **M8: LSP `workspace/didChangeWatchedFiles`.** The server handles the
   `workspace/didChangeWatchedFiles` notification (no response) by dropping the cached
   workspace `Analysis` and republishing diagnostics through the existing plan for every
@@ -1247,18 +1252,17 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/documentLink` for module imports.** Advertise
-   `documentLinkProvider: { resolveProvider: false }` and answer
-   `textDocument/documentLink` for an open document by lexing/parsing its `use` declarations
-   and returning a `DocumentLink` whose `range` covers each module-path token and whose
-   `target` is the file URI of the resolved `.hd` module under the workspace root (append
-   `.hd` to the slash-separated module path; a module name already ending in `.hd` is not
-   doubled). Leave imports with no matching workspace file out of the result, and return an
-   empty array for an unknown URI or a document without `use` declarations. Tests create a
-   temp workspace with `a.hd` importing `b` and `p/c`, open `a.hd`, assert links for both
-   resolved paths with exact zero-based UTF-16 ranges and file URIs, omit an unresolved
-   module and return `[]` for an unknown URI; keep every existing test green, update the
-   capability assertions, "What just landed", README status, PLAN and the test count.
+1. **M8: LSP `textDocument/semanticTokens/full/delta`.** Advertise
+   `semanticTokensProvider.full: { delta: true }` (keeping `range: true`), keep the last
+   full token array and a content-derived `resultId` per open document, and answer
+   `textDocument/semanticTokens/full/delta` with the full `{ resultId, data }` when
+   `previousResultId` is missing or stale, otherwise a `{ resultId, edits }` splice
+   computed against the previous token array (or empty `edits` when unchanged). Invalidate
+   stored tokens on `didOpen`/`didChange`/`didClose` and `workspace/didChangeWatchedFiles`.
+   Tests request full, then delta after an edit with the returned id and assert the edited
+   token data, request delta with a stale id and assert full data, and keep existing token
+   tests and capability assertions green; update "What just landed", README, PLAN and the
+   test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1320,7 +1324,8 @@ it if asynchronous tests become supported.
   `textDocument/selectionRange` (identifier/brace-block chains up to the document),
   `textDocument/linkedEditingRange` (same-file resolved identifier ranges plus word
   pattern), `textDocument/semanticTokens/range` (range-filtered token array) and
-  `textDocument/moniker` (module-path declaration monikers);
+  `textDocument/moniker` (module-path declaration monikers) and
+  `textDocument/documentLink` (resolved `use` module paths to workspace module files);
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close, on `workspace/didChangeWatchedFiles` and
   rebuilt for a different root), and an
