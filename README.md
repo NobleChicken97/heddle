@@ -164,7 +164,9 @@ and every build is byte-for-byte reproducible.
 > resolves to a workspace function, `textDocument/prepareCallHierarchy` returns a
 > workspace function's `CallHierarchyItem` (declaration range, name selection range) and
 > `callHierarchy/incomingCalls` / `callHierarchy/outgoingCalls` list calling and called
-> workspace functions with grouped call-site name ranges, and
+> workspace functions with grouped call-site name ranges, `textDocument/diagnostic`
+> returns `{ kind: "full", items }` for an open document pulled from the same
+> workspace-analysis diagnostics as the push path, and
 > `textDocument/selectionRange`
 > climbs from the identifier or brace block at a position through enclosing blocks to the
 > whole document, and `textDocument/linkedEditingRange` returns every same-file range that

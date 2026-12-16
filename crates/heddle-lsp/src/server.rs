@@ -226,6 +226,10 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "signatureHelpProvider": {},
                         "inlayHintProvider": true,
                         "callHierarchyProvider": true,
+                        "diagnosticProvider": {
+                            "interFileDependencies": true,
+                            "workspaceDiagnostics": false,
+                        },
                         "documentHighlightProvider": true,
                         "linkedEditingRangeProvider": true,
                         "monikerProvider": true,
@@ -564,6 +568,16 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str);
                 let result = uri.map_or_else(|| json!([]), |uri| self.inlay_hints(uri));
+                self.send_result(id, result)?;
+            }
+            ("textDocument/diagnostic", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let result = uri.map_or_else(
+                    || json!({"kind": "full", "items": []}),
+                    |uri| self.document_diagnostics(uri),
+                );
                 self.send_result(id, result)?;
             }
             ("textDocument/prepareCallHierarchy", Some(id)) => {
@@ -926,6 +940,37 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 "start": position(&text, start),
                 "end": position(&text, end),
             },
+        })
+    }
+
+    /// Builds the `textDocument/diagnostic` pull-diagnostics result for an open document.
+    ///
+    /// Uses the same inputs as the push path: when the document lies inside the
+    /// workspace sources the whole-workspace analysis supplies this file's diagnostics
+    /// (open-buffer overlays win); otherwise `check_text` analyses it alone. The reply is
+    /// `{ kind: "full", items: [...] }` in LSP diagnostic shape; an unknown URI yields an
+    /// empty item list.
+    fn document_diagnostics(&mut self, uri: &str) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return json!({"kind": "full", "items": []});
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_sources();
+        let covered = files.iter().any(|file| same_path(&file.path, &path));
+        let diagnostics = if covered {
+            let Some(cache) = self.analysis_cache(files) else {
+                return json!({"kind": "full", "items": []});
+            };
+            diagnostics_from_analysis(&cache.files, &cache.analysis)
+                .into_iter()
+                .filter(|diagnostic| same_path(&diagnostic.path, &path))
+                .collect()
+        } else {
+            check_text(&path, &text)
+        };
+        json!({
+            "kind": "full",
+            "items": lsp_diagnostics(&text, &diagnostics),
         })
     }
 
@@ -3018,6 +3063,10 @@ mod tests {
         assert_eq!(
             responses[0]["result"]["capabilities"]["callHierarchyProvider"],
             true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["diagnosticProvider"],
+            json!({"interFileDependencies": true, "workspaceDiagnostics": false})
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["documentHighlightProvider"],
@@ -5793,6 +5842,70 @@ mod tests {
             }])
         );
         assert_eq!(response(11)["result"], json!([]));
+    }
+
+    #[test]
+    fn document_diagnostic_pulls_cross_file_errors() {
+        let a_uri = "file:///tmp/pull-a.hd";
+        let b_uri = "file:///tmp/pull-b.hd";
+        let a_text =
+            "module a\nuse b.{f}\nsprite Cat {\n    when flag {\n        say(f(1))\n    }\n}\n";
+        let b_text = "module b\nfn f() -> str {\n    \"x\"\n}\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": b_uri, "text": b_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/diagnostic",
+                "params": {"textDocument": {"uri": a_uri}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/diagnostic",
+                "params": {"textDocument": {"uri": b_uri}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/diagnostic",
+                "params": {"textDocument": {"uri": "file:///tmp/pull-unknown.hd"}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(response(2)["result"]["kind"], "full");
+        assert_eq!(
+            response(2)["result"]["items"],
+            json!([{
+                "range": {
+                    "start": {"line": 4, "character": 12},
+                    "end": {"line": 4, "character": 16}
+                },
+                "severity": 1,
+                "source": "heddle",
+                "message": "`f` takes 0 argument(s), found 1"
+            }])
+        );
+        assert_eq!(response(3)["result"], json!({"kind": "full", "items": []}));
+        assert_eq!(response(4)["result"], json!({"kind": "full", "items": []}));
     }
 
     #[test]

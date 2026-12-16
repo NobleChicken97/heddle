@@ -1,15 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `67d7bfa`, working tree clean, CI run
->   [49777571364](https://github.com/NobleChicken97/heddle/actions/runs/49777571364) green
->   (gate + build/determinism/real VM); 369 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** LSP call hierarchy — `textDocument/prepareCallHierarchy`
->   returns a workspace-function `CallHierarchyItem` (declaration range, name selection
->   range, module+name `data`), and `callHierarchy/incomingCalls` / `outgoingCalls` list
->   calling/called workspace functions with grouped call-site `fromRanges`;
->   `callHierarchyProvider: true` is advertised. Next slice handles pull diagnostics.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   370 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** LSP pull diagnostics — `diagnosticProvider`
+>   (`interFileDependencies: true`, `workspaceDiagnostics: false`) and
+>   `textDocument/diagnostic` return `{ kind: "full", items }` for an open document from
+>   the workspace analysis (falling back to `check_text` outside the workspace, empty for
+>   unknown URIs). Next slice handles `workspace/diagnostic`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 369 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 370 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  44 lsp (42 unit plus the 2 stdio process tests).
+  45 lsp (43 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +251,16 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP pull diagnostics (`textDocument/diagnostic`).** `heddle-lsp` advertises
+  `diagnosticProvider: { interFileDependencies: true, workspaceDiagnostics: false }` and
+  answers `textDocument/diagnostic` for an open document from the same inputs as the push
+  path: when the document is in the workspace sources the whole-workspace analysis
+  supplies this file's diagnostics (open-buffer overlays win), otherwise `check_text`
+  analyses it alone, and the reply is `{ kind: "full", items: [...] }` in LSP diagnostic
+  shape; unknown URIs yield an empty item list. Push diagnostics are unchanged. A server
+  unit test opens two files with a cross-file arity error and asserts the item's message
+  and exact range on the caller, an empty item list for the clean imported file and an
+  unknown URI (370 tests).
 - **M8: LSP call hierarchy.** `heddle-lsp` advertises `callHierarchyProvider: true` and
   answers `textDocument/prepareCallHierarchy` by resolving the identifier at a position
   through the file module to a workspace function, returning one `CallHierarchyItem`
@@ -1292,17 +1300,16 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP pull diagnostics (`textDocument/diagnostic`).** Advertise
-   `diagnosticProvider: { interFileDependencies: true, workspaceDiagnostics: false }` and
-   answer `textDocument/diagnostic` for an open document by running the same
-   workspace-analysis diagnostic inputs the push path uses (open-buffer overlays win),
-   returning `{ kind: "full", items: [...] }` with `lsp_diagnostics`-shaped items
-   (severity, source, message, zero-based UTF-16 range) for that document's path, falling
-   back to `check_text` when the document is outside the workspace and returning
-   `{ kind: "full", items: [] }` for an unknown URI. Keep push diagnostics unchanged.
-   Tests open two files with a cross-file type error and assert the returned item's
-   message and exact range on each file plus the empty unknown-URI result; update
-   capability assertions, "What just landed", README, PLAN and the test count.
+1. **M8: LSP `workspace/diagnostic` pull diagnostics.** Change `diagnosticProvider` to
+   `{ interFileDependencies: true, workspaceDiagnostics: true }` and answer
+   `workspace/diagnostic` by collecting every analysed workspace file's diagnostics from
+   the same `workspace_sources` inputs the push path uses (open-buffer overlays win) and
+   returning `{ items: [{ uri, kind: "full", items: [...] }] }` sorted by URI, using each
+   open document's URI when open and `path_to_uri` otherwise; an empty workspace yields
+   `{ items: [] }`. Tests open a temp workspace root with two files where one imports the
+   other and assert both reported URIs, the error item's message and exact range on the
+   caller and an empty other-file list, plus the empty-workspace result; update capability
+   assertions, "What just landed", README, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1371,7 +1378,8 @@ it if asynchronous tests become supported.
   workspace-function call arguments with their declared parameter names, and call
   hierarchy (`textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls` /
   `outgoingCalls`) lists workspace-function callers and callees with grouped call-site
-  name ranges;
+  name ranges, and `textDocument/diagnostic` returns `{ kind: "full", items }` pulled from
+  the same workspace-analysis diagnostics as the push path:
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close, on `workspace/didChangeWatchedFiles` and
   rebuilt for a different root), and an
