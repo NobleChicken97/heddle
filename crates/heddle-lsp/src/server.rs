@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use heddle_driver::{
-    Diagnostic, SourceFile, analyze_files, check_text, collect_sources, diagnostics_from_analysis,
+    Diagnostic, ParseCache, SourceFile, check_text, collect_sources, diagnostics_from_analysis,
     formatted,
 };
 use heddle_hir::{Analysis, Def, FnDef, SpriteDef, StructDef, Ty};
@@ -69,10 +69,14 @@ pub fn serve<R: BufRead, W: Write>(reader: R, writer: W) -> io::Result<i32> {
 }
 
 #[cfg(test)]
-fn serve_counting<R: BufRead, W: Write>(reader: R, writer: W) -> io::Result<(i32, usize)> {
+fn serve_counting<R: BufRead, W: Write>(reader: R, writer: W) -> io::Result<(i32, usize, usize)> {
     let mut server = Server::new(reader, writer);
     let code = server.run()?;
-    Ok((code, server.analysis_builds))
+    Ok((
+        code,
+        server.analysis_builds,
+        server.parse_cache.parse_count(),
+    ))
 }
 
 struct Server<R, W> {
@@ -82,6 +86,7 @@ struct Server<R, W> {
     published: BTreeMap<String, Vec<Value>>,
     workspace_root: Option<PathBuf>,
     cache: Option<AnalysisCache>,
+    parse_cache: ParseCache,
     shutdown: bool,
     #[cfg(test)]
     analysis_builds: usize,
@@ -96,6 +101,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
             published: BTreeMap::new(),
             workspace_root: None,
             cache: None,
+            parse_cache: ParseCache::new(),
             shutdown: false,
             #[cfg(test)]
             analysis_builds: 0,
@@ -368,7 +374,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
             .as_ref()
             .is_some_and(|cache| cache.root == root && same_files(&cache.files, &files));
         if !reusable {
-            let analysis = analyze_files(&files);
+            let analysis = self.parse_cache.analyze(&files);
             #[cfg(test)]
             {
                 self.analysis_builds += 1;
@@ -1303,17 +1309,17 @@ mod tests {
     use std::io::{BufReader, Cursor};
 
     fn run_until_exit(messages: &[Value]) -> (i32, Vec<Value>) {
-        let (code, responses, _) = run_until_exit_counting(messages);
+        let (code, responses, _, _) = run_until_exit_counting(messages);
         (code, responses)
     }
 
-    fn run_until_exit_counting(messages: &[Value]) -> (i32, Vec<Value>, usize) {
+    fn run_until_exit_counting(messages: &[Value]) -> (i32, Vec<Value>, usize, usize) {
         let mut input = Vec::new();
         for message in messages {
             write_message(&mut input, message).expect("write");
         }
         let mut output = Vec::new();
-        let (code, builds) =
+        let (code, builds, parses) =
             serve_counting(BufReader::new(Cursor::new(input)), &mut output).expect("serve");
         let mut stream = Cursor::new(output);
         let mut reader = FrameReader::new(BufReader::new(&mut stream));
@@ -1321,7 +1327,7 @@ mod tests {
         while let Some(body) = reader.read_message().expect("read") {
             responses.push(serde_json::from_str::<Value>(&body).expect("json"));
         }
-        (code, responses, builds)
+        (code, responses, builds, parses)
     }
 
     #[test]
@@ -2282,7 +2288,7 @@ mod tests {
     #[test]
     fn caches_workspace_analysis_between_requests_and_invalidates_on_edit() {
         let uri = "file:///tmp/cached.hd";
-        let (code, responses, builds) = run_until_exit_counting(&[
+        let (code, responses, builds, _) = run_until_exit_counting(&[
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
             json!({
                 "jsonrpc": "2.0",
@@ -2355,6 +2361,81 @@ mod tests {
             .find(|message| message["id"] == 4)
             .expect("second symbols response");
         assert_eq!(second["result"][0]["name"], "second");
+    }
+
+    #[test]
+    fn editing_one_file_reparses_only_that_file_and_reads_see_new_text() {
+        let dir =
+            std::env::temp_dir().join(format!("heddle-lsp-parsecache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let a_text = "module a\nuse b.{helper}\nfn first() -> f64 {\n    helper() + 1\n}\n";
+        let b_text = "module b\nfn helper() -> f64 {\n    42\n}\n";
+        std::fs::write(dir.join("a.hd"), a_text).expect("write");
+        std::fs::write(dir.join("b.hd"), b_text).expect("write");
+        let root_uri = path_to_uri(&dir);
+        let a_uri = path_to_uri(&dir.join("a.hd"));
+        let edited = "module a\nuse b.{helper}\nfn second() -> f64 {\n    helper() + 1\n}\n";
+
+        let (code, responses, builds, parses) = run_until_exit_counting(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": root_uri}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": a_uri, "version": 2},
+                    "contentChanges": [{"text": edited}]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/documentSymbol",
+                "params": {"textDocument": {"uri": a_uri}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 2, "character": 4}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(code, 0);
+        assert_eq!(builds, 2, "one analysis before the edit, one after");
+        assert_eq!(
+            parses, 3,
+            "two workspace files parsed once, then only the edited file"
+        );
+        let symbols = responses
+            .iter()
+            .find(|message| message["id"] == 2)
+            .expect("symbols response");
+        assert_eq!(symbols["result"][0]["name"], "second");
+        let hover = responses
+            .iter()
+            .find(|message| message["id"] == 3)
+            .expect("hover response");
+        assert!(
+            hover["result"]["contents"]["value"]
+                .as_str()
+                .is_some_and(|value| value.contains("fn second() -> f64")),
+            "{hover}"
+        );
     }
 
     #[test]

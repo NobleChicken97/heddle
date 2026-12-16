@@ -12,7 +12,7 @@ mod check;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use heddle_syntax::{Span, SyntaxKind as K, SyntaxNode, SyntaxToken, parse};
+use heddle_syntax::{Span, SyntaxError, SyntaxKind as K, SyntaxNode, SyntaxToken, parse};
 
 pub use ty::{Effects, Ty};
 
@@ -23,6 +23,17 @@ pub struct Source<'a> {
     pub path: &'a str,
     /// File contents.
     pub text: &'a str,
+}
+
+/// A file whose syntax tree was parsed ahead of [`analyze_parsed`].
+#[derive(Debug, Clone)]
+pub struct ParsedSource<'a> {
+    /// Path used for diagnostics and as a module-name fallback.
+    pub path: &'a str,
+    /// Root of the lossless syntax tree.
+    pub root: SyntaxNode,
+    /// Parse errors in source order.
+    pub errors: &'a [SyntaxError],
 }
 
 /// A module path such as `heddle/vec2`.
@@ -390,28 +401,44 @@ pub const BUILTINS: &[&str] = &[
 /// Analyses every source, resolving modules, items, imports, and names.
 #[must_use]
 pub fn analyze(sources: &[Source<'_>]) -> Analysis {
-    let mut analysis = Analysis::default();
-    let mut roots: Vec<(usize, SyntaxNode)> = Vec::with_capacity(sources.len());
+    let parsed: Vec<_> = sources.iter().map(|source| parse(source.text)).collect();
+    let files: Vec<ParsedSource<'_>> = sources
+        .iter()
+        .zip(&parsed)
+        .map(|(source, parse)| ParsedSource {
+            path: source.path,
+            root: parse.syntax(),
+            errors: parse.errors(),
+        })
+        .collect();
+    analyze_parsed(&files)
+}
 
-    for (index, source) in sources.iter().enumerate() {
-        let parsed = parse(source.text);
-        for error in parsed.errors() {
+/// Analyses pre-parsed sources, resolving modules, items, imports, and names over the
+/// supplied roots. [`analyze`] is the parse-and-analyse wrapper.
+#[must_use]
+pub fn analyze_parsed(files: &[ParsedSource<'_>]) -> Analysis {
+    let mut analysis = Analysis::default();
+    let mut roots: Vec<(usize, SyntaxNode)> = Vec::with_capacity(files.len());
+
+    for (index, file) in files.iter().enumerate() {
+        for error in file.errors {
             analysis.diagnostics.push(HirDiagnostic {
                 file: index,
                 span: error.span,
                 message: error.message.clone(),
             });
         }
-        roots.push((index, parsed.syntax()));
+        roots.push((index, file.root.clone()));
     }
 
     // Pass 0: create one module per file, reporting duplicate declarations.
-    let mut file_module: Vec<Option<usize>> = vec![None; sources.len()];
+    let mut file_module: Vec<Option<usize>> = vec![None; files.len()];
     let mut by_key: HashMap<String, usize> = HashMap::new();
 
     for (index, root) in &roots {
         let path =
-            module_path_of(root).unwrap_or_else(|| ModulePath(vec![stem_of(sources[*index].path)]));
+            module_path_of(root).unwrap_or_else(|| ModulePath(vec![stem_of(files[*index].path)]));
         let key = path.key();
 
         if let Some(&existing) = by_key.get(&key) {
@@ -1264,6 +1291,51 @@ mod tests {
     #[test]
     fn stdlib_resolves_cleanly() {
         assert_eq!(messages(&std_project()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn analyze_parsed_uses_supplied_roots() {
+        use super::{ParsedSource, analyze_parsed};
+        use heddle_syntax::parse;
+
+        let texts = [
+            (
+                "a.hd",
+                "module a\nuse b.{helper}\nfn caller() -> f64 {\n    helper()\n}\n",
+            ),
+            ("b.hd", "module b\nfn helper() -> f64 {\n    1\n}\n"),
+        ];
+        let parsed: Vec<_> = texts.iter().map(|(_, text)| parse(text)).collect();
+        let files: Vec<ParsedSource<'_>> = texts
+            .iter()
+            .zip(&parsed)
+            .map(|((path, _), parse)| ParsedSource {
+                path,
+                root: parse.syntax(),
+                errors: parse.errors(),
+            })
+            .collect();
+        let analysis = analyze_parsed(&files);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        assert_eq!(analysis.project.fns.len(), 2);
+
+        let broken_text = "module a\nfn f() {\n    let = 1\n}\n";
+        let broken = parse(broken_text);
+        let broken_files = [ParsedSource {
+            path: "a.hd",
+            root: broken.syntax(),
+            errors: broken.errors(),
+        }];
+        let broken_messages: Vec<String> = analyze_parsed(&broken_files)
+            .diagnostics
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect();
+        assert_eq!(broken_messages, messages(&[("a.hd", broken_text)]));
     }
 
     #[test]

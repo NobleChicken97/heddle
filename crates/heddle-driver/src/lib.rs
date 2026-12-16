@@ -6,13 +6,13 @@
 
 pub mod line_index;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use heddle_hir::{Analysis, Source as HirSource, analyze};
-use heddle_syntax::{SyntaxError, format, parse};
+use heddle_hir::{Analysis, ParsedSource, Source as HirSource, analyze, analyze_parsed};
+use heddle_syntax::{SyntaxError, SyntaxNode, format, parse};
 
 pub use line_index::LineIndex;
 
@@ -108,6 +108,80 @@ pub fn analyze_files(files: &[SourceFile]) -> Analysis {
         })
         .collect();
     analyze(&sources)
+}
+
+/// One cached syntax tree plus the text it was parsed from.
+#[derive(Debug)]
+struct CachedParse {
+    text: String,
+    root: SyntaxNode,
+    errors: Vec<SyntaxError>,
+}
+
+/// Caches each file's parsed syntax tree by path and text so an edit re-parses only the
+/// files whose path is new or whose text changed.
+///
+/// The resolver and type checker still run over every supplied root; only parsing is
+/// skipped for unchanged files.
+#[derive(Debug, Default)]
+pub struct ParseCache {
+    entries: BTreeMap<PathBuf, CachedParse>,
+    parses: usize,
+}
+
+impl ParseCache {
+    /// Creates an empty cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parses new or changed files, reuses the cached trees for unchanged files, drops
+    /// entries no longer in `files`, and analyses all files in order.
+    pub fn analyze(&mut self, files: &[SourceFile]) -> Analysis {
+        for file in files {
+            let unchanged = self
+                .entries
+                .get(&file.path)
+                .is_some_and(|cached| cached.text == file.text);
+            if unchanged {
+                continue;
+            }
+            let parsed = parse(&file.text);
+            let errors = parsed.errors().to_vec();
+            self.entries.insert(
+                file.path.clone(),
+                CachedParse {
+                    text: file.text.clone(),
+                    root: parsed.syntax(),
+                    errors,
+                },
+            );
+            self.parses += 1;
+        }
+
+        let paths: BTreeSet<&PathBuf> = files.iter().map(|file| &file.path).collect();
+        self.entries.retain(|path, _| paths.contains(path));
+
+        let parsed: Vec<ParsedSource<'_>> = files
+            .iter()
+            .filter_map(|file| {
+                let cached = self.entries.get(&file.path)?;
+                Some(ParsedSource {
+                    path: file.path.to_str().unwrap_or(""),
+                    root: cached.root.clone(),
+                    errors: &cached.errors,
+                })
+            })
+            .collect();
+        analyze_parsed(&parsed)
+    }
+
+    /// Number of file parses this cache has performed.
+    #[must_use]
+    pub fn parse_count(&self) -> usize {
+        self.parses
+    }
 }
 
 /// Turns an analysis's diagnostics into file-attached diagnostics, in source order.
@@ -323,6 +397,52 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.message.contains("already declared")),
             "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn parse_cache_reparses_only_changed_files() {
+        use super::{ParseCache, SourceFile};
+
+        let mut files = vec![
+            SourceFile {
+                path: PathBuf::from("a.hd"),
+                text: "module a\nuse b.{helper}\nfn caller() -> f64 {\n    helper()\n}\n"
+                    .to_owned(),
+            },
+            SourceFile {
+                path: PathBuf::from("b.hd"),
+                text: "module b\nfn helper() -> f64 {\n    1\n}\n".to_owned(),
+            },
+        ];
+        let mut cache = ParseCache::new();
+        let analysis = cache.analyze(&files);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        assert_eq!(cache.parse_count(), 2);
+
+        let analysis = cache.analyze(&files);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        assert_eq!(cache.parse_count(), 2, "unchanged files are not re-parsed");
+
+        files[0].text =
+            "module a\nuse b.{helper}\nfn caller() -> f64 {\n    helper(1)\n}\n".to_owned();
+        let analysis = cache.analyze(&files);
+        assert_eq!(cache.parse_count(), 3, "only the edited file is re-parsed");
+        assert!(
+            analysis
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("takes 0 argument(s), found 1")),
+            "{:?}",
+            analysis.diagnostics
         );
     }
 

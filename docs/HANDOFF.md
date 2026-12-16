@@ -1,16 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `c7f2b99`, working tree clean, CI run
->   [49726980785](https://github.com/NobleChicken97/heddle/actions/runs/49726980785) green
->   (gate + build/determinism/real VM); 351 tests. Quick check: `cargo test --workspace`; the
->   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/rename` returns a `WorkspaceEdit` whose
->   `changes` replace every module-resolved identifier token for the target struct,
->   function or sprite declaration (including the declaration) with `newName`,
->   rejecting invalid identifiers, keywords, unresolved names and unknown URIs with
->   `null`; references and rename now share one `reference_locations` path. Next slice
->   reuses unchanged file parses across edits.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   354 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `heddle-hir::analyze_parsed` analyses pre-parsed syntax
+>   roots while `analyze` stays the parse-and-analyse wrapper, and `heddle-driver::ParseCache`
+>   keys each file's tree by path and text; the LSP reuses the cache across edits, so an
+>   edited file of a two-file workspace reparses only that file while every read path sees
+>   the new text. Next slice adds `textDocument/signatureHelp`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -76,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 351 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 11 driver, 5 pkg,
-  28 lsp (26 unit plus the 2 stdio process tests).
+- 354 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
+  29 lsp (27 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -254,6 +251,17 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: reuse unchanged file parses across edits.** `heddle-hir::analyze_parsed` takes
+  `ParsedSource` roots (path, syntax root, parse errors) and runs resolution, types and
+  effects over them, while `analyze` remains the parse-and-analyse wrapper; a new
+  `heddle-driver::ParseCache` stores each file's `SyntaxNode` and errors keyed by path
+  and text, parses only new or changed files, drops removed files and analyses all cached
+  roots. The LSP server keeps one `ParseCache` across edits, so editing one file of a
+  two-file workspace re-parses only that file while diagnostics, symbols, hover,
+  completion, definition, references and rename read the rebuilt `Analysis`. A test-only
+  parse counter proves the two-file edit parses three times total (two initial files plus
+  the edited one) and the next `documentSymbol`/hover request sees the new text; hir and
+  driver unit tests cover `analyze_parsed` and cache reuse (354 tests).
 - **M8: LSP `textDocument/rename`.** `heddle-lsp` advertises `renameProvider: true` and
   answers `textDocument/rename` with a `WorkspaceEdit` (`changes` keyed by file URI)
   whose `TextEdit`s replace every module-resolved identifier token for the target
@@ -1139,16 +1147,18 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: reuse unchanged file parses across edits.** Split `heddle-hir::analyze` so its
-   parsing phase can accept pre-parsed syntax roots (expose an `analyze_parsed`-style
-   entry point while keeping `analyze` as the parse+analyse wrapper), and keep each
-   file's parsed tree in a cache keyed by path plus text in the driver or LSP; after an
-   edit, re-parse only changed or new files and re-run resolution/type checks over the
-   cached roots so diagnostics, symbols, hover, completion, definition, references and
-   rename all reflect the edit. Prove with a test-only parse counter that editing one
-   file of a two-file workspace parses only that file, while the next read request sees
-   the new text; keep benchmark results and every existing test green, and update "What
-   just landed", README status, PLAN and the test count.
+1. **M8: LSP `textDocument/signatureHelp`.** Advertise `signatureHelpProvider` and answer
+   `textDocument/signatureHelp` for a cursor inside a function call's argument list by
+   scanning the open document text backwards from the position for the enclosing `(`,
+   taking the identifier before it, resolving that name through the file module's lookup
+   to a function declaration, and returning a `SignatureHelp` with the rendered function
+   signature as label, one `ParameterInformation` per declared parameter, and the active
+   parameter index (top-level commas between the `(` and the cursor, clamped to the
+   parameter count); unknown URIs, non-call positions, unresolved names and non-function
+   definitions return `null`. Tests cover a same-file call, an imported call, a second
+   active parameter, a nested call, a non-call position and an unknown URI; keep every
+   existing test green and update "What just landed", README status, PLAN and the test
+   count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1202,10 +1212,10 @@ it if asynchronous tests become supported.
   `includeDeclaration`) and `textDocument/rename` (a `WorkspaceEdit` for those resolved
   occurrences with a validated identifier);
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
-  `Analysis` (invalidated on open/change/close and rebuilt for a different root), but an
-  edit still re-parses and re-analyses every workspace file (no incremental query cache
-  yet). Diagnostics latency meets the gate on the generated 5,020-line workspace (~56 ms
-  release median on Windows 11).
+  `Analysis` (invalidated on open/change/close and rebuilt for a different root), and an
+  edit re-parses only changed or new files from the path+text parse cache, but resolution
+  and type checks still rerun over every cached root. Diagnostics latency meets the gate on
+  the generated 5,020-line workspace (~21 ms release median on Windows 11 this run).
 - No package manager, no MCP.
 
 ## Environment traps (also in AGENTS.md)
