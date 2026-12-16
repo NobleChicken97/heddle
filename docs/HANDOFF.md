@@ -1,15 +1,12 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `1b359cd`, working tree clean, CI run
->   [49780424802](https://github.com/NobleChicken97/heddle/actions/runs/49780424802) green
->   (gate + build/determinism/real VM); 373 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** pull-diagnostic result caching — `textDocument/diagnostic`
->   reports carry a deterministic content-derived `resultId`, return
->   `{ kind: "unchanged", resultId }` for a matching `previousResultId` and a fresh full
->   report after edits (unknown URIs return a full empty report with a resultId). Next
->   slice handles builtin completion.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   374 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** completion builtins — `textDocument/completion` now appends
+>   matching `heddle_hir::BUILTINS` names as function-kind items with `detail: "builtin"`,
+>   deduplicating any name already supplied by a workspace declaration. Next slice handles
+>   intrinsic completion after `intrinsic::`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +72,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 373 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 374 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  48 lsp (46 unit plus the 2 stdio processes).
+  49 lsp (47 unit plus the 2 stdio processes).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +250,13 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP completion includes builtins.** `textDocument/completion` appends matching
+  `heddle_hir::BUILTINS` names (case-insensitive prefix) after workspace declarations as
+  function-kind items with `detail: "builtin"`, skipping a name already supplied by a
+  workspace declaration. A server unit test opens a document with a `sq` prefix and
+  asserts the workspace `square` beside the builtin `sqrt`, then changes the buffer to
+  declare `sqrt` and asserts only the declaration remains; the existing prefix tests now
+  expect matching builtins (374 tests).
 - **M8: LSP pull-diagnostic result caching.** `textDocument/diagnostic` reports now carry
   a deterministic content-derived `resultId` (hashing the document text and each
   diagnostic's message and span): a request whose `previousResultId` matches returns
@@ -1329,14 +1333,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP completion includes builtins.** Extend `textDocument/completion` so the
-   identifier-prefix filtered items also include `heddle_hir::BUILTINS` names matching
-   the prefix (case-insensitive) as `{ label, kind: 3 function, detail: "builtin" }`
-   after the workspace declarations, deduplicating a name already supplied by a
-   workspace declaration; unknown URIs still return `[]`. Add a server test opening a
-   document whose completion prefix matches a builtin (for example `sq` -> `sqrt`) and
-   asserting the builtin item plus a workspace-declared item and deduplication; update
-   any existing completion assertions if a builtin now matches their prefix, and
+1. **M8: LSP completion includes intrinsic names after `intrinsic::`.** Extend
+   `textDocument/completion` so when the text before the identifier prefix ends with
+   `intrinsic::` it offers `heddle_hir::INTRINSICS` names matching the prefix
+   (case-insensitive) as `{ label, kind: 3 function, detail: "intrinsic" }` instead of
+   the workspace/builtin list, deduplicating a name already supplied by a workspace
+   declaration; unknown URIs still return `[]`. Add a server test whose prefix follows
+   `intrinsic::` (for example `intrinsic::sq` -> `sqrt`) asserting the intrinsic item and
+   a workspace declaration, and a plain identifier position still gets normal items;
    update "What just landed", README, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
@@ -1385,7 +1389,8 @@ it if asynchronous tests become supported.
   their name span as the range), `workspace/symbol` (case-insensitive substring filter
   over workspace declarations as `SymbolInformation`), `textDocument/hover` (markdown
   signature on declarations and references), `textDocument/completion` (identifier-prefix
-  filtered declarations with signature detail), `textDocument/formatting` (whole-document
+  filtered declarations with signature detail, then matching builtins as `detail:
+  "builtin"` deduplicated against workspace declarations), `textDocument/formatting` (whole-document
   canonical format edit), `textDocument/definition` (local and imported declarations),
   `textDocument/references` (module-resolved identifier locations honoring
   `includeDeclaration`), `textDocument/rename` (a `WorkspaceEdit` for those resolved

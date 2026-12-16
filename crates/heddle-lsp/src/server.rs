@@ -1,6 +1,6 @@
 //! JSON-RPC lifecycle and diagnostics server over the framed transport.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
@@ -8,7 +8,7 @@ use heddle_driver::{
     Diagnostic, ParseCache, SourceFile, check_text, collect_sources, diagnostics_from_analysis,
     formatted,
 };
-use heddle_hir::{Analysis, Def, FnDef, FnId, ModulePath, SpriteDef, StructDef, Ty};
+use heddle_hir::{Analysis, BUILTINS, Def, FnDef, FnId, ModulePath, SpriteDef, StructDef, Ty};
 use heddle_syntax::{SyntaxKind, SyntaxNode, TokenKind, lex, parse};
 use serde_json::{Value, json};
 
@@ -2377,7 +2377,8 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// Builds the `textDocument/completion` result for a zero-based UTF-16 position.
     ///
     /// The identifier prefix ending at the position filters declared structs, functions
-    /// and sprites from the workspace analysis, case-insensitively.
+    /// and sprites from the workspace analysis, case-insensitively, followed by matching
+    /// language builtins not already supplied by a workspace declaration.
     fn completions(&mut self, uri: &str, line: u64, character: u64) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
             return json!([]);
@@ -2395,15 +2396,27 @@ impl<R: BufRead, W: Write> Server<R, W> {
             return json!([]);
         };
         let mut items = Vec::new();
+        let mut declared = BTreeSet::new();
         for file_index in 0..cache.files.len() {
             for symbol in module_symbols(&cache.analysis, file_index) {
                 if symbol.name.to_lowercase().starts_with(&prefix) {
+                    declared.insert(symbol.name.to_lowercase());
                     items.push(json!({
                         "label": symbol.name,
                         "kind": completion_kind(symbol.kind),
                         "detail": symbol.signature,
                     }));
                 }
+            }
+        }
+        for builtin in BUILTINS {
+            let name = builtin.to_lowercase();
+            if name.starts_with(&prefix) && !declared.contains(&name) {
+                items.push(json!({
+                    "label": builtin,
+                    "kind": COMPLETION_KIND_FUNCTION,
+                    "detail": "builtin",
+                }));
             }
         }
         Value::Array(items)
@@ -3131,6 +3144,7 @@ fn percent_decode(input: &str) -> String {
 mod tests {
     use super::{Server, position, serve_counting, uri_to_path};
     use crate::transport::{FrameReader, write_message};
+    use heddle_hir::BUILTINS;
     use serde_json::{Value, json};
     use std::io::{BufReader, Cursor};
 
@@ -4026,22 +4040,102 @@ mod tests {
         );
 
         let function = by_id(3);
-        assert_eq!(labels(&function), vec!["add"]);
+        assert_eq!(labels(&function), vec!["add", "add_to"]);
         assert_eq!(function["result"][0]["kind"], 3);
         assert_eq!(
             function["result"][0]["detail"],
             "fn add(a: f64, b: f64) -> f64"
         );
+        assert_eq!(function["result"][1]["detail"], "builtin");
 
         let sprite = by_id(4);
-        assert_eq!(labels(&sprite), vec!["Cat"]);
+        let mut sprite_labels: Vec<String> = vec!["Cat".into()];
+        sprite_labels.extend(
+            BUILTINS
+                .iter()
+                .filter(|name| name.starts_with('c'))
+                .map(|name| (*name).to_owned()),
+        );
+        assert_eq!(labels(&sprite), sprite_labels);
         assert_eq!(sprite["result"][0]["kind"], 7);
         assert_eq!(sprite["result"][0]["detail"], "sprite Cat");
 
-        assert_eq!(labels(&by_id(5)), vec!["Vec2", "add", "Cat"]);
+        let all_labels = || {
+            let mut expected: Vec<String> = vec!["Vec2".into(), "add".into(), "Cat".into()];
+            expected.extend(BUILTINS.iter().map(|name| (*name).to_owned()));
+            expected
+        };
+        assert_eq!(labels(&by_id(5)), all_labels());
         assert!(labels(&by_id(6)).is_empty());
-        assert_eq!(labels(&by_id(7)), vec!["Vec2", "add", "Cat"]);
+        assert_eq!(labels(&by_id(7)), all_labels());
         assert!(labels(&by_id(8)).is_empty());
+    }
+
+    #[test]
+    fn completions_include_builtins_and_deduplicate_declarations() {
+        let uri = "file:///tmp/builtin_completion.hd";
+        let declared = "module demo\nfn square(x: f64) -> f64 {\n    x\n}\n";
+        let shadowed = "module demo\nfn sqrt(x: f64) -> f64 {\n    x\n}\n";
+        let completion = |id: i64, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": declared}}
+            }),
+            completion(2, 1, 5),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": shadowed}]
+                }
+            }),
+            completion(3, 1, 5),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+        let labels = |response: &Value| -> Vec<String> {
+            response["result"]
+                .as_array()
+                .expect("completion array")
+                .iter()
+                .filter_map(|item| item["label"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let with_builtin = by_id(2);
+        assert_eq!(labels(&with_builtin), vec!["square", "sqrt"]);
+        let items = with_builtin["result"].as_array().expect("completion array");
+        assert_eq!(items[0]["kind"], 3);
+        assert_eq!(items[1]["kind"], 3);
+        assert_eq!(items[1]["detail"], "builtin");
+
+        let deduplicated = by_id(3);
+        assert_eq!(labels(&deduplicated), vec!["sqrt"]);
+        let items = deduplicated["result"].as_array().expect("completion array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["detail"], "fn sqrt(x: f64) -> f64");
     }
 
     #[test]
