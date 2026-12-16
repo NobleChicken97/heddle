@@ -148,7 +148,8 @@ and every build is byte-for-byte reproducible.
 > its parameters and the active parameter index when the cursor is inside its argument
 > list, `textDocument/documentHighlight` marks every identifier in the open document
 > that resolves to the same struct, function or sprite declaration, and
-> `textDocument/foldingRange` returns fold ranges for multi-line brace blocks, and
+> `textDocument/foldingRange` returns fold ranges for multi-line brace blocks and
+> consecutive line-comment runs, and
 > `textDocument/semanticTokens/full` and `textDocument/semanticTokens/range` return the
 > delta-encoded token array classified against the advertised legend (comments, keywords,
 > strings, numbers, and identifiers resolved to functions, types, classes or variables),

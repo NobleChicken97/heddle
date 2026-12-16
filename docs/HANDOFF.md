@@ -1,15 +1,11 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `e33ce9e`, working tree clean, CI run
->   [49738184944](https://github.com/NobleChicken97/heddle/actions/runs/49738184944) green
->   (gate + build/determinism/real VM); 363 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/moniker` resolves the identifier at the
->   cursor through its file module to a struct, function or sprite declaration and returns
->   a `heddle` moniker naming the declaring module path, kind and name, or `[]` for
->   keywords, unresolved names and unknown URIs. Next slice adds comment-run folding to
->   `textDocument/foldingRange`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   364 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/foldingRange` also folds runs of at least two
+>   consecutive line-leading `//` comments on adjacent lines with `kind: comment`, leaving
+>   the brace-block ranges unchanged. Next slice handles `workspace/didChangeWatchedFiles`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +71,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 363 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 364 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  38 lsp (36 unit plus the 2 stdio process tests).
+  39 lsp (37 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +249,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP comment-run folding in `textDocument/foldingRange`.** `textDocument/foldingRange`
+  now adds a `FoldingRange` with `kind: "comment"` for each maximal run of at least two
+  consecutive `LineComment` tokens that are the first non-whitespace token on adjacent
+  lines (no blank line between them); single comments, blank-line-separated comments and
+  comments trailing code produce no comment range, and the existing brace-block ranges and
+  `startLine` sort are unchanged. Server unit tests cover a three-line run, a single
+  comment, blank-line-separated comments and an inline-trailing comment alongside the
+  existing brace folding test (364 tests).
 - **M8: LSP `textDocument/moniker`.** `heddle-lsp` advertises `monikerProvider: true` and
   answers `textDocument/moniker` by resolving the identifier at the zero-based UTF-16
   position through its file module to a struct, function or sprite declaration, returning
@@ -1232,15 +1236,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP comment-run folding in `textDocument/foldingRange`.** Extend
-   `textDocument/foldingRange` to also fold runs of at least two consecutive `LineComment`
-   tokens where every comment is the first non-whitespace token on adjacent lines (no blank
-   line between them): emit a `FoldingRange` from the first comment's line to the last
-   comment's line with `"kind": "comment"`, alongside the existing brace-block ranges
-   sorted by `startLine`. Single comments, comment runs separated by a blank line and
-   comment runs with code on the same line produce no comment range. Tests cover a
-   three-line run, a single comment, a blank-line-separated pair and existing brace
-   folding stays green; update "What just landed", README status, PLAN and the test count.
+1. **M8: LSP `workspace/didChangeWatchedFiles`.** Handle the
+   `workspace/didChangeWatchedFiles` notification (no response) by invalidating the cached
+   `Analysis` and republishing diagnostics through the existing plan for the open
+   documents, so a workspace file changed on disk updates the diagnostics of an open
+   importing buffer (open-buffer overlays still win for open files). Tests create a temp
+   workspace where `a.hd` imports `f` from `b.hd`, open `a.hd` (clean), rewrite `b.hd` on
+   disk so `f` is gone, send the notification, and assert a published diagnostic for
+   `a.hd` reports the missing import; keep every existing test green and update "What just
+   landed", README status, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1296,7 +1300,7 @@ it if asynchronous tests become supported.
   function's signature, parameters and active parameter index when the cursor is inside a
   call's argument list), `textDocument/documentHighlight` (same-file resolved
   occurrences of the symbol at the cursor), `textDocument/foldingRange` (multi-line
-  brace block fold ranges), `textDocument/prepareRename` (the identifier range and
+  brace block and comment-run fold ranges), `textDocument/prepareRename` (the identifier range and
   placeholder for a resolved declaration), `textDocument/semanticTokens/full` (the
   delta-encoded UTF-16 token array against the advertised legend),
   `textDocument/selectionRange` (identifier/brace-block chains up to the document),

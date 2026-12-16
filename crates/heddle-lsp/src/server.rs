@@ -1346,33 +1346,87 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// Builds the `textDocument/foldingRange` result for an open document.
     ///
     /// Lexing the document gives every `{` and `}` token; a stack matches them into one
-    /// `FoldingRange` per block that spans more than one line, sorted by `startLine`.
-    /// One-line blocks and unclosed braces produce no range.
+    /// `FoldingRange` per block that spans more than one line. Runs of at least two
+    /// consecutive line-leading `//` comments on adjacent lines add a `comment` range
+    /// from the first to the last comment line. Ranges are sorted by `startLine`;
+    /// one-line blocks, unclosed braces and isolated comments produce no range.
     fn folding_ranges(&self, uri: &str) -> Value {
         let Some(text) = self.documents.get(uri) else {
             return json!([]);
         };
+        let tokens = lex(text).tokens;
         let mut stack: Vec<usize> = Vec::new();
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for token in lex(text).tokens {
+        let mut ranges: Vec<(usize, usize, Option<&'static str>)> = Vec::new();
+        for token in &tokens {
             match token.kind {
                 TokenKind::LBrace => stack.push(line_number(text, token.span.start())),
                 TokenKind::RBrace => {
                     if let Some(start) = stack.pop() {
                         let end = line_number(text, token.span.start());
                         if end > start {
-                            ranges.push((start, end));
+                            ranges.push((start, end, None));
                         }
                     }
                 }
                 _ => {}
             }
         }
-        ranges.sort_by_key(|(start, _)| *start);
+        let mut run_start: Option<usize> = None;
+        let mut run_end: Option<usize> = None;
+        let flush = |run_start: &mut Option<usize>,
+                     run_end: &mut Option<usize>,
+                     ranges: &mut Vec<(usize, usize, Option<&'static str>)>| {
+            if let (Some(start), Some(end)) = (*run_start, *run_end) {
+                if end > start {
+                    ranges.push((start, end, Some("comment")));
+                }
+            }
+            *run_start = None;
+            *run_end = None;
+        };
+        for token in &tokens {
+            if token.kind != TokenKind::LineComment {
+                continue;
+            }
+            let start = usize::try_from(token.span.start()).unwrap_or(text.len());
+            let line = line_number(text, token.span.start());
+            let line_start = if line == 0 {
+                0
+            } else {
+                text.match_indices('\n')
+                    .nth(line - 1)
+                    .map_or(0, |(index, _)| index + 1)
+            };
+            let leading = text
+                .get(line_start..start)
+                .is_some_and(|prefix| prefix.trim().is_empty());
+            if !leading {
+                continue;
+            }
+            match (run_start, run_end) {
+                (Some(_), Some(current_end)) if line == current_end + 1 => {
+                    run_end = Some(line);
+                }
+                (Some(_), Some(_)) => {
+                    flush(&mut run_start, &mut run_end, &mut ranges);
+                    run_start = Some(line);
+                    run_end = Some(line);
+                }
+                _ => {
+                    run_start = Some(line);
+                    run_end = Some(line);
+                }
+            }
+        }
+        flush(&mut run_start, &mut run_end, &mut ranges);
+        ranges.sort_by_key(|(start, _, _)| *start);
         Value::Array(
             ranges
                 .into_iter()
-                .map(|(start, end)| json!({"startLine": start, "endLine": end}))
+                .map(|(start, end, kind)| match kind {
+                    Some(kind) => json!({"startLine": start, "endLine": end, "kind": kind}),
+                    None => json!({"startLine": start, "endLine": end}),
+                })
                 .collect(),
         )
     }
@@ -4076,6 +4130,37 @@ mod tests {
             ])
         );
         assert_eq!(response(3)["result"], json!([]));
+    }
+
+    #[test]
+    fn folding_ranges_fold_consecutive_line_comment_runs() {
+        let uri = "file:///tmp/fold-comments.hd";
+        let text = "// one\n// two\n// three\n\n// single\n\n// first\n\n// second\nfn f() {}\nfn g() {} // inline\n// after inline\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/foldingRange",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = responses
+            .iter()
+            .find(|message| message["id"] == 2)
+            .expect("response");
+        assert_eq!(
+            response["result"],
+            json!([{"startLine": 0, "endLine": 2, "kind": "comment"}])
+        );
     }
 
     #[test]
