@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   344 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `0e4d410`, working tree clean, CI run
+>   [49718913800](https://github.com/NobleChicken97/heddle/actions/runs/49718913800) green
+>   (gate + build/determinism/real VM); 344 tests. Quick check: `cargo test --workspace`; the
+>   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `heddle-lsp` advertises `hoverProvider` and answers
 >   `textDocument/hover` with a markdown fenced signature when the zero-based UTF-16
 >   position lands on a struct, function or sprite name (struct fields, function parameters
