@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   365 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `a032268`, working tree clean, CI run
+>   [49741949128](https://github.com/NobleChicken97/heddle/actions/runs/49741949128) green
+>   (gate + build/determinism/real VM); 365 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `workspace/didChangeWatchedFiles` invalidates the cached
 >   workspace `Analysis` and republishes diagnostics for the open documents, so a watched
 >   file changed on disk updates an open importer (open-buffer overlays still win). Next
