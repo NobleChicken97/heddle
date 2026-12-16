@@ -2382,7 +2382,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// and sprites from the workspace analysis, case-insensitively, followed by matching
     /// language builtins and keywords not already supplied by a workspace declaration or
     /// earlier item. After an `intrinsic::` namespace only matching math intrinsics are
-    /// offered.
+    /// offered. A position inside a comment or string returns an empty array.
     fn completions(&mut self, uri: &str, line: u64, character: u64) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
             return json!([]);
@@ -2393,6 +2393,9 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(offset) = byte_offset(&text, line, character) else {
             return json!([]);
         };
+        if in_comment_or_string(&text, offset as usize) {
+            return json!([]);
+        }
         let prefix = identifier_prefix(&text, offset as usize);
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, &text);
@@ -2992,6 +2995,18 @@ fn call_context(text: &str, offset: usize) -> Option<(String, usize)> {
         return None;
     }
     Some((name, commas))
+}
+
+/// True when the byte `offset` lies inside a comment or string token.
+fn in_comment_or_string(text: &str, offset: usize) -> bool {
+    let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+    lex(text).tokens.iter().any(|token| {
+        matches!(
+            token.kind,
+            TokenKind::LineComment | TokenKind::BlockComment | TokenKind::Str
+        ) && token.span.start() <= offset
+            && offset <= token.span.end()
+    })
 }
 
 /// True when the identifier prefix ending at `offset` is preceded by `intrinsic::`.
@@ -4311,6 +4326,61 @@ mod tests {
         );
         assert_eq!(shared["result"][1]["detail"], "builtin");
         assert_eq!(shared["result"][4]["detail"], "keyword");
+    }
+
+    #[test]
+    fn completions_skip_comments_and_strings() {
+        let uri = "file:///tmp/trivia_completion.hd";
+        let text = "module demo\n\
+                    fn format(x: f64) -> f64 {\n\
+                        // sq\n\
+                        let s = \"sq\"\n\
+                        x\n\
+                    }\n";
+        let completion = |id: i64, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            completion(2, 2, 9),
+            completion(3, 3, 15),
+            completion(4, 1, 5),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+        let labels = |response: &Value| -> Vec<String> {
+            response["result"]
+                .as_array()
+                .expect("completion array")
+                .iter()
+                .filter_map(|item| item["label"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        assert!(labels(&by_id(2)).is_empty());
+        assert!(labels(&by_id(3)).is_empty());
+        assert_eq!(labels(&by_id(4)), vec!["format", "forever", "for"]);
     }
 
     #[test]
