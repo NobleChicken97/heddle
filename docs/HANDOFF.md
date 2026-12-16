@@ -1,15 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `0e4d410`, working tree clean, CI run
->   [49718913800](https://github.com/NobleChicken97/heddle/actions/runs/49718913800) green
->   (gate + build/determinism/real VM); 344 tests. Quick check: `cargo test --workspace`; the
->   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `heddle-lsp` advertises `hoverProvider` and answers
->   `textDocument/hover` with a markdown fenced signature when the zero-based UTF-16
->   position lands on a struct, function or sprite name (struct fields, function parameters
->   and return type, sprite/stage keyword), `null` elsewhere or for unknown URIs. Next
->   slice adds LSP `textDocument/completion`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   345 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `heddle-lsp` advertises `completionProvider` and answers
+>   `textDocument/completion` with workspace structs, functions and sprites whose names
+>   start with the identifier prefix before the position (case-insensitive, empty prefix
+>   returns all) as `CompletionItem`s with label, completion kind and signature detail.
+>   Next slice adds LSP `textDocument/formatting`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 344 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 345 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 11 driver, 5 pkg,
-  21 lsp (19 unit plus the 2 stdio process tests).
+  22 lsp (20 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +251,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/completion`.** `heddle-lsp` advertises `completionProvider: {}`
+  and answers `textDocument/completion` by reading the `[A-Za-z0-9_]` identifier prefix
+  ending at the zero-based UTF-16 position and returning workspace structs, functions and
+  sprites whose names start with it case-insensitively (an empty prefix returns all) as
+  `CompletionItem`s with `label`, completion `kind` (struct 22, function 3, sprite 7) and
+  the hover `detail` signature; unknown URIs and out-of-range positions return `[]`. The
+  previously unknown-method test now uses `textDocument/definition`. Server unit tests
+  cover struct, function and sprite prefixes, empty and non-matching prefixes, a position
+  after non-identifier text and an unknown URI (345 tests).
 - **M8: LSP `textDocument/hover`.** `heddle-lsp` advertises `hoverProvider: true` and
   answers `textDocument/hover` for an open document by converting the zero-based UTF-16
   position to a byte offset and matching it against a top-level declaration's name span
@@ -1078,17 +1085,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: add LSP `textDocument/completion`.** Advertise `completionProvider: {}` in
-   `initialize` capabilities and answer `textDocument/completion` for an open document:
-   read the identifier prefix immediately before the request's zero-based UTF-16
-   `position` (the `[A-Za-z0-9_]` characters ending at that byte offset, if any) and
-   return the declared structs, functions and sprites from the same workspace analysis
-   whose names start with that prefix case-insensitively (an empty prefix returns all) as
-   `CompletionItem`s with `label`, `kind` (struct 22, function 3, sprite 7) and `detail`
-   (the declaration signature used by hover); return an empty list for an unknown URI.
-   Add server unit tests for prefix filtering (struct, function, sprite), an empty prefix,
-   a position after non-identifier text and an unknown URI; keep the stdio process test
-   green; update "What just landed", README status, PLAN and the test count.
+1. **M8: add LSP `textDocument/formatting`.** Advertise `documentFormattingProvider: true`
+   in `initialize` capabilities and answer `textDocument/formatting` for an open document
+   with a single whole-document `TextEdit` whose `newText` is `heddle_driver::formatted`
+   of the document over the full zero-based UTF-16 range (start 0:0 to the end of the
+   document), or an empty array when the formatted text equals the current text or the
+   URI is unknown. Add server unit tests for a document that needs reformatting, an
+   already formatted document and an unknown URI; keep the stdio process test green;
+   update "What just landed", README status, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1134,8 +1138,10 @@ it if asynchronous tests become supported.
   per-file updates and `didClose` clears (single-file parse-only without an initialize
   root), `textDocument/documentSymbol` (top-level structs, functions and sprites with
   their name span as the range), `workspace/symbol` (case-insensitive substring filter
-  over workspace declarations as `SymbolInformation`) and `textDocument/hover` (markdown
-  signature on a declaration name); it has no salsa database or completions yet. Diagnostics
+  over workspace declarations as `SymbolInformation`), `textDocument/hover` (markdown
+  signature on a declaration name) and `textDocument/completion` (identifier-prefix
+  filtered declarations with signature detail); it has no salsa database or definition
+  yet. Diagnostics
   latency meets the gate on the generated 5,020-line workspace (~56 ms release median on
   Windows 11), but each change still re-parses and re-analyses every workspace file (no
   incremental query cache yet).

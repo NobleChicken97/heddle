@@ -133,8 +133,9 @@ and every build is byte-for-byte reproducible.
 > structs, functions and sprites of an open document from the same workspace analysis, with
 > zero-based UTF-16 ranges, sorted by source position, and `workspace/symbol` filters the
 > workspace's structs, functions and sprites case-insensitively with per-file URIs and
-> ranges, and `textDocument/hover` shows the declaration signature when the cursor is on a
-> struct, function or sprite name (no completions yet).
+> ranges, `textDocument/hover` shows the declaration signature when the cursor is on a
+> struct, function or sprite name, and `textDocument/completion` filters workspace
+> declarations by the identifier prefix at the cursor.
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why

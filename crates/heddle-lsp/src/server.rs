@@ -21,6 +21,13 @@ const SYMBOL_KIND_FUNCTION: u32 = 12;
 /// LSP `SymbolKind` for a struct declaration.
 const SYMBOL_KIND_STRUCT: u32 = 23;
 
+/// LSP `CompletionItemKind` for a function declaration.
+const COMPLETION_KIND_FUNCTION: u32 = 3;
+/// LSP `CompletionItemKind` for a sprite declaration.
+const COMPLETION_KIND_CLASS: u32 = 7;
+/// LSP `CompletionItemKind` for a struct declaration.
+const COMPLETION_KIND_STRUCT: u32 = 22;
+
 /// Runs the language server until `exit` or end of stream.
 ///
 /// Returns the process exit code: `0` after a `shutdown` request, `1` when `exit`
@@ -100,6 +107,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "documentSymbolProvider": true,
                         "workspaceSymbolProvider": true,
                         "hoverProvider": true,
+                        "completionProvider": {},
                     },
                     "serverInfo": {
                         "name": "heddle-lsp",
@@ -156,6 +164,24 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let result = self.workspace_symbols(query);
+                self.send_result(id, result)?;
+            }
+            ("textDocument/completion", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let result = match (uri, line, character) {
+                    (Some(uri), Some(line), Some(character)) => {
+                        self.completions(uri, line, character)
+                    }
+                    _ => json!([]),
+                };
                 self.send_result(id, result)?;
             }
             ("textDocument/hover", Some(id)) => {
@@ -349,6 +375,39 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 "end": position(text, symbol.end),
             },
         })
+    }
+
+    /// Builds the `textDocument/completion` result for a zero-based UTF-16 position.
+    ///
+    /// The identifier prefix ending at the position filters declared structs, functions
+    /// and sprites from the workspace analysis, case-insensitively.
+    fn completions(&self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
+            return json!([]);
+        };
+        let Some(offset) = byte_offset(text, line, character) else {
+            return json!([]);
+        };
+        let prefix = identifier_prefix(text, offset as usize);
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, text);
+        let analysis = analyze_files(&files);
+        let mut items = Vec::new();
+        for file_index in 0..files.len() {
+            for symbol in module_symbols(&analysis, file_index) {
+                if symbol.name.to_lowercase().starts_with(&prefix) {
+                    items.push(json!({
+                        "label": symbol.name,
+                        "kind": completion_kind(symbol.kind),
+                        "detail": symbol.signature,
+                    }));
+                }
+            }
+        }
+        Value::Array(items)
     }
 
     /// Builds the `workspace/symbol` result: every matching struct, function or sprite
@@ -605,6 +664,28 @@ fn type_name(analysis: &Analysis, ty: &Ty) -> String {
     }
 }
 
+/// Maps a document-symbol kind to a completion-item kind.
+fn completion_kind(symbol_kind: u32) -> u32 {
+    match symbol_kind {
+        SYMBOL_KIND_STRUCT => COMPLETION_KIND_STRUCT,
+        SYMBOL_KIND_FUNCTION => COMPLETION_KIND_FUNCTION,
+        _ => COMPLETION_KIND_CLASS,
+    }
+}
+
+/// The `[A-Za-z0-9_]` characters ending at `offset`, lowercased for filtering.
+fn identifier_prefix(text: &str, offset: usize) -> String {
+    let offset = offset.min(text.len());
+    let before = &text[..offset];
+    let start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || *ch == '_')
+        .last()
+        .map_or(offset, |(index, _)| index);
+    before[start..].to_ascii_lowercase()
+}
+
 /// Converts a zero-based UTF-16 LSP position to a byte offset in `text`.
 fn byte_offset(text: &str, line: usize, character: usize) -> Option<u32> {
     let mut line_start = 0usize;
@@ -770,6 +851,7 @@ mod tests {
             responses[0]["result"]["capabilities"]["hoverProvider"],
             true
         );
+        assert!(responses[0]["result"]["capabilities"]["completionProvider"].is_object());
         assert_eq!(responses[1]["id"], 2);
         assert!(responses[1]["result"].is_null());
     }
@@ -1315,6 +1397,85 @@ mod tests {
     }
 
     #[test]
+    fn completions_filter_by_identifier_prefix() {
+        let uri = "file:///tmp/completion.hd";
+        let text = "module demo\n\
+                    struct Vec2 {\n    x: f64\n}\n\
+                    fn add(a: f64, b: f64) -> f64 {\n    a + b\n}\n\
+                    sprite Cat {\n    costume \"costume1\"\n    when flag {\n        say(\"hi\")\n    }\n}\n";
+        let completion = |id: i64, uri: &str, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/completion",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            completion(2, uri, 1, 8),
+            completion(3, uri, 4, 5),
+            completion(4, uri, 7, 8),
+            completion(5, uri, 0, 0),
+            completion(6, uri, 0, 6),
+            completion(7, uri, 1, 12),
+            completion(8, "file:///tmp/not-open.hd", 0, 0),
+            json!({"jsonrpc": "2.0", "id": 9, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+        let labels = |response: &Value| -> Vec<String> {
+            response["result"]
+                .as_array()
+                .expect("completion array")
+                .iter()
+                .filter_map(|item| item["label"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let structure = by_id(2);
+        assert_eq!(labels(&structure), vec!["Vec2"]);
+        assert_eq!(structure["result"][0]["kind"], 22);
+        assert_eq!(
+            structure["result"][0]["detail"],
+            "struct Vec2 {\n    x: f64\n}"
+        );
+
+        let function = by_id(3);
+        assert_eq!(labels(&function), vec!["add"]);
+        assert_eq!(function["result"][0]["kind"], 3);
+        assert_eq!(
+            function["result"][0]["detail"],
+            "fn add(a: f64, b: f64) -> f64"
+        );
+
+        let sprite = by_id(4);
+        assert_eq!(labels(&sprite), vec!["Cat"]);
+        assert_eq!(sprite["result"][0]["kind"], 7);
+        assert_eq!(sprite["result"][0]["detail"], "sprite Cat");
+
+        assert_eq!(labels(&by_id(5)), vec!["Vec2", "add", "Cat"]);
+        assert!(labels(&by_id(6)).is_empty());
+        assert_eq!(labels(&by_id(7)), vec!["Vec2", "add", "Cat"]);
+        assert!(labels(&by_id(8)).is_empty());
+    }
+
+    #[test]
     fn document_symbols_empty_for_unknown_uri_and_symbolless_document() {
         let uri = "file:///tmp/empty.hd";
         let unknown = "file:///tmp/not-open.hd";
@@ -1358,7 +1519,7 @@ mod tests {
         let (_, responses) = run_until_exit(&[json!({
             "jsonrpc": "2.0",
             "id": 7,
-            "method": "textDocument/completion"
+            "method": "textDocument/definition"
         })]);
         assert_eq!(responses[0]["error"]["code"], -32601);
     }
