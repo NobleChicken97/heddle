@@ -171,6 +171,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "signatureHelpProvider": {},
                         "documentHighlightProvider": true,
                         "foldingRangeProvider": true,
+                        "selectionRangeProvider": true,
                         "documentFormattingProvider": true,
                         "definitionProvider": true,
                         "referencesProvider": true,
@@ -361,6 +362,32 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     Some(uri) => self.semantic_tokens(uri),
                     None => json!({"data": []}),
                 };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/selectionRange", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let positions = message
+                    .pointer("/params/positions")
+                    .and_then(Value::as_array);
+                let request_positions: Vec<(u64, u64)> = positions
+                    .map(|positions| {
+                        positions
+                            .iter()
+                            .filter_map(|position| {
+                                Some((
+                                    position.get("line")?.as_u64()?,
+                                    position.get("character")?.as_u64()?,
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let result = uri.map_or_else(
+                    || json!([]),
+                    |uri| self.selection_ranges(uri, &request_positions),
+                );
                 self.send_result(id, result)?;
             }
             ("textDocument/foldingRange", Some(id)) => {
@@ -1012,6 +1039,77 @@ impl<R: BufRead, W: Write> Server<R, W> {
             previous_character = character;
         }
         json!({"data": data})
+    }
+
+    /// Builds the `textDocument/selectionRange` result for the request positions.
+    ///
+    /// Lexing the open document matches `{`/`}` tokens into brace-block spans. For each
+    /// zero-based UTF-16 position the innermost `SelectionRange` is the identifier token
+    /// covering the position, otherwise the smallest brace block containing it, otherwise
+    /// the whole-document range; `parent` climbs through every strictly larger enclosing
+    /// brace block and ends at the whole-document range. An unknown URI yields `[]`.
+    fn selection_ranges(&self, uri: &str, positions: &[(u64, u64)]) -> Value {
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let tokens = lex(text).tokens;
+        let mut stack: Vec<u32> = Vec::new();
+        let mut blocks: Vec<(u32, u32)> = Vec::new();
+        for token in &tokens {
+            match token.kind {
+                TokenKind::LBrace => stack.push(token.span.start()),
+                TokenKind::RBrace => {
+                    if let Some(start) = stack.pop() {
+                        blocks.push((start, token.span.end()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let document = (0u32, u32::try_from(text.len()).unwrap_or(u32::MAX));
+        let mut result = Vec::with_capacity(positions.len());
+        for &(line, character) in positions {
+            let offset = usize::try_from(line)
+                .ok()
+                .zip(usize::try_from(character).ok())
+                .and_then(|(line, character)| byte_offset(text, line, character))
+                .unwrap_or(0);
+            let mut chain: Vec<(u32, u32)> = Vec::new();
+            if let Some(token) = tokens.iter().find(|token| {
+                token.kind == TokenKind::Ident
+                    && token.span.start() <= offset
+                    && offset < token.span.end()
+            }) {
+                chain.push((token.span.start(), token.span.end()));
+            }
+            let mut containing: Vec<(u32, u32)> = blocks
+                .iter()
+                .copied()
+                .filter(|(start, end)| *start <= offset && offset < *end)
+                .collect();
+            containing.sort_by_key(|(start, end)| end.saturating_sub(*start));
+            for block in containing {
+                if chain.last() != Some(&block) {
+                    chain.push(block);
+                }
+            }
+            if chain.last() != Some(&document) {
+                chain.push(document);
+            }
+            let mut selection: Option<Value> = None;
+            for (start, end) in chain.iter().rev() {
+                let range = json!({
+                    "start": position(text, *start),
+                    "end": position(text, *end),
+                });
+                selection = Some(match selection {
+                    Some(parent) => json!({"range": range, "parent": parent}),
+                    None => json!({"range": range}),
+                });
+            }
+            result.push(selection.unwrap_or(Value::Null));
+        }
+        Value::Array(result)
     }
 
     /// Builds the `textDocument/foldingRange` result for an open document.
@@ -1869,6 +1967,10 @@ mod tests {
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["foldingRangeProvider"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["selectionRangeProvider"],
             true
         );
         assert_eq!(
@@ -3389,6 +3491,86 @@ mod tests {
             ]
         );
         assert_eq!(response(3)["result"], json!({"data": []}));
+    }
+
+    #[test]
+    fn selection_ranges_climb_identifiers_blocks_and_the_document() {
+        let uri = "file:///tmp/selection.hd";
+        let text = "module demo\n\
+                    fn run() {\n\
+                    \x20   if x > 0 {\n\
+                    \x20       say(\"hi\")\n\
+                    \x20   }\n\
+                    }\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/selectionRange",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "positions": [
+                        {"line": 3, "character": 9},
+                        {"line": 2, "character": 13},
+                        {"line": 0, "character": 0}
+                    ]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/selectionRange",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/selection-unknown.hd"},
+                    "positions": [{"line": 0, "character": 0}]
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        let range = |sl: u64, sc: u64, el: u64, ec: u64| {
+            json!({
+                "start": {"line": sl, "character": sc},
+                "end": {"line": el, "character": ec},
+            })
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!([
+                {
+                    "range": range(3, 8, 3, 11),
+                    "parent": {
+                        "range": range(2, 13, 4, 5),
+                        "parent": {
+                            "range": range(1, 9, 5, 1),
+                            "parent": {"range": range(0, 0, 6, 0)}
+                        }
+                    }
+                },
+                {
+                    "range": range(2, 13, 4, 5),
+                    "parent": {
+                        "range": range(1, 9, 5, 1),
+                        "parent": {"range": range(0, 0, 6, 0)}
+                    }
+                },
+                {"range": range(0, 0, 6, 0)}
+            ])
+        );
+        assert_eq!(response(3)["result"], json!([]));
     }
 
     #[test]

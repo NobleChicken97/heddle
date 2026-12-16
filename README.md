@@ -151,7 +151,9 @@ and every build is byte-for-byte reproducible.
 > `textDocument/foldingRange` returns fold ranges for multi-line brace blocks, and
 > `textDocument/semanticTokens/full` returns the delta-encoded token array classified
 > against the advertised legend (comments, keywords, strings, numbers, and identifiers
-> resolved to functions, types, classes or variables). The server
+> resolved to functions, types, classes or variables), and `textDocument/selectionRange`
+> climbs from the identifier or brace block at a position through enclosing blocks to the
+> whole document. The server
 > caches the last workspace inputs
 > (root plus each analysed file's path and text) and their `Analysis`, reusing it when the
 > inputs are identical and invalidating on open, change and close; each file's parsed
