@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   355 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `894cdef`, working tree clean, CI run
+>   [49731622872](https://github.com/NobleChicken97/heddle/actions/runs/49731622872) green
+>   (gate + build/determinism/real VM); 355 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/signatureHelp` resolves the call enclosing
 >   the cursor through the file module and returns the called function's signature, its
 >   parameter labels and the comma-counted active parameter (clamped), or `null` outside
