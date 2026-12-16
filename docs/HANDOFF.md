@@ -1,15 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `894cdef`, working tree clean, CI run
->   [49731622872](https://github.com/NobleChicken97/heddle/actions/runs/49731622872) green
->   (gate + build/determinism/real VM); 355 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/signatureHelp` resolves the call enclosing
->   the cursor through the file module and returns the called function's signature, its
->   parameter labels and the comma-counted active parameter (clamped), or `null` outside
->   calls, on declarations, unresolved names and unknown URIs. Next slice adds
->   `textDocument/documentHighlight`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   356 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/documentHighlight` resolves the identifier at
+>   the cursor through its file module to a struct, function or sprite declaration and
+>   marks every identifier token in the open document that resolves to the same
+>   declaration (text kind), returning `[]` for unresolved names, builtins, non-identifier
+>   positions and unknown URIs. Next slice adds `textDocument/foldingRange`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 355 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 356 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  30 lsp (28 unit plus the 2 stdio process tests).
+  31 lsp (29 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +251,16 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/documentHighlight`.** `heddle-lsp` advertises
+  `documentHighlightProvider: true` and answers `textDocument/documentHighlight` by
+  resolving the identifier at the zero-based UTF-16 position through its file module's
+  lookup to a struct, function or sprite declaration, then returning one
+  `DocumentHighlight` (`range` in zero-based UTF-16, `kind` 1 for text) for every
+  identifier token in the open document whose module lookup resolves to the same
+  declaration, including the declaration itself; non-identifier positions, unresolved
+  names, builtins, other definitions and unknown URIs return `[]`. Server unit tests cover
+  a same-file declaration and reference, an imported name across files, an unresolved
+  name and an unknown URI (356 tests).
 - **M8: LSP `textDocument/signatureHelp`.** `heddle-lsp` advertises
   `signatureHelpProvider: {}` and answers `textDocument/signatureHelp` by scanning the open
   document backwards from the zero-based UTF-16 position for the enclosing unmatched `(`
@@ -1161,16 +1169,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/documentHighlight`.** Advertise `documentHighlightProvider`
-   and answer `textDocument/documentHighlight` for an open document by resolving the
-   identifier at the zero-based UTF-16 position through its file module's lookup (struct,
-   function or sprite declaration) and returning one `DocumentHighlight` (`range` in
-   zero-based UTF-16, `kind` 1 for text) for every identifier token in that open document
-   whose module lookup resolves to the same declaration, including the declaration
-   itself; return `[]` for non-identifier positions, unresolved names, builtins and unknown
-   URIs. Tests cover a same-file declaration and reference, an imported name, an
-   unresolved name and an unknown URI; keep every existing test green and update "What
-   just landed", README status, PLAN and the test count.
+1. **M8: LSP `textDocument/foldingRange`.** Advertise `foldingRangeProvider: true` and
+   answer `textDocument/foldingRange` for an open document by lexing it with
+   `heddle-syntax` and matching `{`/`}` brace tokens into a stack, emitting one
+   `FoldingRange` (`startLine` at the opening brace's zero-based line, `endLine` at the
+   closing brace's line) for every block that spans more than one line, sorted by
+   `startLine`; one-line blocks are omitted, ranges nest naturally for inner blocks, and
+   an unknown URI returns `[]`. Tests cover a sprite with nested `when`/`if` blocks, a
+   one-line function, an unmatched brace and an unknown URI; keep every existing test
+   green and update "What just landed", README status, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1222,9 +1229,10 @@ it if asynchronous tests become supported.
   canonical format edit), `textDocument/definition` (local and imported declarations),
   `textDocument/references` (module-resolved identifier locations honoring
   `includeDeclaration`), `textDocument/rename` (a `WorkspaceEdit` for those resolved
-  occurrences with a validated identifier) and `textDocument/signatureHelp` (the called
+  occurrences with a validated identifier), `textDocument/signatureHelp` (the called
   function's signature, parameters and active parameter index when the cursor is inside a
-  call's argument list);
+  call's argument list) and `textDocument/documentHighlight` (same-file resolved
+  occurrences of the symbol at the cursor);
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close and rebuilt for a different root), and an
   edit re-parses only changed or new files from the path+text parse cache, but resolution

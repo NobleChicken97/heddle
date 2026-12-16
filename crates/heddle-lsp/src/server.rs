@@ -159,6 +159,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "hoverProvider": true,
                         "completionProvider": {},
                         "signatureHelpProvider": {},
+                        "documentHighlightProvider": true,
                         "documentFormattingProvider": true,
                         "definitionProvider": true,
                         "referencesProvider": true,
@@ -304,6 +305,24 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         self.rename(uri, line, character, new_name)
                     }
                     _ => Value::Null,
+                };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/documentHighlight", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let result = match (uri, line, character) {
+                    (Some(uri), Some(line), Some(character)) => {
+                        self.document_highlights(uri, line, character)
+                    }
+                    _ => json!([]),
                 };
                 self.send_result(id, result)?;
             }
@@ -857,6 +876,76 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 })
                 .collect(),
         )
+    }
+
+    /// Builds the `textDocument/documentHighlight` result for a zero-based UTF-16 position.
+    ///
+    /// The identifier at the position resolves through its file module to a struct,
+    /// function or sprite declaration; every identifier token in the open document whose
+    /// module lookup resolves to the same declaration becomes a `DocumentHighlight` (text
+    /// kind), including the declaration itself. Non-identifier positions, unresolved
+    /// names, builtins and unknown URIs return an empty array.
+    fn document_highlights(&mut self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return json!([]);
+        };
+        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
+            return json!([]);
+        };
+        let Some(offset) = byte_offset(&text, line, character) else {
+            return json!([]);
+        };
+        let Some((start, end)) = identifier_span(&text, offset as usize) else {
+            return json!([]);
+        };
+        let Some(name) = text.get(start..end) else {
+            return json!([]);
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!([]);
+        };
+        let Some(file_index) = cache
+            .files
+            .iter()
+            .position(|file| same_path(&file.path, &path))
+        else {
+            return json!([]);
+        };
+        let Some(module) = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file_index)
+        else {
+            return json!([]);
+        };
+        let Some(target) = module.lookup(name) else {
+            return json!([]);
+        };
+        if !matches!(target, Def::Struct(_) | Def::Fn(_) | Def::Sprite(_)) {
+            return json!([]);
+        }
+        let mut highlights = Vec::new();
+        for token in lex(&text).tokens {
+            if token.kind != TokenKind::Ident {
+                continue;
+            }
+            let token_text = token.text(&text);
+            if token_text != name || module.lookup(token_text) != Some(target) {
+                continue;
+            }
+            highlights.push(json!({
+                "range": {
+                    "start": position(&text, token.span.start()),
+                    "end": position(&text, token.span.end()),
+                },
+                "kind": 1,
+            }));
+        }
+        Value::Array(highlights)
     }
 
     /// Builds the `textDocument/rename` result as a `WorkspaceEdit` replacing every
@@ -1513,6 +1602,10 @@ mod tests {
         );
         assert!(responses[0]["result"]["capabilities"]["completionProvider"].is_object());
         assert!(responses[0]["result"]["capabilities"]["signatureHelpProvider"].is_object());
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["documentHighlightProvider"],
+            true
+        );
         assert_eq!(
             responses[0]["result"]["capabilities"]["documentFormattingProvider"],
             true
@@ -2834,6 +2927,95 @@ mod tests {
         assert!(response(4).is_null(), "invalid identifier should be null");
         assert!(response(5).is_null(), "keyword should be null");
         assert!(response(6).is_null(), "unresolved name should be null");
+    }
+
+    #[test]
+    fn document_highlight_lists_same_file_occurrences() {
+        let a_uri = "file:///tmp/highlight-a.hd";
+        let b_uri = "file:///tmp/highlight-b.hd";
+        let a_text = "module a\nuse b.{helper}\nfn local() -> f64 {\n    helper() + local()\n}\nfn other() -> f64 {\n    missing\n}\n";
+        let b_text = "module b\nfn helper() -> f64 {\n    42\n}\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": b_uri, "text": b_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/documentHighlight",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 2, "character": 3}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/documentHighlight",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 3, "character": 5}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/documentHighlight",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 6, "character": 5}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/documentHighlight",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/highlight-unknown.hd"},
+                    "position": {"line": 0, "character": 0}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        let local = response(2)["result"].as_array().expect("local highlights");
+        assert_eq!(local.len(), 2, "{local:?}");
+        assert_eq!(
+            local[0]["range"]["start"],
+            json!({"line": 2, "character": 3})
+        );
+        assert_eq!(local[0]["range"]["end"], json!({"line": 2, "character": 8}));
+        assert_eq!(local[1]["range"]["start"]["line"], 3);
+        assert_eq!(local[0]["kind"], 1);
+        let imported = response(3)["result"]
+            .as_array()
+            .expect("imported highlights");
+        assert_eq!(imported.len(), 2, "{imported:?}");
+        assert_eq!(
+            imported[0]["range"]["start"],
+            json!({"line": 1, "character": 7})
+        );
+        assert_eq!(
+            imported[1]["range"]["start"],
+            json!({"line": 3, "character": 4})
+        );
+        assert_eq!(response(4)["result"], json!([]));
+        assert_eq!(response(5)["result"], json!([]));
     }
 
     #[test]
