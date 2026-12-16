@@ -9,6 +9,7 @@ use heddle_driver::{
     formatted,
 };
 use heddle_hir::{Analysis, Def, FnDef, SpriteDef, StructDef, Ty};
+use heddle_syntax::{TokenKind, lex};
 use serde_json::{Value, json};
 
 use crate::transport::{FrameReader, write_message};
@@ -143,6 +144,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "completionProvider": {},
                         "documentFormattingProvider": true,
                         "definitionProvider": true,
+                        "referencesProvider": true,
                     },
                     "serverInfo": {
                         "name": "heddle-lsp",
@@ -244,6 +246,28 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str);
                 let result = uri.map_or_else(|| json!([]), |uri| self.formatting(uri));
+                self.send_result(id, result)?;
+            }
+            ("textDocument/references", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let include_declaration = message
+                    .pointer("/params/context/includeDeclaration")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let result = match (uri, line, character) {
+                    (Some(uri), Some(line), Some(character)) => {
+                        self.references(uri, line, character, include_declaration)
+                    }
+                    _ => json!([]),
+                };
                 self.send_result(id, result)?;
             }
             ("textDocument/hover", Some(id)) => {
@@ -580,6 +604,136 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 "end": position(&declaring_text, span.end()),
             },
         })
+    }
+
+    /// Builds the `textDocument/references` result for a zero-based UTF-16 position.
+    ///
+    /// Every identifier token in the workspace whose module lookup resolves to the same
+    /// struct, function or sprite declaration becomes a `Location` with the open-buffer
+    /// URI when the file is open. The declaration itself is included only when
+    /// `include_declaration` is true.
+    fn references(
+        &mut self,
+        uri: &str,
+        line: u64,
+        character: u64,
+        include_declaration: bool,
+    ) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return json!([]);
+        };
+        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
+            return json!([]);
+        };
+        let Some(offset) = byte_offset(&text, line, character) else {
+            return json!([]);
+        };
+        let Some((start, end)) = identifier_span(&text, offset as usize) else {
+            return json!([]);
+        };
+        let Some(name) = text.get(start..end) else {
+            return json!([]);
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        let open_paths: Vec<(String, PathBuf)> = self
+            .documents
+            .keys()
+            .map(|uri| (uri.clone(), uri_to_path(uri)))
+            .collect();
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!([]);
+        };
+        let Some(file_index) = cache
+            .files
+            .iter()
+            .position(|file| same_path(&file.path, &path))
+        else {
+            return json!([]);
+        };
+        let Some(module) = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file_index)
+        else {
+            return json!([]);
+        };
+        let Some(target) = module.lookup(name) else {
+            return json!([]);
+        };
+        let declaration = match target {
+            Def::Struct(id) => cache
+                .analysis
+                .project
+                .structs
+                .get(id.0 as usize)
+                .map(|item| (&item.module, item.span)),
+            Def::Fn(id) => cache
+                .analysis
+                .project
+                .fns
+                .get(id.0 as usize)
+                .map(|item| (&item.module, item.span)),
+            Def::Sprite(id) => cache
+                .analysis
+                .project
+                .sprites
+                .get(id.0 as usize)
+                .map(|item| (&item.module, item.span)),
+            _ => None,
+        };
+        let Some((declaring_module, declaration_span)) = declaration else {
+            return json!([]);
+        };
+        let declaring_index = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.path == *declaring_module)
+            .map(|module| module.file);
+        let mut locations = Vec::new();
+        for (candidate_index, file) in cache.files.iter().enumerate() {
+            let Some(candidate_module) = cache
+                .analysis
+                .project
+                .modules
+                .iter()
+                .find(|module| module.file == candidate_index)
+            else {
+                continue;
+            };
+            let candidate_uri = open_paths
+                .iter()
+                .find(|(_, candidate_path)| same_path(candidate_path, &file.path))
+                .map(|(uri, _)| uri.clone())
+                .unwrap_or_else(|| path_to_uri(&file.path));
+            for token in lex(&file.text).tokens {
+                if token.kind != TokenKind::Ident {
+                    continue;
+                }
+                let token_text = token.text(&file.text);
+                if token_text != name || candidate_module.lookup(token_text) != Some(target) {
+                    continue;
+                }
+                if !include_declaration
+                    && declaring_index == Some(candidate_index)
+                    && token.span == declaration_span
+                {
+                    continue;
+                }
+                locations.push(json!({
+                    "uri": candidate_uri,
+                    "range": {
+                        "start": position(&file.text, token.span.start()),
+                        "end": position(&file.text, token.span.end()),
+                    },
+                }));
+            }
+        }
+        Value::Array(locations)
     }
 
     /// Builds the `textDocument/formatting` result: one whole-document edit when the
@@ -1157,6 +1311,10 @@ mod tests {
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["definitionProvider"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["referencesProvider"],
             true
         );
         assert_eq!(responses[1]["id"], 2);
@@ -2146,6 +2304,130 @@ mod tests {
             .find(|message| message["id"] == 4)
             .expect("second symbols response");
         assert_eq!(second["result"][0]["name"], "second");
+    }
+
+    #[test]
+    fn references_list_local_and_imported_uses() {
+        let a_uri = "file:///tmp/refs-a.hd";
+        let b_uri = "file:///tmp/refs-b.hd";
+        let a_text = "module a\nuse b.{helper}\nfn local() -> f64 {\n  helper() + 1\n}\nfn caller() -> f64 {\n  local()\n}\n";
+        let b_text = "module b\nfn helper() -> f64 {\n  42\n}\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": b_uri, "text": b_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/references",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 3, "character": 2},
+                    "context": {"includeDeclaration": true}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/references",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 3, "character": 2},
+                    "context": {"includeDeclaration": false}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/references",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 6, "character": 2},
+                    "context": {"includeDeclaration": false}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/references",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/refs-missing.hd"},
+                    "position": {"line": 0, "character": 0},
+                    "context": {"includeDeclaration": true}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/references",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 0, "character": 0},
+                    "context": {"includeDeclaration": false}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let result = |id: i64| -> Vec<Value> {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .and_then(|message| message["result"].as_array())
+                .cloned()
+                .unwrap_or_default()
+        };
+        let with_declaration = result(2);
+        assert_eq!(with_declaration.len(), 3, "{with_declaration:?}");
+        assert!(
+            with_declaration
+                .iter()
+                .any(|location| location["uri"] == b_uri
+                    && location["range"]["start"] == json!({"line": 1, "character": 3}))
+        );
+        assert!(
+            with_declaration
+                .iter()
+                .any(|location| location["uri"] == a_uri
+                    && location["range"]["start"] == json!({"line": 1, "character": 7}))
+        );
+        assert!(
+            with_declaration
+                .iter()
+                .any(|location| location["uri"] == a_uri
+                    && location["range"]["start"] == json!({"line": 3, "character": 2}))
+        );
+
+        let without_declaration = result(3);
+        assert_eq!(without_declaration.len(), 2, "{without_declaration:?}");
+        assert!(
+            without_declaration
+                .iter()
+                .all(|location| location["uri"] == a_uri)
+        );
+
+        let local_uses = result(4);
+        assert_eq!(local_uses.len(), 1, "{local_uses:?}");
+        assert_eq!(local_uses[0]["uri"], a_uri);
+        assert_eq!(
+            local_uses[0]["range"]["start"],
+            json!({"line": 6, "character": 2})
+        );
+
+        let unresolved = result(5);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+
+        let unresolved_name = result(6);
+        assert!(unresolved_name.is_empty(), "{unresolved_name:?}");
     }
 
     #[test]

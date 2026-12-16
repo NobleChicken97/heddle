@@ -139,7 +139,10 @@ and every build is byte-for-byte reproducible.
 > one whole-document edit of canonical formatting when it changes the text, and
 > `textDocument/definition` jumps from an identifier to its struct, function or sprite
 > declaration, including imported names, and hover resolves both declarations and
-> references through the same module lookup. The server caches the last workspace inputs
+> references through the same module lookup. `textDocument/references` lists every
+> workspace identifier token that resolves to the same struct, function or sprite
+> declaration, honoring `context.includeDeclaration`. The server caches the last
+> workspace inputs
 > (root plus each analysed file's path and text) and their `Analysis`, reusing it when the
 > inputs are identical and invalidating on open, change and close.
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
