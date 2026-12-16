@@ -1,13 +1,12 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `a052668`, working tree clean, CI run
->   [49742924231](https://github.com/NobleChicken97/heddle/actions/runs/49742924231) green
->   (gate + build/determinism/real VM); 366 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/documentLink` links each resolved `use`
->   module path to its workspace module file URI through the workspace analysis; unresolved
->   modules yield no link. Next slice handles `textDocument/semanticTokens/full/delta`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   367 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/semanticTokens/full/delta` returns a single
+>   splice edit against a cached content-derived `resultId` or full data when the id is
+>   missing or stale; `full` now advertises `{ delta: true }`. Next slice handles
+>   `textDocument/inlayHint` for call parameter names.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -73,9 +72,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 366 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 367 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  41 lsp (39 unit plus the 2 stdio process tests).
+  42 lsp (40 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -251,6 +250,16 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/semanticTokens/full/delta`.** `heddle-lsp` advertises
+  `semanticTokensProvider.full: { delta: true }` and caches each open document's full
+  token array with a deterministic content-derived `resultId`; `textDocument/semanticTokens/full`
+  now returns `{ resultId, data }`. `textDocument/semanticTokens/full/delta` returns a
+  single whole-token splice edit (`{ resultId, edits }`, empty when unchanged) against a
+  matching `previousResultId`, and falls back to the full `{ resultId, data }` when the id
+  is missing or stale; the per-document token cache clears on `didOpen` and `didClose`.
+  A server unit test requests full, edits the buffer, applies the returned delta and
+  checks it equals the new full data, checks a stale id returns full data and an unchanged
+  delta returns no edits (367 tests).
 - **M8: LSP `textDocument/documentLink` for module imports.** `heddle-lsp` advertises
   `documentLinkProvider: { resolveProvider: false }` and answers
   `textDocument/documentLink` by parsing the open document and, for each `use` module
@@ -1254,17 +1263,17 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/semanticTokens/full/delta`.** Advertise
-   `semanticTokensProvider.full: { delta: true }` (keeping `range: true`), keep the last
-   full token array and a content-derived `resultId` per open document, and answer
-   `textDocument/semanticTokens/full/delta` with the full `{ resultId, data }` when
-   `previousResultId` is missing or stale, otherwise a `{ resultId, edits }` splice
-   computed against the previous token array (or empty `edits` when unchanged). Invalidate
-   stored tokens on `didOpen`/`didChange`/`didClose` and `workspace/didChangeWatchedFiles`.
-   Tests request full, then delta after an edit with the returned id and assert the edited
-   token data, request delta with a stale id and assert full data, and keep existing token
-   tests and capability assertions green; update "What just landed", README, PLAN and the
-   test count.
+1. **M8: LSP `textDocument/inlayHint` for call parameter names.** Advertise
+   `inlayHintProvider: true` and answer `textDocument/inlayHint` for an open document by
+   parsing it, finding each `CallExpr` whose callee resolves through the workspace
+   analysis to a workspace function, and returning one hint labelled `name:` (with
+   `kind: 2` parameter and `paddingRight: true`) at each argument expression's zero-based
+   UTF-16 start position that maps to a declared parameter position. Calls with no
+   arguments, unresolved callees, builtins, extra arguments beyond the parameters and
+   unknown URIs yield no hints. Tests open a file with a two-parameter function and calls,
+   assert the two exact hint positions/labels, and assert no hints for an unresolved call,
+   an extra argument and an unknown URI; update capability assertions, "What just landed",
+   README, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1328,6 +1337,8 @@ it if asynchronous tests become supported.
   pattern), `textDocument/semanticTokens/range` (range-filtered token array) and
   `textDocument/moniker` (module-path declaration monikers) and
   `textDocument/documentLink` (resolved `use` module paths to workspace module files);
+  `textDocument/semanticTokens/full` and `semanticTokens/full/delta` share the
+  per-document token array and cached resultId;
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close, on `workspace/didChangeWatchedFiles` and
   rebuilt for a different root), and an

@@ -151,10 +151,13 @@ and every build is byte-for-byte reproducible.
 > that resolves to the same struct, function or sprite declaration, and
 > `textDocument/foldingRange` returns fold ranges for multi-line brace blocks and
 > consecutive line-comment runs, and
-> `textDocument/semanticTokens/full` and `textDocument/semanticTokens/range` return the
+> `textDocument/semanticTokens/full`, `textDocument/semanticTokens/full/delta` and
+> `textDocument/semanticTokens/range` return the
 > delta-encoded token array classified against the advertised legend (comments, keywords,
 > strings, numbers, and identifiers resolved to functions, types, classes or variables),
-> with the range request keeping only tokens inside the given range, and
+> with the range request keeping only tokens inside the given range and the delta request
+> returning a single splice edit against a matching cached `resultId` (or the full data when
+> missing or stale), and
 > `textDocument/selectionRange`
 > climbs from the identifier or brace block at a position through enclosing blocks to the
 > whole document, and `textDocument/linkedEditingRange` returns every same-file range that

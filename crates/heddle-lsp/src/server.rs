@@ -40,11 +40,64 @@ const COMPLETION_KIND_CLASS: u32 = 7;
 /// LSP `CompletionItemKind` for a struct declaration.
 const COMPLETION_KIND_STRUCT: u32 = 22;
 
+/// The last full token array for one open document.
+#[derive(Clone)]
+struct SemanticTokenState {
+    result_id: String,
+    data: Vec<u32>,
+}
+
 /// The last workspace analysis and the inputs it came from.
 struct AnalysisCache {
     root: Option<PathBuf>,
     files: Vec<SourceFile>,
     analysis: Analysis,
+}
+
+/// Deterministic content-derived id for a semantic token array.
+fn semantic_token_result_id(data: &[u32]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for value in data {
+        for byte in value.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// A single-splice edit turning `previous` token data into `current` token data.
+///
+/// Returns an empty list when both arrays are identical. Prefix and suffix comparison
+/// run on whole five-integer tokens so an edit never splits a token.
+fn semantic_token_edits(previous: &[u32], current: &[u32]) -> Vec<Value> {
+    let old_tokens = previous.len() / 5;
+    let new_tokens = current.len() / 5;
+    let mut prefix = 0;
+    while prefix < old_tokens
+        && prefix < new_tokens
+        && previous[prefix * 5..prefix * 5 + 5] == current[prefix * 5..prefix * 5 + 5]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_tokens - prefix
+        && suffix < new_tokens - prefix
+        && previous[(old_tokens - 1 - suffix) * 5..(old_tokens - suffix) * 5]
+            == current[(new_tokens - 1 - suffix) * 5..(new_tokens - suffix) * 5]
+    {
+        suffix += 1;
+    }
+    let delete_count = (old_tokens - prefix - suffix) * 5;
+    let inserted = &current[prefix * 5..(new_tokens - suffix) * 5];
+    if delete_count == 0 && inserted.is_empty() {
+        return Vec::new();
+    }
+    vec![json!({
+        "start": prefix * 5,
+        "deleteCount": delete_count,
+        "data": inserted,
+    })]
 }
 
 fn same_files(left: &[SourceFile], right: &[SourceFile]) -> bool {
@@ -96,6 +149,7 @@ struct Server<R, W> {
     published: BTreeMap<String, Vec<Value>>,
     workspace_root: Option<PathBuf>,
     cache: Option<AnalysisCache>,
+    token_cache: BTreeMap<String, SemanticTokenState>,
     parse_cache: ParseCache,
     shutdown: bool,
     #[cfg(test)]
@@ -111,6 +165,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
             published: BTreeMap::new(),
             workspace_root: None,
             cache: None,
+            token_cache: BTreeMap::new(),
             parse_cache: ParseCache::new(),
             shutdown: false,
             #[cfg(test)]
@@ -193,7 +248,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                                 ],
                                 "tokenModifiers": [],
                             },
-                            "full": true,
+                            "full": { "delta": true },
                             "range": true,
                         },
                     },
@@ -222,6 +277,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 if let (Some(uri), Some(text)) = (uri, text) {
                     self.documents.insert(uri.to_owned(), text.to_owned());
                     self.cache = None;
+                    self.token_cache.remove(uri);
                     self.publish_diagnostics(uri)?;
                 }
             }
@@ -377,7 +433,20 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str);
                 let result = match uri {
-                    Some(uri) => self.semantic_tokens(uri, None),
+                    Some(uri) => self.semantic_tokens_full(uri),
+                    None => json!({"data": []}),
+                };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/semanticTokens/full/delta", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let previous = message
+                    .pointer("/params/previousResultId")
+                    .and_then(Value::as_str);
+                let result = match uri {
+                    Some(uri) => self.semantic_tokens_delta(uri, previous),
                     None => json!({"data": []}),
                 };
                 self.send_result(id, result)?;
@@ -529,6 +598,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 {
                     self.documents.remove(uri);
                     self.cache = None;
+                    self.token_cache.remove(uri);
                     if let Some(previous) = self.published.remove(uri) {
                         if !previous.is_empty() {
                             self.publish(uri, Vec::new())?;
@@ -1121,7 +1191,58 @@ impl<R: BufRead, W: Write> Server<R, W> {
         )
     }
 
-    /// Builds a `textDocument/semanticTokens` result for an open document.
+    /// Builds the `textDocument/semanticTokens/full` result for an open document.
+    ///
+    /// Includes the `resultId` derived from the token array and caches the data under
+    /// the document URI for `textDocument/semanticTokens/full/delta`.
+    fn semantic_tokens_full(&mut self, uri: &str) -> Value {
+        let Some(data) = self.compute_semantic_tokens(uri, None) else {
+            return json!({"data": []});
+        };
+        let result_id = semantic_token_result_id(&data);
+        self.token_cache.insert(
+            uri.to_owned(),
+            SemanticTokenState {
+                result_id: result_id.clone(),
+                data: data.clone(),
+            },
+        );
+        json!({"resultId": result_id, "data": data})
+    }
+
+    /// Builds the `textDocument/semanticTokens/full/delta` result for an open document.
+    ///
+    /// When `previousResultId` matches the cached result for this document the reply is a
+    /// single splice edit turning the cached token array into the current one (an empty
+    /// `edits` array when unchanged); otherwise the full `{ resultId, data }` is returned.
+    fn semantic_tokens_delta(&mut self, uri: &str, previous_result_id: Option<&str>) -> Value {
+        let Some(data) = self.compute_semantic_tokens(uri, None) else {
+            return json!({"data": []});
+        };
+        let result_id = semantic_token_result_id(&data);
+        let previous = previous_result_id.and_then(|previous_id| {
+            self.token_cache
+                .get(uri)
+                .filter(|state| state.result_id == previous_id)
+                .map(|state| state.data.clone())
+        });
+        self.token_cache.insert(
+            uri.to_owned(),
+            SemanticTokenState {
+                result_id: result_id.clone(),
+                data: data.clone(),
+            },
+        );
+        match previous {
+            Some(previous) => json!({
+                "resultId": result_id,
+                "edits": semantic_token_edits(&previous, &data),
+            }),
+            None => json!({"resultId": result_id, "data": data}),
+        }
+    }
+
+    /// Builds the `textDocument/semanticTokens` data array for an open document.
     ///
     /// Lexing the document with `heddle-syntax` yields every token; whitespace, EOF,
     /// errors and punctuation are skipped, comments are `comment`, keywords `keyword`,
@@ -1130,15 +1251,13 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// otherwise. Tokens are encoded as five integers (delta line, delta start character
     /// in UTF-16, UTF-16 length, legend index, 0 modifiers) in token order. When a
     /// requested range is given only tokens whose span lies inside it are kept. An
-    /// unknown URI yields an empty data array.
-    fn semantic_tokens(
+    /// unknown URI yields `None`.
+    fn compute_semantic_tokens(
         &mut self,
         uri: &str,
         requested_range: Option<((u64, u64), (u64, u64))>,
-    ) -> Value {
-        let Some(text) = self.documents.get(uri).cloned() else {
-            return json!({"data": []});
-        };
+    ) -> Option<Vec<u32>> {
+        let text = self.documents.get(uri).cloned()?;
         let byte_range = match requested_range {
             None => None,
             Some(((start_line, start_character), (end_line, end_character))) => {
@@ -1151,16 +1270,14 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .zip(usize::try_from(end_character).ok())
                     .and_then(|(line, character)| byte_offset(&text, line, character));
                 let (Some(start), Some(end)) = (start, end) else {
-                    return json!({"data": []});
+                    return Some(Vec::new());
                 };
                 Some((start, end))
             }
         };
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, &text);
-        let Some(cache) = self.analysis_cache(files) else {
-            return json!({"data": []});
-        };
+        let cache = self.analysis_cache(files)?;
         let module = cache
             .files
             .iter()
@@ -1219,6 +1336,18 @@ impl<R: BufRead, W: Write> Server<R, W> {
             previous_line = line;
             previous_character = character;
         }
+        Some(data)
+    }
+
+    /// Builds a `textDocument/semanticTokens/range` result for an open document.
+    fn semantic_tokens(
+        &mut self,
+        uri: &str,
+        requested_range: Option<((u64, u64), (u64, u64))>,
+    ) -> Value {
+        let data = self
+            .compute_semantic_tokens(uri, requested_range)
+            .unwrap_or_default();
         json!({"data": data})
     }
 
@@ -2394,7 +2523,7 @@ mod tests {
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["semanticTokensProvider"]["full"],
-            true
+            json!({"delta": true})
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["semanticTokensProvider"]["range"],
@@ -4054,6 +4183,164 @@ mod tests {
             ]
         );
         assert_eq!(response(3)["result"], json!({"data": []}));
+    }
+
+    #[test]
+    fn semantic_tokens_delta_edits_and_falls_back_to_full() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+        impl std::io::Write for SharedWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let messages = |buffer: &Rc<RefCell<Vec<u8>>>| -> Vec<Value> {
+            let bytes = std::mem::take(&mut *buffer.borrow_mut());
+            let mut reader = FrameReader::new(BufReader::new(Cursor::new(bytes)));
+            let mut parsed = Vec::new();
+            while let Some(body) = reader.read_message().expect("read") {
+                parsed.push(serde_json::from_str::<Value>(&body).expect("json"));
+            }
+            parsed
+        };
+
+        let uri = "file:///tmp/semantic-delta.hd";
+        let first = "module demo\nfn a() {}\n";
+        let second = "module demo\nfn b() -> f64 {\n    42\n}\n";
+        let buffer = Rc::new(RefCell::new(Vec::new()));
+        let mut server = Server::new(
+            BufReader::new(Cursor::new(Vec::<u8>::new())),
+            SharedWriter(Rc::clone(&buffer)),
+        );
+        server
+            .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .expect("initialize");
+        let _ = messages(&buffer);
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": first}}
+            }))
+            .expect("didOpen");
+        let _ = messages(&buffer);
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/semanticTokens/full",
+                "params": {"textDocument": {"uri": uri}}
+            }))
+            .expect("full");
+        let responses = messages(&buffer);
+        let full = &responses[0]["result"];
+        let first_id = full["resultId"]
+            .as_str()
+            .expect("first resultId")
+            .to_owned();
+        assert!(!first_id.is_empty());
+        let first_data = full["data"].as_array().expect("first data").clone();
+        assert!(!first_data.is_empty());
+
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": second}]
+                }
+            }))
+            .expect("didChange");
+        let _ = messages(&buffer);
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/semanticTokens/full/delta",
+                "params": {"textDocument": {"uri": uri}, "previousResultId": first_id}
+            }))
+            .expect("delta");
+        let responses = messages(&buffer);
+        let delta = &responses[0]["result"];
+        let second_id = delta["resultId"]
+            .as_str()
+            .expect("delta resultId")
+            .to_owned();
+        assert_ne!(second_id, first_id);
+        assert!(delta.get("data").is_none(), "{delta}");
+        let edits = delta["edits"].as_array().expect("edits");
+        assert!(!edits.is_empty(), "{delta}");
+        let mut applied: Vec<u64> = first_data
+            .iter()
+            .map(|value| value.as_u64().expect("u32"))
+            .collect();
+        for edit in edits {
+            let start = usize::try_from(edit["start"].as_u64().expect("start")).expect("start");
+            let delete_count = usize::try_from(edit["deleteCount"].as_u64().expect("deleteCount"))
+                .expect("deleteCount");
+            let inserted: Vec<u64> = edit["data"]
+                .as_array()
+                .expect("edit data")
+                .iter()
+                .map(|value| value.as_u64().expect("u32"))
+                .collect();
+            applied.splice(start..start + delete_count, inserted);
+        }
+
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/semanticTokens/full/delta",
+                "params": {"textDocument": {"uri": uri}, "previousResultId": "stale"}
+            }))
+            .expect("stale delta");
+        let responses = messages(&buffer);
+        let stale = &responses[0]["result"];
+        assert_eq!(stale["resultId"], second_id);
+        let stale_data: Vec<u64> = stale["data"]
+            .as_array()
+            .expect("stale full data")
+            .iter()
+            .map(|value| value.as_u64().expect("u32"))
+            .collect();
+        assert_eq!(
+            applied, stale_data,
+            "applying the delta must match the full data"
+        );
+        assert!(stale.get("edits").is_none(), "{stale}");
+
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/semanticTokens/full",
+                "params": {"textDocument": {"uri": uri}}
+            }))
+            .expect("second full");
+        let responses = messages(&buffer);
+        assert_eq!(responses[0]["result"]["resultId"], second_id);
+        assert_eq!(responses[0]["result"]["data"], json!(stale_data));
+
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/semanticTokens/full/delta",
+                "params": {"textDocument": {"uri": uri}, "previousResultId": second_id}
+            }))
+            .expect("unchanged delta");
+        let responses = messages(&buffer);
+        assert_eq!(responses[0]["result"]["resultId"], second_id);
+        assert_eq!(responses[0]["result"]["edits"], json!([]));
     }
 
     #[test]
