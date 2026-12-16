@@ -1,15 +1,15 @@
 # Session handoff
 
-> **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `16add8e`, working tree clean, CI run
->   [49721267951](https://github.com/NobleChicken97/heddle/actions/runs/49721267951) green
->   (gate + build/determinism/real VM); 348 tests. Quick check: `cargo test --workspace`; the
->   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/hover` now resolves the identifier at the
->   position through the file's module lookup (local declarations and resolved imports),
->   so references and imported names show the same markdown signature as declarations,
->   with `range` covering the hovered token. Next slice caches the workspace analysis
->   between LSP requests.
+> **Wrap-up 2026-12-16 — read this first.**
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   349 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `heddle-lsp` caches the last workspace inputs (root plus
+>   each analysed file's path and text) with their `Analysis` and reuses it when the
+>   inputs are identical, invalidating on `didOpen`/`didChange`/`didClose` and never
+>   reusing across a different workspace root; diagnostics, document/workspace symbols,
+>   hover, completion, formatting and definition share the path, and a test-only build
+>   counter proves two read requests reuse one build while an edit rebuilds and the next
+>   request reflects the new text. Next slice adds `textDocument/references`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -23,7 +23,7 @@
 > - **Watch before trusting any diff:** `tools/vm-probe/diff.js` must call `vm.start()`.
 >   Without it the threads never run and comparisons pass vacuously (AGENTS.md §11).
 
-Last updated: 2026-12-15 (Asia/Kolkata).
+Last updated: 2026-12-16 (Asia/Kolkata).
 
 This file is the resume point. It records what is true right now, what was verified how,
 and what to do next. Keep it short enough to read first and specific enough to act on.
@@ -75,9 +75,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 348 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 349 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 11 driver, 5 pkg,
-  25 lsp (23 unit plus the 2 stdio process tests).
+  26 lsp (24 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +253,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP workspace analysis cache.** `heddle-lsp` stores the last workspace inputs
+  (workspace root plus each analysed file's path and text) and their `Analysis` on the
+  server, reusing it when the inputs are identical and the root matches; `didOpen`,
+  `didChange`, `didClose` and `initialize` clear it. Diagnostics, document/workspace
+  symbols, hover, completion, formatting and definition all go through the cached path,
+  with diagnostics deriving per-file lists through `diagnostics_from_analysis` (without a
+  root the analysis now covers the open documents). A test-only `analysis_builds` field
+  in a server unit test proves two read requests without edits reuse one build, an edit
+  rebuilds it, and the next request reflects the new text (349 tests).
 - **M8: LSP `textDocument/hover` on references.** Hover now resolves the
   `[A-Za-z0-9_]` identifier at the position through the file's module (`Module::lookup`,
   local declarations and resolved imports) instead of matching declaration name spans, so
@@ -1110,16 +1119,17 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: cache the workspace analysis between LSP requests.** Store the last workspace
-   inputs (root plus each analysed file's path and text) and the resulting `Analysis` on
-   the server, and reuse it when the inputs are identical; invalidate on
-   `didOpen`/`didChange`/`didClose` and never reuse across a different workspace root, so
-   diagnostics, document/workspace symbols, hover, completion, formatting and definition
-   all go through one cached analysis path. Prove reuse with a test-only build counter
-   (thread-local or a `#[cfg(test)]` field) in a server unit test: two read requests
-   without edits build the analysis once, an edit rebuilds it and the next request
-   reflects the new text. Keep all existing tests and the stdio process test green;
-   update "What just landed", README status, PLAN and the test count.
+1. **M8: LSP `textDocument/references`.** Advertise `referencesProvider: true` and answer
+   `textDocument/references` for the identifier at a zero-based UTF-16 position by
+   walking the workspace files' parsed CSTs and resolving each identifier through its
+   module lookup, returning a `Location` (open-buffer URI when open, else file URI, with
+   zero-based UTF-16 range) for every occurrence that resolves to the same struct,
+   function or sprite declaration, honoring `context.includeDeclaration` (include the
+   declaration only when true); unresolved names, builtins, whitespace and unknown URIs
+   return `[]`. Add server unit tests covering local and imported references,
+   `includeDeclaration` on and off, and an unresolved name; keep existing tests and the
+   stdio process test green; update "What just landed", README status, PLAN and the test
+   count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1162,17 +1172,18 @@ it if asynchronous tests become supported.
   one `contains` call.
 - Module-level functions are copied into every sprite.
 - The LSP is minimal: stdio framing, lifecycle, workspace-analysis diagnostics with
-  per-file updates and `didClose` clears (single-file parse-only without an initialize
+  per-file updates and `didClose` clears (open-document analysis without an initialize
   root), `textDocument/documentSymbol` (top-level structs, functions and sprites with
   their name span as the range), `workspace/symbol` (case-insensitive substring filter
   over workspace declarations as `SymbolInformation`), `textDocument/hover` (markdown
   signature on declarations and references), `textDocument/completion` (identifier-prefix
   filtered declarations with signature detail), `textDocument/formatting` (whole-document
   canonical format edit) and `textDocument/definition` (local and imported declarations);
-  it has no salsa database yet (each request still re-analyses the workspace). Diagnostics
-  latency meets the gate on the generated 5,020-line workspace (~56 ms release median on
-  Windows 11), but each change still re-parses and re-analyses every workspace file (no
-  incremental query cache yet).
+  it has no salsa database yet: requests with identical workspace inputs reuse one cached
+  `Analysis` (invalidated on open/change/close and rebuilt for a different root), but an
+  edit still re-parses and re-analyses every workspace file (no incremental query cache
+  yet). Diagnostics latency meets the gate on the generated 5,020-line workspace (~56 ms
+  release median on Windows 11).
 - No package manager, no MCP.
 
 ## Environment traps (also in AGENTS.md)

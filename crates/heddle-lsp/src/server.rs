@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use heddle_driver::{
-    Diagnostic, SourceFile, analyze_files, check_text, check_workspace_files_with, collect_sources,
+    Diagnostic, SourceFile, analyze_files, check_text, collect_sources, diagnostics_from_analysis,
     formatted,
 };
 use heddle_hir::{Analysis, Def, FnDef, SpriteDef, StructDef, Ty};
@@ -29,6 +29,21 @@ const COMPLETION_KIND_CLASS: u32 = 7;
 /// LSP `CompletionItemKind` for a struct declaration.
 const COMPLETION_KIND_STRUCT: u32 = 22;
 
+/// The last workspace analysis and the inputs it came from.
+struct AnalysisCache {
+    root: Option<PathBuf>,
+    files: Vec<SourceFile>,
+    analysis: Analysis,
+}
+
+fn same_files(left: &[SourceFile], right: &[SourceFile]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left.path == right.path && left.text == right.text)
+}
+
 /// Runs the language server until `exit` or end of stream.
 ///
 /// Returns the process exit code: `0` after a `shutdown` request, `1` when `exit`
@@ -39,15 +54,14 @@ const COMPLETION_KIND_STRUCT: u32 = 22;
 /// Returns an I/O error if the transport fails or a message body is malformed JSON
 /// that cannot be answered.
 pub fn serve<R: BufRead, W: Write>(reader: R, writer: W) -> io::Result<i32> {
-    let mut server = Server {
-        reader: FrameReader::new(reader),
-        writer,
-        documents: BTreeMap::new(),
-        published: BTreeMap::new(),
-        workspace_root: None,
-        shutdown: false,
-    };
-    server.run()
+    Server::new(reader, writer).run()
+}
+
+#[cfg(test)]
+fn serve_counting<R: BufRead, W: Write>(reader: R, writer: W) -> io::Result<(i32, usize)> {
+    let mut server = Server::new(reader, writer);
+    let code = server.run()?;
+    Ok((code, server.analysis_builds))
 }
 
 struct Server<R, W> {
@@ -56,10 +70,27 @@ struct Server<R, W> {
     documents: BTreeMap<String, String>,
     published: BTreeMap<String, Vec<Value>>,
     workspace_root: Option<PathBuf>,
+    cache: Option<AnalysisCache>,
     shutdown: bool,
+    #[cfg(test)]
+    analysis_builds: usize,
 }
 
 impl<R: BufRead, W: Write> Server<R, W> {
+    fn new(reader: R, writer: W) -> Self {
+        Self {
+            reader: FrameReader::new(reader),
+            writer,
+            documents: BTreeMap::new(),
+            published: BTreeMap::new(),
+            workspace_root: None,
+            cache: None,
+            shutdown: false,
+            #[cfg(test)]
+            analysis_builds: 0,
+        }
+    }
+
     fn run(&mut self) -> io::Result<i32> {
         while let Some(body) = self.reader.read_message()? {
             let message: Value = match serde_json::from_str(&body) {
@@ -102,6 +133,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 if let Some(root) = root {
                     self.workspace_root = Some(uri_to_path(root));
                 }
+                self.cache = None;
                 let result = json!({
                     "capabilities": {
                         "textDocumentSync": 1,
@@ -136,6 +168,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .and_then(Value::as_str);
                 if let (Some(uri), Some(text)) = (uri, text) {
                     self.documents.insert(uri.to_owned(), text.to_owned());
+                    self.cache = None;
                     self.publish_diagnostics(uri)?;
                 }
             }
@@ -151,6 +184,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .and_then(Value::as_str);
                 if let (Some(uri), Some(text)) = (uri, text) {
                     self.documents.insert(uri.to_owned(), text.to_owned());
+                    self.cache = None;
                     self.publish_diagnostics(uri)?;
                 }
             }
@@ -234,6 +268,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .and_then(Value::as_str)
                 {
                     self.documents.remove(uri);
+                    self.cache = None;
                     if let Some(previous) = self.published.remove(uri) {
                         if !previous.is_empty() {
                             self.publish(uri, Vec::new())?;
@@ -270,58 +305,67 @@ impl<R: BufRead, W: Write> Server<R, W> {
         write_message(&mut self.writer, &notification)
     }
 
-    fn plan_diagnostics(&self, changed_uri: &str) -> Vec<(String, Vec<Value>)> {
-        let Some(changed_text) = self.documents.get(changed_uri) else {
+    /// Returns the cached workspace analysis for `files`, rebuilding it only when the
+    /// workspace root or the analysed inputs changed.
+    fn analysis_cache(&mut self, files: Vec<SourceFile>) -> Option<&AnalysisCache> {
+        let root = self.workspace_root.clone();
+        let reusable = self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.root == root && same_files(&cache.files, &files));
+        if !reusable {
+            let analysis = analyze_files(&files);
+            #[cfg(test)]
+            {
+                self.analysis_builds += 1;
+            }
+            self.cache = Some(AnalysisCache {
+                root,
+                files,
+                analysis,
+            });
+        }
+        self.cache.as_ref()
+    }
+
+    fn plan_diagnostics(&mut self, changed_uri: &str) -> Vec<(String, Vec<Value>)> {
+        let Some(changed_text) = self.documents.get(changed_uri).cloned() else {
             return Vec::new();
         };
         let changed_path = uri_to_path(changed_uri);
+        let files = self.workspace_sources();
+        let covered_changed = files
+            .iter()
+            .any(|file| same_path(&file.path, &changed_path));
+        let open_paths: Vec<(String, PathBuf)> = self
+            .documents
+            .keys()
+            .map(|uri| (uri.clone(), uri_to_path(uri)))
+            .collect();
         let mut fresh: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        match &self.workspace_root {
-            Some(root) => {
-                let overrides: BTreeMap<PathBuf, String> = self
-                    .documents
+        if let Some(cache) = self.analysis_cache(files) {
+            let mut by_path: BTreeMap<PathBuf, Vec<Diagnostic>> = BTreeMap::new();
+            for diagnostic in diagnostics_from_analysis(&cache.files, &cache.analysis) {
+                by_path
+                    .entry(diagnostic.path.clone())
+                    .or_default()
+                    .push(diagnostic);
+            }
+            for file in &cache.files {
+                let diagnostics = by_path.remove(&file.path).unwrap_or_default();
+                let uri = open_paths
                     .iter()
-                    .map(|(doc_uri, text)| (uri_to_path(doc_uri), text.clone()))
-                    .collect();
-                match check_workspace_files_with(root, &overrides) {
-                    Ok(checked) => {
-                        let mut covered_changed = false;
-                        for (file, diagnostics) in checked {
-                            if same_path(&file.path, &changed_path) {
-                                covered_changed = true;
-                            }
-                            let uri = self
-                                .documents
-                                .keys()
-                                .find(|doc_uri| same_path(&uri_to_path(doc_uri), &file.path))
-                                .cloned()
-                                .unwrap_or_else(|| path_to_uri(&file.path));
-                            fresh.insert(uri, lsp_diagnostics(&file.text, &diagnostics));
-                        }
-                        if !covered_changed {
-                            fresh.insert(
-                                changed_uri.to_owned(),
-                                lsp_diagnostics(
-                                    changed_text,
-                                    &check_text(&changed_path, changed_text),
-                                ),
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        fresh.insert(
-                            changed_uri.to_owned(),
-                            lsp_diagnostics(changed_text, &check_text(&changed_path, changed_text)),
-                        );
-                    }
-                }
+                    .find(|(_, path)| same_path(path, &file.path))
+                    .map(|(uri, _)| uri.clone())
+                    .unwrap_or_else(|| path_to_uri(&file.path));
+                fresh.insert(uri, lsp_diagnostics(&file.text, &diagnostics));
             }
-            None => {
-                fresh.insert(
-                    changed_uri.to_owned(),
-                    lsp_diagnostics(changed_text, &check_text(&changed_path, changed_text)),
-                );
-            }
+        }
+        if !covered_changed {
+            fresh.insert(
+                changed_uri.to_owned(),
+                lsp_diagnostics(&changed_text, &check_text(&changed_path, &changed_text)),
+            );
         }
 
         let mut plan = Vec::new();
@@ -346,22 +390,28 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// top-level structs, functions and sprites declared in this file, sorted by source
     /// position. A URI that is not open, or a document without declarations, yields an
     /// empty list.
-    fn document_symbols(&self, uri: &str) -> Value {
-        let Some(text) = self.documents.get(uri) else {
+    fn document_symbols(&mut self, uri: &str) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
             return json!([]);
         };
         let path = uri_to_path(uri);
-        let files = self.workspace_files(&path, text);
-        let analysis = analyze_files(&files);
-        let Some(file_index) = files.iter().position(|file| same_path(&file.path, &path)) else {
+        let files = self.workspace_files(&path, &text);
+        let Some(cache) = self.analysis_cache(files) else {
             return json!([]);
         };
-        let symbols = module_symbols(&analysis, file_index);
+        let Some(file_index) = cache
+            .files
+            .iter()
+            .position(|file| same_path(&file.path, &path))
+        else {
+            return json!([]);
+        };
+        let symbols = module_symbols(&cache.analysis, file_index);
         Value::Array(
             symbols
                 .into_iter()
                 .map(|symbol| {
-                    document_symbol(text, symbol.name, symbol.kind, symbol.start, symbol.end)
+                    document_symbol(&text, symbol.name, symbol.kind, symbol.start, symbol.end)
                 })
                 .collect(),
         )
@@ -372,29 +422,36 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// The identifier at the position is resolved through the file's module (local
     /// declarations and resolved imports); a struct, function or sprite resolves to its
     /// declaration signature as markdown, anything else returns `null`.
-    fn hover(&self, uri: &str, line: u64, character: u64) -> Value {
-        let Some(text) = self.documents.get(uri) else {
+    fn hover(&mut self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
             return Value::Null;
         };
         let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
             return Value::Null;
         };
-        let Some(offset) = byte_offset(text, line, character) else {
+        let Some(offset) = byte_offset(&text, line, character) else {
             return Value::Null;
         };
-        let Some((start, end)) = identifier_span(text, offset as usize) else {
+        let Some((start, end)) = identifier_span(&text, offset as usize) else {
             return Value::Null;
         };
         let Some(name) = text.get(start..end) else {
             return Value::Null;
         };
         let path = uri_to_path(uri);
-        let files = self.workspace_files(&path, text);
-        let analysis = analyze_files(&files);
-        let Some(file_index) = files.iter().position(|file| same_path(&file.path, &path)) else {
+        let files = self.workspace_files(&path, &text);
+        let Some(cache) = self.analysis_cache(files) else {
             return Value::Null;
         };
-        let Some(module) = analysis
+        let Some(file_index) = cache
+            .files
+            .iter()
+            .position(|file| same_path(&file.path, &path))
+        else {
+            return Value::Null;
+        };
+        let Some(module) = cache
+            .analysis
             .project
             .modules
             .iter()
@@ -405,7 +462,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(definition) = module.lookup(name) else {
             return Value::Null;
         };
-        let Some(signature) = definition_signature(&analysis, definition) else {
+        let Some(signature) = definition_signature(&cache.analysis, definition) else {
             return Value::Null;
         };
         let (start, end) = (
@@ -418,8 +475,8 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 "value": format!("```heddle\n{signature}\n```"),
             },
             "range": {
-                "start": position(text, start),
-                "end": position(text, end),
+                "start": position(&text, start),
+                "end": position(&text, end),
             },
         })
     }
@@ -429,98 +486,118 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// The identifier at the position is resolved through the file's module, including
     /// resolved imports, and its struct, function or sprite declaration becomes a
     /// `Location` in the declaring file.
-    fn definition(&self, uri: &str, line: u64, character: u64) -> Value {
-        let Some(text) = self.documents.get(uri) else {
+    fn definition(&mut self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
             return Value::Null;
         };
         let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
             return Value::Null;
         };
-        let Some(offset) = byte_offset(text, line, character) else {
+        let Some(offset) = byte_offset(&text, line, character) else {
             return Value::Null;
         };
-        let Some((start, end)) = identifier_span(text, offset as usize) else {
+        let Some((start, end)) = identifier_span(&text, offset as usize) else {
             return Value::Null;
         };
         let Some(name) = text.get(start..end) else {
             return Value::Null;
         };
         let path = uri_to_path(uri);
-        let files = self.workspace_files(&path, text);
-        let analysis = analyze_files(&files);
-        let Some(file_index) = files.iter().position(|file| same_path(&file.path, &path)) else {
-            return Value::Null;
-        };
-        let Some(module) = analysis
-            .project
-            .modules
-            .iter()
-            .find(|module| module.file == file_index)
-        else {
-            return Value::Null;
-        };
-        let Some(definition) = module.lookup(name) else {
-            return Value::Null;
-        };
-        let (declaring_module, span) = match definition {
-            Def::Struct(id) => {
-                let Some(item) = analysis.project.structs.get(id.0 as usize) else {
-                    return Value::Null;
-                };
-                (&item.module, item.span)
-            }
-            Def::Fn(id) => {
-                let Some(item) = analysis.project.fns.get(id.0 as usize) else {
-                    return Value::Null;
-                };
-                (&item.module, item.span)
-            }
-            Def::Sprite(id) => {
-                let Some(item) = analysis.project.sprites.get(id.0 as usize) else {
-                    return Value::Null;
-                };
-                (&item.module, item.span)
-            }
-            _ => return Value::Null,
-        };
-        let Some(declaring_index) = analysis
-            .project
-            .modules
-            .iter()
-            .find(|module| module.path == *declaring_module)
-            .map(|module| module.file)
-        else {
-            return Value::Null;
-        };
-        let Some(declaring_file) = files.get(declaring_index) else {
-            return Value::Null;
+        let files = self.workspace_files(&path, &text);
+        let (declaring_path, declaring_text, span) = {
+            let Some(cache) = self.analysis_cache(files) else {
+                return Value::Null;
+            };
+            let Some(file_index) = cache
+                .files
+                .iter()
+                .position(|file| same_path(&file.path, &path))
+            else {
+                return Value::Null;
+            };
+            let Some(module) = cache
+                .analysis
+                .project
+                .modules
+                .iter()
+                .find(|module| module.file == file_index)
+            else {
+                return Value::Null;
+            };
+            let Some(definition) = module.lookup(name) else {
+                return Value::Null;
+            };
+            let (declaring_module, span) = match definition {
+                Def::Struct(id) => {
+                    let Some(item) = cache.analysis.project.structs.get(id.0 as usize) else {
+                        return Value::Null;
+                    };
+                    (&item.module, item.span)
+                }
+                Def::Fn(id) => {
+                    let Some(item) = cache.analysis.project.fns.get(id.0 as usize) else {
+                        return Value::Null;
+                    };
+                    (&item.module, item.span)
+                }
+                Def::Sprite(id) => {
+                    let Some(item) = cache.analysis.project.sprites.get(id.0 as usize) else {
+                        return Value::Null;
+                    };
+                    (&item.module, item.span)
+                }
+                _ => return Value::Null,
+            };
+            let Some(declaring_index) = cache
+                .analysis
+                .project
+                .modules
+                .iter()
+                .find(|module| module.path == *declaring_module)
+                .map(|module| module.file)
+            else {
+                return Value::Null;
+            };
+            let Some(declaring_file) = cache.files.get(declaring_index) else {
+                return Value::Null;
+            };
+            (
+                declaring_file.path.clone(),
+                declaring_file.text.clone(),
+                span,
+            )
         };
         let declaring_uri = self
             .documents
             .keys()
-            .find(|doc_uri| same_path(&uri_to_path(doc_uri), &declaring_file.path))
+            .find(|doc_uri| same_path(&uri_to_path(doc_uri), &declaring_path))
             .cloned()
-            .unwrap_or_else(|| path_to_uri(&declaring_file.path));
+            .unwrap_or_else(|| path_to_uri(&declaring_path));
         json!({
             "uri": declaring_uri,
             "range": {
-                "start": position(&declaring_file.text, span.start()),
-                "end": position(&declaring_file.text, span.end()),
+                "start": position(&declaring_text, span.start()),
+                "end": position(&declaring_text, span.end()),
             },
         })
     }
 
     /// Builds the `textDocument/formatting` result: one whole-document edit when the
     /// canonical formatter changes the text, otherwise no edits.
-    fn formatting(&self, uri: &str) -> Value {
-        let Some(text) = self.documents.get(uri) else {
+    fn formatting(&mut self, uri: &str) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
             return json!([]);
         };
-        let formatted_text = formatted(text);
-        if formatted_text == *text {
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        if self.analysis_cache(files).is_none() {
             return json!([]);
         }
-        let end = position(text, u32::try_from(text.len()).unwrap_or(u32::MAX));
+        let formatted_text = formatted(&text);
+        if formatted_text == text {
+            return json!([]);
+        }
+        let end = position(&text, u32::try_from(text.len()).unwrap_or(u32::MAX));
         json!([{
             "range": {
                 "start": {"line": 0, "character": 0},
@@ -534,23 +611,25 @@ impl<R: BufRead, W: Write> Server<R, W> {
     ///
     /// The identifier prefix ending at the position filters declared structs, functions
     /// and sprites from the workspace analysis, case-insensitively.
-    fn completions(&self, uri: &str, line: u64, character: u64) -> Value {
-        let Some(text) = self.documents.get(uri) else {
+    fn completions(&mut self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
             return json!([]);
         };
         let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
             return json!([]);
         };
-        let Some(offset) = byte_offset(text, line, character) else {
+        let Some(offset) = byte_offset(&text, line, character) else {
             return json!([]);
         };
-        let prefix = identifier_prefix(text, offset as usize);
+        let prefix = identifier_prefix(&text, offset as usize);
         let path = uri_to_path(uri);
-        let files = self.workspace_files(&path, text);
-        let analysis = analyze_files(&files);
+        let files = self.workspace_files(&path, &text);
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!([]);
+        };
         let mut items = Vec::new();
-        for file_index in 0..files.len() {
-            for symbol in module_symbols(&analysis, file_index) {
+        for file_index in 0..cache.files.len() {
+            for symbol in module_symbols(&cache.analysis, file_index) {
                 if symbol.name.to_lowercase().starts_with(&prefix) {
                     items.push(json!({
                         "label": symbol.name,
@@ -565,22 +644,28 @@ impl<R: BufRead, W: Write> Server<R, W> {
 
     /// Builds the `workspace/symbol` result: every matching struct, function or sprite
     /// declared in the workspace (or in the open documents without a root).
-    fn workspace_symbols(&self, query: &str) -> Value {
+    fn workspace_symbols(&mut self, query: &str) -> Value {
         let files = self.workspace_sources();
         if files.is_empty() {
             return json!([]);
         }
-        let analysis = analyze_files(&files);
+        let open_paths: Vec<(String, PathBuf)> = self
+            .documents
+            .keys()
+            .map(|uri| (uri.clone(), uri_to_path(uri)))
+            .collect();
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!([]);
+        };
         let needle = query.to_lowercase();
         let mut result = Vec::new();
-        for (file_index, file) in files.iter().enumerate() {
-            let uri = self
-                .documents
-                .keys()
-                .find(|doc_uri| same_path(&uri_to_path(doc_uri), &file.path))
-                .cloned()
+        for (file_index, file) in cache.files.iter().enumerate() {
+            let uri = open_paths
+                .iter()
+                .find(|(_, path)| same_path(path, &file.path))
+                .map(|(uri, _)| uri.clone())
                 .unwrap_or_else(|| path_to_uri(&file.path));
-            for symbol in module_symbols(&analysis, file_index) {
+            for symbol in module_symbols(&cache.analysis, file_index) {
                 if symbol.name.to_lowercase().contains(&needle) {
                     result.push(json!({
                         "name": symbol.name,
@@ -1011,25 +1096,31 @@ fn percent_decode(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{position, serve, uri_to_path};
+    use super::{position, serve_counting, uri_to_path};
     use crate::transport::{FrameReader, write_message};
     use serde_json::{Value, json};
     use std::io::{BufReader, Cursor};
 
     fn run_until_exit(messages: &[Value]) -> (i32, Vec<Value>) {
+        let (code, responses, _) = run_until_exit_counting(messages);
+        (code, responses)
+    }
+
+    fn run_until_exit_counting(messages: &[Value]) -> (i32, Vec<Value>, usize) {
         let mut input = Vec::new();
         for message in messages {
             write_message(&mut input, message).expect("write");
         }
         let mut output = Vec::new();
-        let code = serve(BufReader::new(Cursor::new(input)), &mut output).expect("serve");
+        let (code, builds) =
+            serve_counting(BufReader::new(Cursor::new(input)), &mut output).expect("serve");
         let mut stream = Cursor::new(output);
         let mut reader = FrameReader::new(BufReader::new(&mut stream));
         let mut responses = Vec::new();
         while let Some(body) = reader.read_message().expect("read") {
             responses.push(serde_json::from_str::<Value>(&body).expect("json"));
         }
-        (code, responses)
+        (code, responses, builds)
     }
 
     #[test]
@@ -1977,6 +2068,84 @@ mod tests {
             .find(|message| message["id"] == 3)
             .expect("unknown uri response");
         assert_eq!(unknown_uri["result"], json!([]));
+    }
+
+    #[test]
+    fn caches_workspace_analysis_between_requests_and_invalidates_on_edit() {
+        let uri = "file:///tmp/cached.hd";
+        let (code, responses, builds) = run_until_exit_counting(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri,
+                    "text": "module demo\nfn first() {}\n"
+                }}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/documentSymbol",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 1, "character": 4}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/formatting",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": "module demo\nfn second() {}\n"}]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/documentSymbol",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        assert_eq!(
+            builds, 2,
+            "one build for diagnostics before the read requests, one after the edit"
+        );
+        let first = responses
+            .iter()
+            .find(|message| message["id"] == 2)
+            .expect("first symbols response");
+        assert_eq!(first["result"][0]["name"], "first");
+        let hover = responses
+            .iter()
+            .find(|message| message["id"] == 3)
+            .expect("hover response");
+        assert!(
+            hover["result"]["contents"]["value"]
+                .as_str()
+                .is_some_and(|value| value.contains("fn first()")),
+            "{hover}"
+        );
+        let second = responses
+            .iter()
+            .find(|message| message["id"] == 4)
+            .expect("second symbols response");
+        assert_eq!(second["result"][0]["name"], "second");
     }
 
     #[test]

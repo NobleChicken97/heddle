@@ -128,8 +128,8 @@ and every build is byte-for-byte reproducible.
 > `textDocument/publishDiagnostics` on open, change and close; diagnostics run the
 > whole-project `heddle-driver` analysis over the workspace root from `initialize`
 > (`rootUri`/`workspaceFolders`), overlaying unsaved buffers, so module, import and type
-> errors are reported and every affected file's list is updated or cleared (single-file
-> parse diagnostics without a root). `textDocument/documentSymbol` returns the top-level
+> errors are reported and every affected file's list is updated or cleared (open-document
+> analysis without a root). `textDocument/documentSymbol` returns the top-level
 > structs, functions and sprites of an open document from the same workspace analysis, with
 > zero-based UTF-16 ranges, sorted by source position, and `workspace/symbol` filters the
 > workspace's structs, functions and sprites case-insensitively with per-file URIs and
@@ -139,7 +139,9 @@ and every build is byte-for-byte reproducible.
 > one whole-document edit of canonical formatting when it changes the text, and
 > `textDocument/definition` jumps from an identifier to its struct, function or sprite
 > declaration, including imported names, and hover resolves both declarations and
-> references through the same module lookup.
+> references through the same module lookup. The server caches the last workspace inputs
+> (root plus each analysed file's path and text) and their `Analysis`, reusing it when the
+> inputs are identical and invalidating on open, change and close.
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why
