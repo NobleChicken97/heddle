@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   362 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `928f5bb`, working tree clean, CI run
+>   [49737674719](https://github.com/NobleChicken97/heddle/actions/runs/49737674719) green
+>   (gate + build/determinism/real VM); 362 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/semanticTokens/range` classifies tokens
 >   exactly as the full request does and returns the delta-encoded array filtered to
 >   tokens whose span lies inside the requested UTF-16 range; an unknown URI, empty range
