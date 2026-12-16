@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   345 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `5575a14`, working tree clean, CI run
+>   [49719429938](https://github.com/NobleChicken97/heddle/actions/runs/49719429938) green
+>   (gate + build/determinism/real VM); 345 tests. Quick check: `cargo test --workspace`; the
+>   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `heddle-lsp` advertises `completionProvider` and answers
 >   `textDocument/completion` with workspace structs, functions and sprites whose names
 >   start with the identifier prefix before the position (case-insensitive, empty prefix
