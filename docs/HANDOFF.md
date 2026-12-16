@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   376 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `c24c2e8`, working tree clean, CI run
+>   [49785058803](https://github.com/NobleChicken97/heddle/actions/runs/49785058803) green
+>   (gate + build/determinism/real VM); 376 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** keyword completion — `textDocument/completion` appends
 >   matching `heddle_syntax::KEYWORDS` spellings as function-kind items with
 >   `detail: "keyword"` (deduplicated against workspace declarations and builtins). Next
