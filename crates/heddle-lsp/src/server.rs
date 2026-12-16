@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use heddle_driver::{
     Diagnostic, SourceFile, analyze_files, check_text, check_workspace_files_with, collect_sources,
 };
-use heddle_hir::Def;
+use heddle_hir::{Analysis, Def};
 use serde_json::{Value, json};
 
 use crate::transport::{FrameReader, write_message};
@@ -98,6 +98,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     "capabilities": {
                         "textDocumentSync": 1,
                         "documentSymbolProvider": true,
+                        "workspaceSymbolProvider": true,
                     },
                     "serverInfo": {
                         "name": "heddle-lsp",
@@ -146,6 +147,14 @@ impl<R: BufRead, W: Write> Server<R, W> {
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str);
                 let result = uri.map_or_else(|| json!([]), |uri| self.document_symbols(uri));
+                self.send_result(id, result)?;
+            }
+            ("workspace/symbol", Some(id)) => {
+                let query = message
+                    .pointer("/params/query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let result = self.workspace_symbols(query);
                 self.send_result(id, result)?;
             }
             ("textDocument/didClose", None) => {
@@ -276,102 +285,103 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(file_index) = files.iter().position(|file| same_path(&file.path, &path)) else {
             return json!([]);
         };
-        let Some(module) = analysis
-            .project
-            .modules
-            .iter()
-            .find(|module| module.file == file_index)
-        else {
-            return json!([]);
-        };
-        let mut symbols: Vec<(u32, Value)> = Vec::new();
-        for def in module.items.values() {
-            match def {
-                Def::Struct(id) => {
-                    if let Some(struct_def) = analysis.project.structs.get(id.0 as usize) {
-                        symbols.push((
-                            struct_def.span.start(),
-                            document_symbol(
-                                text,
-                                &struct_def.name,
-                                SYMBOL_KIND_STRUCT,
-                                struct_def.span.start(),
-                                struct_def.span.end(),
-                            ),
-                        ));
-                    }
-                }
-                Def::Fn(id) => {
-                    if let Some(fn_def) = analysis.project.fns.get(id.0 as usize) {
-                        symbols.push((
-                            fn_def.span.start(),
-                            document_symbol(
-                                text,
-                                &fn_def.name,
-                                SYMBOL_KIND_FUNCTION,
-                                fn_def.span.start(),
-                                fn_def.span.end(),
-                            ),
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-        for sprite_id in &module.sprites {
-            if let Some(sprite) = analysis.project.sprites.get(sprite_id.0 as usize) {
-                symbols.push((
-                    sprite.span.start(),
-                    document_symbol(
-                        text,
-                        &sprite.name,
-                        SYMBOL_KIND_CLASS,
-                        sprite.span.start(),
-                        sprite.span.end(),
-                    ),
-                ));
-            }
-        }
-        symbols.sort_by_key(|(start, _)| *start);
-        Value::Array(symbols.into_iter().map(|(_, symbol)| symbol).collect())
+        let symbols = module_symbols(&analysis, file_index);
+        Value::Array(
+            symbols
+                .into_iter()
+                .map(|symbol| {
+                    document_symbol(text, symbol.name, symbol.kind, symbol.start, symbol.end)
+                })
+                .collect(),
+        )
     }
 
-    /// Loads the workspace files for analysis, overlaying open documents.
-    ///
-    /// Without a workspace root the open document is analysed alone; any failure to
-    /// read the workspace falls back to the same single-file view.
-    fn workspace_files(&self, path: &std::path::Path, text: &str) -> Vec<SourceFile> {
-        let fallback = || SourceFile {
-            path: path.to_path_buf(),
-            text: text.to_owned(),
-        };
-        let Some(root) = &self.workspace_root else {
-            return vec![fallback()];
-        };
+    /// Builds the `workspace/symbol` result: every matching struct, function or sprite
+    /// declared in the workspace (or in the open documents without a root).
+    fn workspace_symbols(&self, query: &str) -> Value {
+        let files = self.workspace_sources();
+        if files.is_empty() {
+            return json!([]);
+        }
+        let analysis = analyze_files(&files);
+        let needle = query.to_lowercase();
+        let mut result = Vec::new();
+        for (file_index, file) in files.iter().enumerate() {
+            let uri = self
+                .documents
+                .keys()
+                .find(|doc_uri| same_path(&uri_to_path(doc_uri), &file.path))
+                .cloned()
+                .unwrap_or_else(|| path_to_uri(&file.path));
+            for symbol in module_symbols(&analysis, file_index) {
+                if symbol.name.to_lowercase().contains(&needle) {
+                    result.push(json!({
+                        "name": symbol.name,
+                        "kind": symbol.kind,
+                        "location": {
+                            "uri": uri,
+                            "range": {
+                                "start": position(&file.text, symbol.start),
+                                "end": position(&file.text, symbol.end),
+                            },
+                        },
+                    }));
+                }
+            }
+        }
+        Value::Array(result)
+    }
+
+    /// Loads every file the analysis should see: the workspace tree when a root is
+    /// known, otherwise the open documents.
+    fn workspace_sources(&self) -> Vec<SourceFile> {
         let overrides: BTreeMap<PathBuf, String> = self
             .documents
             .iter()
             .map(|(doc_uri, text)| (uri_to_path(doc_uri), text.clone()))
             .collect();
-        let Ok(paths) = collect_sources(root) else {
-            return vec![fallback()];
-        };
-        let mut files = Vec::with_capacity(paths.len());
-        for file_path in paths {
-            let file_text = overrides
-                .iter()
-                .find(|(key, _)| same_path(key, &file_path))
-                .map(|(_, text)| text.clone())
-                .or_else(|| std::fs::read_to_string(&file_path).ok());
-            if let Some(file_text) = file_text {
-                files.push(SourceFile {
-                    path: file_path,
-                    text: file_text,
-                });
+        if let Some(root) = &self.workspace_root {
+            if let Ok(paths) = collect_sources(root) {
+                let mut files = Vec::with_capacity(paths.len());
+                for file_path in paths {
+                    let file_text = overrides
+                        .iter()
+                        .find(|(key, _)| same_path(key, &file_path))
+                        .map(|(_, text)| text.clone())
+                        .or_else(|| std::fs::read_to_string(&file_path).ok());
+                    if let Some(file_text) = file_text {
+                        files.push(SourceFile {
+                            path: file_path,
+                            text: file_text,
+                        });
+                    }
+                }
+                if !files.is_empty() {
+                    return files;
+                }
             }
         }
+        let mut files: Vec<SourceFile> = self
+            .documents
+            .iter()
+            .map(|(doc_uri, text)| SourceFile {
+                path: uri_to_path(doc_uri),
+                text: text.clone(),
+            })
+            .collect();
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        files
+    }
+
+    /// Loads the workspace files for analysis, overlaying open documents; the open
+    /// document is appended when it is outside the workspace tree or there is no root.
+    fn workspace_files(&self, path: &std::path::Path, text: &str) -> Vec<SourceFile> {
+        let mut files = self.workspace_sources();
         if !files.iter().any(|file| same_path(&file.path, path)) {
-            files.push(fallback());
+            files.push(SourceFile {
+                path: path.to_path_buf(),
+                text: text.to_owned(),
+            });
         }
         files
     }
@@ -424,6 +434,64 @@ fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
+}
+
+/// One top-level declaration in a source file.
+struct FileSymbol<'a> {
+    name: &'a str,
+    kind: u32,
+    start: u32,
+    end: u32,
+}
+
+/// Collects the structs, functions and sprites a module declares, in source order.
+fn module_symbols<'a>(analysis: &'a Analysis, file_index: usize) -> Vec<FileSymbol<'a>> {
+    let Some(module) = analysis
+        .project
+        .modules
+        .iter()
+        .find(|module| module.file == file_index)
+    else {
+        return Vec::new();
+    };
+    let mut symbols = Vec::new();
+    for def in module.items.values() {
+        match def {
+            Def::Struct(id) => {
+                if let Some(struct_def) = analysis.project.structs.get(id.0 as usize) {
+                    symbols.push(FileSymbol {
+                        name: &struct_def.name,
+                        kind: SYMBOL_KIND_STRUCT,
+                        start: struct_def.span.start(),
+                        end: struct_def.span.end(),
+                    });
+                }
+            }
+            Def::Fn(id) => {
+                if let Some(fn_def) = analysis.project.fns.get(id.0 as usize) {
+                    symbols.push(FileSymbol {
+                        name: &fn_def.name,
+                        kind: SYMBOL_KIND_FUNCTION,
+                        start: fn_def.span.start(),
+                        end: fn_def.span.end(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for sprite_id in &module.sprites {
+        if let Some(sprite) = analysis.project.sprites.get(sprite_id.0 as usize) {
+            symbols.push(FileSymbol {
+                name: &sprite.name,
+                kind: SYMBOL_KIND_CLASS,
+                start: sprite.span.start(),
+                end: sprite.span.end(),
+            });
+        }
+    }
+    symbols.sort_by_key(|symbol| symbol.start);
+    symbols
 }
 
 /// Builds one LSP `DocumentSymbol`.
@@ -556,6 +624,10 @@ mod tests {
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["documentSymbolProvider"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["workspaceSymbolProvider"],
             true
         );
         assert_eq!(responses[1]["id"], 2);
@@ -874,6 +946,134 @@ mod tests {
             .filter_map(|symbol| symbol["name"].as_str())
             .collect();
         assert_eq!(names, vec!["A", "f"]);
+    }
+
+    #[test]
+    fn workspace_symbols_filter_workspace_declarations() {
+        let dir = std::env::temp_dir().join(format!(
+            "heddle-lsp-workspace-symbols-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("a.hd"),
+            "module alpha\nstruct Vec2 {\n    x: f64\n}\n\nfn helper() {}\n",
+        )
+        .expect("write");
+        std::fs::write(
+            dir.join("b.hd"),
+            "module beta\nsprite Cat {\n    costume \"costume1\"\n    when flag {\n        say(\"hi\")\n    }\n}\n",
+        )
+        .expect("write");
+        let root_uri = path_to_uri(&dir);
+        let a_uri = path_to_uri(&dir.join("a.hd"));
+        let b_uri = path_to_uri(&dir.join("b.hd"));
+
+        let (code, responses) = run_until_exit(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"rootUri": root_uri}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "workspace/symbol",
+                "params": {"query": "HE"}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "workspace/symbol",
+                "params": {"query": "c"}
+            }),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "workspace/symbol", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+
+        let helper = by_id(2);
+        let symbols = helper["result"].as_array().expect("symbol array");
+        assert_eq!(symbols.len(), 1, "{symbols:?}");
+        assert_eq!(symbols[0]["name"], "helper");
+        assert_eq!(symbols[0]["kind"], 12);
+        assert_eq!(symbols[0]["location"]["uri"], a_uri);
+        assert_eq!(
+            symbols[0]["location"]["range"]["start"],
+            json!({"line": 5, "character": 3})
+        );
+        assert_eq!(
+            symbols[0]["location"]["range"]["end"],
+            json!({"line": 5, "character": 9})
+        );
+
+        let matched = by_id(3);
+        let symbols = matched["result"].as_array().expect("symbol array");
+        let names: Vec<&str> = symbols
+            .iter()
+            .filter_map(|symbol| symbol["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["Vec2", "Cat"]);
+        assert_eq!(symbols[0]["kind"], 23);
+        assert_eq!(symbols[0]["location"]["uri"], a_uri);
+        assert_eq!(symbols[1]["kind"], 5);
+        assert_eq!(symbols[1]["location"]["uri"], b_uri);
+
+        let all = by_id(4);
+        let symbols = all["result"].as_array().expect("symbol array");
+        let names: Vec<&str> = symbols
+            .iter()
+            .filter_map(|symbol| symbol["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["Vec2", "helper", "Cat"]);
+    }
+
+    #[test]
+    fn workspace_symbols_without_root_scans_open_documents() {
+        let alpha = "file:///tmp/ws-alpha.hd";
+        let beta = "file:///tmp/ws-beta.hd";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": alpha, "text": "module alpha\nfn alpha_fn() {}\n"}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": beta, "text": "module beta\nfn beta_fn() {}\n"}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "workspace/symbol",
+                "params": {"query": "fn"}
+            }),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = responses
+            .iter()
+            .find(|message| message["id"] == 2)
+            .expect("workspace/symbol response");
+        let symbols = response["result"].as_array().expect("symbol array");
+        let names: Vec<&str> = symbols
+            .iter()
+            .filter_map(|symbol| symbol["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["alpha_fn", "beta_fn"]);
     }
 
     #[test]

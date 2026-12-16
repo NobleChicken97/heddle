@@ -1,15 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-15 — read this first.**
-> - **Safe state:** code state `c39ca6f`, working tree clean, CI run
->   [49717502285](https://github.com/NobleChicken97/heddle/actions/runs/49717502285) green
->   (gate + build/determinism/real VM); 341 tests. Quick check: `cargo test --workspace`; the
->   full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `heddle-lsp` advertises `documentSymbolProvider` and answers
->   `textDocument/documentSymbol` from the workspace analysis with top-level structs,
->   functions and sprites (name spans converted to zero-based UTF-16 ranges, source order),
->   returning an empty list for an unknown URI or a document without symbols. Next slice
->   adds LSP `workspace/symbol`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   343 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `heddle-lsp` advertises `workspaceSymbolProvider` and answers
+>   `workspace/symbol` with workspace structs, functions and sprites filtered by a
+>   case-insensitive substring of the query as `SymbolInformation` (declaring file URI plus
+>   zero-based UTF-16 name range), falling back to open documents without a root. Next
+>   slice adds LSP `textDocument/hover`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 341 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 343 tests: 42 syntax, 34 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 11 driver, 5 pkg,
-  18 lsp (16 unit plus the 2 stdio process tests).
+  20 lsp (18 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +251,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `workspace/symbol`.** `heddle-lsp` advertises `workspaceSymbolProvider: true`
+  and answers `workspace/symbol` with the workspace's top-level structs, functions and
+  sprites whose names contain the request's `query` as a case-insensitive substring (an
+  empty or missing query returns all), each as `SymbolInformation` carrying `name`, `kind`
+  (struct 23, function 12, sprite/stage 5) and a `location` with the declaring file URI
+  and the zero-based UTF-16 name range. The workspace analysis overlays unsaved buffers as
+  diagnostics do and falls back to the open documents without a root; symbol extraction is
+  shared with `documentSymbol`. Server unit tests cover a two-file workspace with a
+  filtered query, an empty query and an open-documents-only workspace (343 tests).
 - **M8: LSP `textDocument/documentSymbol`.** `heddle-lsp` advertises
   `documentSymbolProvider: true` and answers `textDocument/documentSymbol` for an open
   document from the workspace analysis (`heddle-driver::analyze_files` over the workspace
@@ -1060,16 +1067,17 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: add LSP `workspace/symbol`.** Advertise `workspaceSymbolProvider: true` in
-   `initialize` capabilities and answer `workspace/symbol` with the workspace's top-level
-   structs, functions and sprites whose names contain the request's `query` (case-
-   insensitive; an empty query matches all), each as `SymbolInformation` with `name`,
-   `kind` (same numbers as document symbols), and a `location` (`uri` of the declaring
-   file plus the zero-based UTF-16 name range). Analyse the workspace root with unsaved
-   buffer overrides as diagnostics do; without a root scan the open documents. Answer an
-   unknown/missing query with the full list, never `method not found`. Add server unit
-   tests for a workspace with two files and a filtered query; keep the stdio process test
-   green; update "What just landed", README status, PLAN and the test count.
+1. **M8: add LSP `textDocument/hover`.** Advertise `hoverProvider: true` in `initialize`
+   capabilities and answer `textDocument/hover` for an open document: convert the request's
+   zero-based UTF-16 `position` to a byte offset and, when it falls on the name span of a
+   top-level struct, function or sprite declaration, return a `MarkupContent` hover
+   (`kind: "markdown"`) naming the declaration kind and its signature (struct with its
+   fields and types, function with parameters and return type, sprite/stage name) in a
+   fenced code block; otherwise return `null` (also for unknown URIs). Use the same
+   workspace analysis with unsaved-buffer overrides as document symbols. Add server unit
+   tests for hover on a struct, a function and a sprite name, an off-symbol position and
+   an unknown URI; keep the stdio process test green; update "What just landed", README
+   status, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1113,9 +1121,10 @@ it if asynchronous tests become supported.
 - Module-level functions are copied into every sprite.
 - The LSP is minimal: stdio framing, lifecycle, workspace-analysis diagnostics with
   per-file updates and `didClose` clears (single-file parse-only without an initialize
-  root), and `textDocument/documentSymbol` (top-level structs, functions and sprites with
-  their name span as the range); it has no salsa database, completions, hover or
-  workspace symbols yet. Diagnostics
+  root), `textDocument/documentSymbol` (top-level structs, functions and sprites with
+  their name span as the range) and `workspace/symbol` (case-insensitive substring filter
+  over workspace declarations as `SymbolInformation`); it has no salsa database,
+  completions or hover yet. Diagnostics
   latency meets the gate on the generated 5,020-line workspace (~56 ms release median on
   Windows 11), but each change still re-parses and re-analyses every workspace file (no
   incremental query cache yet).
