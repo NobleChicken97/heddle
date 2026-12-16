@@ -148,7 +148,10 @@ and every build is byte-for-byte reproducible.
 > its parameters and the active parameter index when the cursor is inside its argument
 > list, `textDocument/documentHighlight` marks every identifier in the open document
 > that resolves to the same struct, function or sprite declaration, and
-> `textDocument/foldingRange` returns fold ranges for multi-line brace blocks. The server
+> `textDocument/foldingRange` returns fold ranges for multi-line brace blocks, and
+> `textDocument/semanticTokens/full` returns the delta-encoded token array classified
+> against the advertised legend (comments, keywords, strings, numbers, and identifiers
+> resolved to functions, types, classes or variables). The server
 > caches the last workspace inputs
 > (root plus each analysed file's path and text) and their `Analysis`, reusing it when the
 > inputs are identical and invalidating on open, change and close; each file's parsed

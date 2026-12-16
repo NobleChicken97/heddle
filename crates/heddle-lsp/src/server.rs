@@ -23,6 +23,16 @@ const SYMBOL_KIND_FUNCTION: u32 = 12;
 /// LSP `SymbolKind` for a struct declaration.
 const SYMBOL_KIND_STRUCT: u32 = 23;
 
+/// Legend indices for `textDocument/semanticTokens/full`.
+const SEMANTIC_COMMENT: u32 = 0;
+const SEMANTIC_KEYWORD: u32 = 1;
+const SEMANTIC_STRING: u32 = 2;
+const SEMANTIC_NUMBER: u32 = 3;
+const SEMANTIC_FUNCTION: u32 = 4;
+const SEMANTIC_TYPE: u32 = 5;
+const SEMANTIC_CLASS: u32 = 6;
+const SEMANTIC_VARIABLE: u32 = 7;
+
 /// LSP `CompletionItemKind` for a function declaration.
 const COMPLETION_KIND_FUNCTION: u32 = 3;
 /// LSP `CompletionItemKind` for a sprite declaration.
@@ -165,6 +175,22 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "definitionProvider": true,
                         "referencesProvider": true,
                         "renameProvider": { "prepareProvider": true },
+                        "semanticTokensProvider": {
+                            "legend": {
+                                "tokenTypes": [
+                                    "comment",
+                                    "keyword",
+                                    "string",
+                                    "number",
+                                    "function",
+                                    "type",
+                                    "class",
+                                    "variable",
+                                ],
+                                "tokenModifiers": [],
+                            },
+                            "full": true,
+                        },
                     },
                     "serverInfo": {
                         "name": "heddle-lsp",
@@ -324,6 +350,16 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         self.rename(uri, line, character, new_name)
                     }
                     _ => Value::Null,
+                };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/semanticTokens/full", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let result = match uri {
+                    Some(uri) => self.semantic_tokens(uri),
+                    None => json!({"data": []}),
                 };
                 self.send_result(id, result)?;
             }
@@ -902,6 +938,80 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 })
                 .collect(),
         )
+    }
+
+    /// Builds the `textDocument/semanticTokens/full` result for an open document.
+    ///
+    /// Lexing the document with `heddle-syntax` yields every token; whitespace, EOF,
+    /// errors and punctuation are skipped, comments are `comment`, keywords `keyword`,
+    /// strings `string`, numbers `number`, and identifiers resolve through the file
+    /// module to `function`/`type`/`class` for a function/struct/sprite or `variable`
+    /// otherwise. Tokens are encoded as five integers (delta line, delta start character
+    /// in UTF-16, UTF-16 length, legend index, 0 modifiers) in token order. An unknown
+    /// URI yields an empty data array.
+    fn semantic_tokens(&mut self, uri: &str) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return json!({"data": []});
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!({"data": []});
+        };
+        let module = cache
+            .files
+            .iter()
+            .position(|file| same_path(&file.path, &path))
+            .and_then(|file_index| {
+                cache
+                    .analysis
+                    .project
+                    .modules
+                    .iter()
+                    .find(|module| module.file == file_index)
+            });
+        let mut data: Vec<u32> = Vec::new();
+        let mut previous_line = 0u32;
+        let mut previous_character = 0u32;
+        for token in lex(&text).tokens {
+            let token_type = match token.kind {
+                TokenKind::Whitespace | TokenKind::Eof | TokenKind::Error => continue,
+                TokenKind::LineComment | TokenKind::BlockComment => SEMANTIC_COMMENT,
+                TokenKind::Str => SEMANTIC_STRING,
+                TokenKind::Int | TokenKind::Float => SEMANTIC_NUMBER,
+                TokenKind::Ident => {
+                    let name = token.text(&text);
+                    match module.and_then(|module| module.lookup(name)) {
+                        Some(Def::Fn(_)) => SEMANTIC_FUNCTION,
+                        Some(Def::Struct(_)) => SEMANTIC_TYPE,
+                        Some(Def::Sprite(_)) => SEMANTIC_CLASS,
+                        _ => SEMANTIC_VARIABLE,
+                    }
+                }
+                kind if kind.is_keyword() => SEMANTIC_KEYWORD,
+                _ => continue,
+            };
+            let start = usize::try_from(token.span.start()).unwrap_or(text.len());
+            let end = usize::try_from(token.span.end()).unwrap_or(text.len());
+            let Some(token_text) = text.get(start..end) else {
+                continue;
+            };
+            let length: u32 = token_text
+                .chars()
+                .map(|ch| u32::try_from(ch.len_utf16()).unwrap_or(u32::MAX))
+                .sum();
+            let (line, character) = utf16_position(&text, token.span.start());
+            let delta_line = line.saturating_sub(previous_line);
+            let delta_start = if delta_line == 0 {
+                character.saturating_sub(previous_character)
+            } else {
+                character
+            };
+            data.extend([delta_line, delta_start, length, token_type, 0]);
+            previous_line = line;
+            previous_character = character;
+        }
+        json!({"data": data})
     }
 
     /// Builds the `textDocument/foldingRange` result for an open document.
@@ -1603,6 +1713,24 @@ fn line_number(text: &str, offset: u32) -> usize {
     text[..offset].bytes().filter(|byte| *byte == b'\n').count()
 }
 
+/// Returns the zero-based line and UTF-16 `character` of a byte offset.
+fn utf16_position(text: &str, offset: u32) -> (u32, u32) {
+    let mut offset = usize::try_from(offset)
+        .unwrap_or(text.len())
+        .min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text[..offset];
+    let line = before.bytes().filter(|byte| *byte == b'\n').count();
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let character: usize = text[line_start..offset].chars().map(char::len_utf16).sum();
+    (
+        u32::try_from(line).unwrap_or(u32::MAX),
+        u32::try_from(character).unwrap_or(u32::MAX),
+    )
+}
+
 /// Converts a byte offset to a zero-based LSP position (`character` in UTF-16 units).
 fn position(text: &str, offset: u32) -> Value {
     let mut offset = usize::try_from(offset)
@@ -1757,6 +1885,20 @@ mod tests {
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["renameProvider"]["prepareProvider"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"],
+            json!([
+                "comment", "keyword", "string", "number", "function", "type", "class", "variable"
+            ])
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["semanticTokensProvider"]["legend"]["tokenModifiers"],
+            json!([])
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["semanticTokensProvider"]["full"],
             true
         );
         assert_eq!(responses[1]["id"], 2);
@@ -3162,6 +3304,91 @@ mod tests {
         assert!(response(4)["result"].is_null());
         assert!(response(5)["result"].is_null());
         assert!(response(6)["result"].is_null());
+    }
+
+    #[test]
+    fn semantic_tokens_classify_keywords_comments_literals_and_declarations() {
+        let uri = "file:///tmp/semantic.hd";
+        let text = "module demo\n\
+                    // a note\n\
+                    struct Point {\n\
+                    \x20   x: f64\n\
+                    }\n\
+                    fn make(p: Point) -> f64 {\n\
+                    \x20   say(\"hi\")\n\
+                    \x20   42\n\
+                    }\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/semanticTokens/full",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/semanticTokens/full",
+                "params": {"textDocument": {"uri": "file:///tmp/semantic-unknown.hd"}}
+            }),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        let data = response(2)["result"]["data"]
+            .as_array()
+            .expect("data")
+            .iter()
+            .map(|value| value.as_u64().expect("u32"))
+            .collect::<Vec<u64>>();
+        assert_eq!(data.len() % 5, 0);
+        let mut line = 0u64;
+        let mut character = 0u64;
+        let mut decoded = Vec::new();
+        for chunk in data.chunks(5) {
+            let delta_line = chunk[0];
+            let delta_start = chunk[1];
+            if delta_line == 0 {
+                character += delta_start;
+            } else {
+                line += delta_line;
+                character = delta_start;
+            }
+            decoded.push((line, character, chunk[2], chunk[3], chunk[4]));
+        }
+        assert_eq!(
+            decoded,
+            vec![
+                (0, 0, 6, 1, 0),
+                (0, 7, 4, 7, 0),
+                (1, 0, 9, 0, 0),
+                (2, 0, 6, 1, 0),
+                (2, 7, 5, 5, 0),
+                (3, 4, 1, 7, 0),
+                (3, 7, 3, 7, 0),
+                (5, 0, 2, 1, 0),
+                (5, 3, 4, 4, 0),
+                (5, 8, 1, 7, 0),
+                (5, 11, 5, 5, 0),
+                (5, 21, 3, 7, 0),
+                (6, 4, 3, 7, 0),
+                (6, 8, 4, 2, 0),
+                (7, 4, 2, 3, 0),
+            ]
+        );
+        assert_eq!(response(3)["result"], json!({"data": []}));
     }
 
     #[test]

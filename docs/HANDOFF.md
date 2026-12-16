@@ -1,15 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `bdfba73`, working tree clean, CI run
->   [49732669259](https://github.com/NobleChicken97/heddle/actions/runs/49732669259) green
->   (gate + build/determinism/real VM); 358 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/prepareRename` resolves the identifier at the
->   cursor through its file module to a struct, function or sprite declaration and returns
->   its UTF-16 range plus placeholder, or `null` for keywords, unresolved names and
->   unknown URIs; `renameProvider` advertises `prepareProvider: true`. Next slice adds
->   `textDocument/semanticTokens/full`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   359 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/semanticTokens/full` lexes the open document,
+>   skips whitespace, EOF, errors and punctuation, classifies comments, keywords, strings,
+>   numbers and identifiers through module lookup (function/type/class or variable), and
+>   returns the delta-encoded UTF-16 token array against the advertised legend, with
+>   `{"data": []}` for unknown URIs. Next slice adds `textDocument/selectionRange`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 358 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 359 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  33 lsp (31 unit plus the 2 stdio process tests).
+  34 lsp (32 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +251,17 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/semanticTokens/full`.** `heddle-lsp` advertises
+  `semanticTokensProvider` with the legend `comment`, `keyword`, `string`, `number`,
+  `function`, `type`, `class`, `variable` and empty modifiers, with `full: true`, and
+  answers `textDocument/semanticTokens/full` by lexing the open document and encoding
+  each classified token as five integers (delta line, delta start character in UTF-16,
+  UTF-16 length, legend index, 0 modifiers): comments/block comments, keywords, strings,
+  numbers, and identifiers resolved through the file module to function/struct/sprite
+  (`function`/`type`/`class`) or `variable` otherwise; whitespace, EOF, errors and
+  punctuation are skipped, and an unknown URI returns `{"data": []}`. Server unit tests
+  cover a keyword, a comment, a function name, a type, a variable, a string, a number and
+  an unknown URI, plus the advertised legend (359 tests).
 - **M8: LSP `textDocument/prepareRename`.** `heddle-lsp` advertises `renameProvider:
   {prepareProvider: true}` and answers `textDocument/prepareRename` by resolving the
   identifier at the zero-based UTF-16 position through its file module's lookup: a struct,
@@ -1187,19 +1196,18 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/semanticTokens/full`.** Advertise `semanticTokensProvider`
-   with a legend (token types `comment`, `keyword`, `string`, `number`, `function`, `type`,
-   `class`, `variable`; empty modifiers) and `full: true`, and answer
-   `textDocument/semanticTokens/full` for an open document by lexing it with
-   `heddle-syntax`, classifying each non-trivia token (comments as `comment`, keywords as
-   `keyword`, string tokens as `string`, number tokens as `number`, and identifiers as
-   `function`/`type`/`class` when module lookup resolves to a function/struct/sprite or
-   `variable` otherwise), and returning `{"data": [...]}` of five integers per token
-   (delta line, delta start character in UTF-16, UTF-16 length, token type index, 0
-   modifiers) in token order; an unknown URI returns `{"data": []}`. Tests cover a
-   document with a keyword, a comment, a function name, a string and a number plus an
-   unknown URI; keep every existing test green and update "What just landed", README
-   status, PLAN and the test count.
+1. **M8: LSP `textDocument/selectionRange`.** Advertise `selectionRangeProvider: true`
+   and answer `textDocument/selectionRange` for the request's `positions` array (each
+   zero-based UTF-16 position, in request order) by lexing the open document, matching
+   `{`/`}` tokens with a stack into brace-block ranges (including one-line blocks), and
+   for each position returning a `SelectionRange` chain: the innermost range is the
+   identifier token covering the position when there is one, otherwise the innermost
+   brace block containing it, otherwise the whole-document range; each `parent` is the
+   next strictly enclosing brace block and finally the whole-document range; an unknown
+   URI returns `[]`. Tests cover a position inside a nested block on an identifier, a
+   position on a brace or whitespace inside a block, a top-level position and an unknown
+   URI; keep every existing test green and update "What just landed", README status, PLAN
+   and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1255,8 +1263,9 @@ it if asynchronous tests become supported.
   function's signature, parameters and active parameter index when the cursor is inside a
   call's argument list), `textDocument/documentHighlight` (same-file resolved
   occurrences of the symbol at the cursor), `textDocument/foldingRange` (multi-line
-  brace block fold ranges) and `textDocument/prepareRename` (the identifier range and
-  placeholder for a resolved declaration);
+  brace block fold ranges), `textDocument/prepareRename` (the identifier range and
+  placeholder for a resolved declaration) and `textDocument/semanticTokens/full` (the
+  delta-encoded UTF-16 token array against the advertised legend);
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close and rebuilt for a different root), and an
   edit re-parses only changed or new files from the path+text parse cache, but resolution
