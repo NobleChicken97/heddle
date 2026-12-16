@@ -1,14 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `928f5bb`, working tree clean, CI run
->   [49737674719](https://github.com/NobleChicken97/heddle/actions/runs/49737674719) green
->   (gate + build/determinism/real VM); 362 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/semanticTokens/range` classifies tokens
->   exactly as the full request does and returns the delta-encoded array filtered to
->   tokens whose span lies inside the requested UTF-16 range; an unknown URI, empty range
->   or missing range returns `{"data": []}`. Next slice adds `textDocument/moniker`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   363 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/moniker` resolves the identifier at the
+>   cursor through its file module to a struct, function or sprite declaration and returns
+>   a `heddle` moniker naming the declaring module path, kind and name, or `[]` for
+>   keywords, unresolved names and unknown URIs. Next slice adds comment-run folding to
+>   `textDocument/foldingRange`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -74,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 362 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 363 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  37 lsp (35 unit plus the 2 stdio process tests).
+  38 lsp (36 unit plus the 2 stdio process tests).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -252,6 +251,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/moniker`.** `heddle-lsp` advertises `monikerProvider: true` and
+  answers `textDocument/moniker` by resolving the identifier at the zero-based UTF-16
+  position through its file module to a struct, function or sprite declaration, returning
+  `[{"scheme": "heddle", "identifier": "heddle/<declaring module path>/<kind>/<name>",
+  "unique": "document"}]` (kind is `struct`, `function` or `sprite`), or `[]` for unknown
+  URIs, non-identifier positions, keywords, unresolved names and other definitions. Server
+  unit tests cover a same-file declaration, an imported reference, a keyword, an
+  unresolved name and an unknown URI (363 tests).
 - **M8: LSP `textDocument/semanticTokens/range`.** `heddle-lsp` advertises
   `semanticTokensProvider` with `range: true` and answers
   `textDocument/semanticTokens/range` by reusing the full-request lexer and classifier
@@ -1223,16 +1230,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/moniker`.** Advertise `monikerProvider: true` and answer
-   `textDocument/moniker` for a zero-based UTF-16 position by resolving the identifier at
-   the cursor through its file module to a struct, function or sprite declaration and
-   returning a one-element array `[{"scheme": "heddle", "identifier":
-   "heddle/<declaring module path>/<kind>/<name>", "unique": "document"}]` with `kind` one
-   of `struct`, `function` or `sprite`, or `[]` for unknown URIs, non-identifier
-   positions, keywords, unresolved names and non-declaration definitions. Tests cover a
-   same-file declaration, an imported reference (using the declaring module path), a
-   keyword, an unresolved name and an unknown URI; keep every existing test green and
-   update "What just landed", README status, PLAN and the test count.
+1. **M8: LSP comment-run folding in `textDocument/foldingRange`.** Extend
+   `textDocument/foldingRange` to also fold runs of at least two consecutive `LineComment`
+   tokens where every comment is the first non-whitespace token on adjacent lines (no blank
+   line between them): emit a `FoldingRange` from the first comment's line to the last
+   comment's line with `"kind": "comment"`, alongside the existing brace-block ranges
+   sorted by `startLine`. Single comments, comment runs separated by a blank line and
+   comment runs with code on the same line produce no comment range. Tests cover a
+   three-line run, a single comment, a blank-line-separated pair and existing brace
+   folding stays green; update "What just landed", README status, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1293,7 +1299,8 @@ it if asynchronous tests become supported.
   delta-encoded UTF-16 token array against the advertised legend),
   `textDocument/selectionRange` (identifier/brace-block chains up to the document),
   `textDocument/linkedEditingRange` (same-file resolved identifier ranges plus word
-  pattern) and `textDocument/semanticTokens/range` (range-filtered token array);
+  pattern), `textDocument/semanticTokens/range` (range-filtered token array) and
+  `textDocument/moniker` (module-path declaration monikers);
   it has no salsa database yet: requests with identical workspace inputs reuse one cached
   `Analysis` (invalidated on open/change/close and rebuilt for a different root), and an
   edit re-parses only changed or new files from the path+text parse cache, but resolution

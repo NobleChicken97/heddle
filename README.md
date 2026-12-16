@@ -156,7 +156,9 @@ and every build is byte-for-byte reproducible.
 > `textDocument/selectionRange`
 > climbs from the identifier or brace block at a position through enclosing blocks to the
 > whole document, and `textDocument/linkedEditingRange` returns every same-file range that
-> resolves to the declaration under the cursor with an identifier word pattern. The server
+> resolves to the declaration under the cursor with an identifier word pattern, and
+> `textDocument/moniker` returns a `heddle` moniker naming the resolved declaration's
+> module path, kind and name. The server
 > caches the last workspace inputs
 > (root plus each analysed file's path and text) and their `Analysis`, reusing it when the
 > inputs are identical and invalidating on open, change and close; each file's parsed

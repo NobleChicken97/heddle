@@ -171,6 +171,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "signatureHelpProvider": {},
                         "documentHighlightProvider": true,
                         "linkedEditingRangeProvider": true,
+                        "monikerProvider": true,
                         "foldingRangeProvider": true,
                         "selectionRangeProvider": true,
                         "documentFormattingProvider": true,
@@ -435,6 +436,22 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         self.linked_editing_range(uri, line, character)
                     }
                     _ => Value::Null,
+                };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/moniker", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let result = match (uri, line, character) {
+                    (Some(uri), Some(line), Some(character)) => self.moniker(uri, line, character),
+                    _ => json!([]),
                 };
                 self.send_result(id, result)?;
             }
@@ -1107,6 +1124,81 @@ impl<R: BufRead, W: Write> Server<R, W> {
             previous_character = character;
         }
         json!({"data": data})
+    }
+
+    /// Builds the `textDocument/moniker` result for a zero-based UTF-16 position.
+    ///
+    /// The identifier at the position resolves through its file module to a struct,
+    /// function or sprite declaration; the result is a one-element array carrying
+    /// `scheme: "heddle"`, `identifier: "heddle/<declaring module path>/<kind>/<name>"`
+    /// and `unique: "document"`. Unknown URIs, non-identifier positions, keywords,
+    /// unresolved names and other definitions yield `[]`.
+    fn moniker(&mut self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return json!([]);
+        };
+        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
+            return json!([]);
+        };
+        let Some(offset) = byte_offset(&text, line, character) else {
+            return json!([]);
+        };
+        let Some((start, end)) = identifier_span(&text, offset as usize) else {
+            return json!([]);
+        };
+        let Some(name) = text.get(start..end) else {
+            return json!([]);
+        };
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        let Some(cache) = self.analysis_cache(files) else {
+            return json!([]);
+        };
+        let Some(file_index) = cache
+            .files
+            .iter()
+            .position(|file| same_path(&file.path, &path))
+        else {
+            return json!([]);
+        };
+        let Some(module) = cache
+            .analysis
+            .project
+            .modules
+            .iter()
+            .find(|module| module.file == file_index)
+        else {
+            return json!([]);
+        };
+        let Some(target) = module.lookup(name) else {
+            return json!([]);
+        };
+        let (declaring_module, kind, item_name) = match target {
+            Def::Struct(id) => {
+                let Some(item) = cache.analysis.project.structs.get(id.0 as usize) else {
+                    return json!([]);
+                };
+                (&item.module, "struct", item.name.as_str())
+            }
+            Def::Fn(id) => {
+                let Some(item) = cache.analysis.project.fns.get(id.0 as usize) else {
+                    return json!([]);
+                };
+                (&item.module, "function", item.name.as_str())
+            }
+            Def::Sprite(id) => {
+                let Some(item) = cache.analysis.project.sprites.get(id.0 as usize) else {
+                    return json!([]);
+                };
+                (&item.module, "sprite", item.name.as_str())
+            }
+            _ => return json!([]),
+        };
+        json!([{
+            "scheme": "heddle",
+            "identifier": format!("heddle/{}/{kind}/{item_name}", declaring_module.key()),
+            "unique": "document",
+        }])
     }
 
     /// Builds the `textDocument/linkedEditingRange` result for a zero-based UTF-16
@@ -2106,6 +2198,10 @@ mod tests {
         );
         assert_eq!(
             responses[0]["result"]["capabilities"]["linkedEditingRangeProvider"],
+            true
+        );
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["monikerProvider"],
             true
         );
         assert_eq!(
@@ -3714,6 +3810,100 @@ mod tests {
         assert_eq!(response(3)["result"], json!({"data": []}));
         assert_eq!(response(4)["result"], json!({"data": []}));
         assert_eq!(response(5)["result"], json!({"data": []}));
+    }
+
+    #[test]
+    fn moniker_returns_heddle_identifiers_for_resolved_declarations() {
+        let a_uri = "file:///tmp/moniker-a.hd";
+        let b_uri = "file:///tmp/moniker-b.hd";
+        let a_text = "module a\nuse b.{helper}\nfn local() -> f64 { helper() }\nfn other() -> f64 {\n    missing\n}\n";
+        let b_text = "module b\nfn helper() -> f64 {\n    42\n}\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": a_uri, "text": a_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": b_uri, "text": b_text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/moniker",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 2, "character": 4}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/moniker",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 2, "character": 23}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/moniker",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 2, "character": 0}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/moniker",
+                "params": {
+                    "textDocument": {"uri": a_uri},
+                    "position": {"line": 4, "character": 5}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/moniker",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/moniker-unknown.hd"},
+                    "position": {"line": 0, "character": 0}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!([{
+                "scheme": "heddle",
+                "identifier": "heddle/a/function/local",
+                "unique": "document",
+            }])
+        );
+        assert_eq!(
+            response(3)["result"],
+            json!([{
+                "scheme": "heddle",
+                "identifier": "heddle/b/function/helper",
+                "unique": "document",
+            }])
+        );
+        assert_eq!(response(4)["result"], json!([]));
+        assert_eq!(response(5)["result"], json!([]));
+        assert_eq!(response(6)["result"], json!([]));
     }
 
     #[test]
