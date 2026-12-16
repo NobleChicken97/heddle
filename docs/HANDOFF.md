@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   351 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `c7f2b99`, working tree clean, CI run
+>   [49726980785](https://github.com/NobleChicken97/heddle/actions/runs/49726980785) green
+>   (gate + build/determinism/real VM); 351 tests. Quick check: `cargo test --workspace`; the
+>   full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/rename` returns a `WorkspaceEdit` whose
 >   `changes` replace every module-resolved identifier token for the target struct,
 >   function or sprite declaration (including the declaration) with `newName`,
