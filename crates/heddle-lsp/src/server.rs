@@ -971,6 +971,9 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(name) = text.get(start..end) else {
             return Value::Null;
         };
+        if let Some(signature) = local_hover_signature(&text, offset, name) {
+            return hover_response(&text, start, end, &signature);
+        }
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, &text);
         let Some(cache) = self.analysis_cache(files) else {
@@ -998,20 +1001,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(signature) = definition_signature(&cache.analysis, definition) else {
             return Value::Null;
         };
-        let (start, end) = (
-            u32::try_from(start).unwrap_or(u32::MAX),
-            u32::try_from(end).unwrap_or(u32::MAX),
-        );
-        json!({
-            "contents": {
-                "kind": "markdown",
-                "value": format!("```heddle\n{signature}\n```"),
-            },
-            "range": {
-                "start": position(&text, start),
-                "end": position(&text, end),
-            },
-        })
+        hover_response(&text, start, end, &signature)
     }
 
     /// Builds the `workspace/diagnostic` result for the workspace sources.
@@ -3010,11 +3000,28 @@ fn call_context(text: &str, offset: usize) -> Option<(String, usize)> {
     Some((name, commas))
 }
 
-/// Local parameter and `let`/`var` declarations visible before `offset` in the
-/// enclosing function or handler, in source order as `(name, type)`.
-fn local_declarations(text: &str, offset: u32) -> Vec<(String, String)> {
-    let root = parse(text).syntax().clone();
-    let Some(enclosing) = root
+/// Builds one hover response around an identifier range.
+fn hover_response(text: &str, start: usize, end: usize, signature: &str) -> Value {
+    let (start, end) = (
+        u32::try_from(start).unwrap_or(u32::MAX),
+        u32::try_from(end).unwrap_or(u32::MAX),
+    );
+    json!({
+        "contents": {
+            "kind": "markdown",
+            "value": format!("```heddle\n{signature}\n```"),
+        },
+        "range": {
+            "start": position(text, start),
+            "end": position(text, end),
+        },
+    })
+}
+
+/// The enclosing function or handler syntax node containing `offset`.
+fn enclosing_scope(text: &str, offset: u32) -> Option<SyntaxNode> {
+    parse(text)
+        .syntax()
         .descendants()
         .filter(|node| {
             matches!(node.kind(), SyntaxKind::FnDef | SyntaxKind::HandlerDef)
@@ -3022,7 +3029,64 @@ fn local_declarations(text: &str, offset: u32) -> Vec<(String, String)> {
                 && offset <= u32::from(node.text_range().end())
         })
         .max_by_key(|node| node.text_range().start())
-    else {
+}
+
+/// The declared name and type detail of a `Param`, `LetStmt` or `VarDecl` node.
+fn declaration_name_type(node: &SyntaxNode) -> Option<(String, String)> {
+    let name = node
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == SyntaxKind::Ident)
+        .map(|token| token.text().to_owned())?;
+    let detail = node
+        .children()
+        .find(|child| child.kind() == SyntaxKind::TypeRef)
+        .map(|child| child.text().to_string().trim().to_owned())
+        .unwrap_or_else(|| initialiser_type(node));
+    Some((name, detail))
+}
+
+/// The local declaration or parameter signature `hover` shows when `name` resolves
+/// locally before `offset` in the enclosing function or handler.
+fn local_hover_signature(text: &str, offset: u32, name: &str) -> Option<String> {
+    let enclosing = enclosing_scope(text, offset)?;
+    let mut found: Option<(u32, String)> = None;
+    for node in enclosing.descendants() {
+        if u32::from(node.text_range().start()) > offset {
+            continue;
+        }
+        if !matches!(
+            node.kind(),
+            SyntaxKind::Param | SyntaxKind::LetStmt | SyntaxKind::VarDecl
+        ) {
+            continue;
+        }
+        let Some((declared, detail)) = declaration_name_type(&node) else {
+            continue;
+        };
+        if declared != name {
+            continue;
+        }
+        let signature = match node.kind() {
+            SyntaxKind::Param => format!("{declared}: {detail}"),
+            SyntaxKind::LetStmt => format!("let {declared}: {detail}"),
+            _ => format!("var {declared}: {detail}"),
+        };
+        let start = u32::from(node.text_range().start());
+        if found
+            .as_ref()
+            .is_none_or(|(previous, _)| start >= *previous)
+        {
+            found = Some((start, signature));
+        }
+    }
+    found.map(|(_, signature)| signature)
+}
+
+/// Local parameter and `let`/`var` declarations visible before `offset` in the
+/// enclosing function or handler, in source order as `(name, type)`.
+fn local_declarations(text: &str, offset: u32) -> Vec<(String, String)> {
+    let Some(enclosing) = enclosing_scope(text, offset) else {
         return Vec::new();
     };
     let mut locals: Vec<(u32, String, String)> = Vec::new();
@@ -3036,19 +3100,9 @@ fn local_declarations(text: &str, offset: u32) -> Vec<(String, String)> {
         ) {
             continue;
         }
-        let Some(name) = node
-            .descendants_with_tokens()
-            .filter_map(|element| element.into_token())
-            .find(|token| token.kind() == SyntaxKind::Ident)
-            .map(|token| token.text().to_owned())
-        else {
+        let Some((name, detail)) = declaration_name_type(&node) else {
             continue;
         };
-        let detail = node
-            .children()
-            .find(|child| child.kind() == SyntaxKind::TypeRef)
-            .map(|child| child.text().to_string().trim().to_owned())
-            .unwrap_or_else(|| initialiser_type(&node));
         locals.push((u32::from(node.text_range().start()), name, detail));
     }
     locals.sort_by_key(|(start, _, _)| *start);
@@ -4525,6 +4579,60 @@ mod tests {
         assert_eq!(labels(&parameter), vec!["alpha"]);
         assert_eq!(parameter["result"][0]["kind"], 6);
         assert_eq!(parameter["result"][0]["detail"], "f64");
+    }
+
+    #[test]
+    fn hover_shows_local_declaration_signatures() {
+        let uri = "file:///tmp/local_hover.hd";
+        let text = "module demo\n\
+                    fn compute(alpha: f64) -> f64 {\n\
+                        let value: f64 = 1\n\
+                        value + alpha\n\
+                    }\n";
+        let hover = |id: i64, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            hover(2, 1, 12),
+            hover(3, 3, 5),
+            hover(4, 3, 13),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+                .clone()
+        };
+        assert_eq!(
+            by_id(2)["result"]["contents"]["value"],
+            "```heddle\nalpha: f64\n```"
+        );
+        assert_eq!(
+            by_id(3)["result"]["contents"]["value"],
+            "```heddle\nlet value: f64\n```"
+        );
+        assert_eq!(
+            by_id(4)["result"]["contents"]["value"],
+            "```heddle\nalpha: f64\n```"
+        );
     }
 
     #[test]
