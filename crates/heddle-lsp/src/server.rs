@@ -260,6 +260,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "selectionRangeProvider": true,
                         "documentFormattingProvider": true,
                         "definitionProvider": true,
+                        "declarationProvider": true,
                         "referencesProvider": true,
                         "renameProvider": { "prepareProvider": true },
                         "semanticTokensProvider": {
@@ -408,7 +409,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 };
                 self.send_result(id, result)?;
             }
-            ("textDocument/definition", Some(id)) => {
+            ("textDocument/definition" | "textDocument/declaration", Some(id)) => {
                 let uri = message
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str);
@@ -1498,7 +1499,8 @@ impl<R: BufRead, W: Write> Server<R, W> {
         })
     }
 
-    /// Builds the `textDocument/definition` result for a zero-based UTF-16 position.
+    /// Builds the `textDocument/definition` and `textDocument/declaration` result for a
+    /// zero-based UTF-16 position.
     ///
     /// The identifier at the position is resolved through the file's module, including
     /// resolved imports, and its struct, function or sprite declaration becomes a
@@ -5046,6 +5048,79 @@ mod tests {
         assert!(by_id(5)["result"].is_null());
         assert!(by_id(6)["result"].is_null());
         assert!(by_id(7)["result"].is_null());
+    }
+
+    #[test]
+    fn declaration_resolves_local_and_workspace_targets() {
+        let uri = "file:///tmp/declaration.hd";
+        let text = "module demo\n\
+                    fn helper() -> f64 {\n\
+                    \x20   1.0\n\
+                    }\n\
+                    fn compute(alpha: f64) -> f64 {\n\
+                    \x20   let value: f64 = alpha\n\
+                    \x20   helper() + value + alpha\n\
+                    }\n";
+        let declaration = |id: i64, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/declaration",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            declaration(2, 6, 17),
+            declaration(3, 6, 5),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/declaration",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/declaration-unknown.hd"},
+                    "position": {"line": 0, "character": 0}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!({
+                "uri": uri,
+                "range": {
+                    "start": {"line": 5, "character": 8},
+                    "end": {"line": 5, "character": 13},
+                },
+            })
+        );
+        assert_eq!(
+            response(3)["result"],
+            json!({
+                "uri": uri,
+                "range": {
+                    "start": {"line": 1, "character": 3},
+                    "end": {"line": 1, "character": 9},
+                },
+            })
+        );
+        assert!(response(4)["result"].is_null());
     }
 
     #[test]

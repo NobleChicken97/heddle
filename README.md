@@ -147,7 +147,8 @@ and every build is byte-for-byte reproducible.
 > declaration or an enclosing local/parameter, `textDocument/definition` jumps from an
 > identifier to its struct, function or sprite
 > declaration (or to the visible enclosing local/parameter declaration), including
-> imported names, and hover resolves both declarations and
+> imported names, `textDocument/declaration` returns the same location, and hover
+> resolves both declarations and
 > references through the same module lookup. `textDocument/references` lists every
 > workspace identifier token that resolves to the same struct, function or sprite
 > declaration (or every same-name identifier in the enclosing function or handler for a

@@ -1,13 +1,12 @@
 # Session handoff
 
 > **Wrap-up 2026-12-17 — read this first.**
-> - **Safe state:** code state `bfd505e`, working tree clean, CI run
->   [50105570467](https://github.com/NobleChicken97/heddle/actions/runs/50105570467) green
->   (gate + build/determinism/real VM); 385 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** prepareRename for locals — `textDocument/prepareRename`
->   returns the enclosing local/parameter declaration range and name as placeholder when
->   the cursor is on a local or parameter. Next slice handles `textDocument/declaration`.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   386 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `textDocument/declaration` — advertises
+>   `declarationProvider: true` and returns the same `Location` as `textDocument/definition`
+>   for workspace, imported, local and parameter declarations. Next slice handles `for`
+>   loop bindings as locals.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -73,9 +72,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 385 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 386 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  60 lsp (58 unit plus the 2 stdio processes).
+  61 lsp (59 unit plus the 2 stdio processes).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -251,6 +250,12 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/declaration`.** The server advertises
+  `declarationProvider: true` and answers `textDocument/declaration` with the same
+  `Location` `textDocument/definition` returns for a workspace, imported, local or
+  parameter declaration, and `null` for unresolved names, keywords and unknown URIs. A
+  server unit test requests declaration on a local reference and a workspace function
+  reference and asserts both locations plus an unknown-URI `null` (386 tests).
 - **M8: LSP prepareRename resolves locals and parameters.** When the identifier at the
   cursor matches a `let`/`var` local or parameter visible before it in the enclosing
   function or handler, `textDocument/prepareRename` returns the declaration's identifier
@@ -1404,13 +1409,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/declaration`.** Advertise `declarationProvider: true` and
-   answer `textDocument/declaration` with the same `Location` `textDocument/definition`
-   returns for a resolved workspace declaration, local/parameter declaration or imported
-   declaration, and `null` for unresolved names, keywords and unknown URIs. Add a server
-   unit test requesting declaration on a local reference and a workspace function
-   reference and asserting both locations plus an unknown URI `null`; update "What just
-   landed", README, PLAN and the test count.
+1. **M8: LSP locals include `for` loop bindings.** Treat the binding identifier of a
+   `ForExpr` (`for i in ...`) visible before the cursor in the enclosing function or
+   handler as a local across hover, completion, documentHighlight, definition,
+   references, linkedEditingRange and prepareRename, using the binding token's identifier
+   range; its type detail is `f64` when the iterable is a range (`..` token before the
+   loop block) and `unknown` otherwise. Keep workspace declaration resolution unchanged.
+   Add a server unit test hovering and resolving a for-loop binding reference and
+   asserting its signature and declaration range; update "What just landed", README, PLAN
+   and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1463,8 +1470,8 @@ it if asynchronous tests become supported.
   `detail: "keyword"`, plus enclosing locals/parameters as `kind: 6` with type detail;
   after `intrinsic::` only matching intrinsics as `detail: "intrinsic"`; nothing after
   an unknown `::` namespace or inside comments or strings), `textDocument/formatting` (whole-document
-  canonical format edit), `textDocument/definition` (local, enclosing local/parameter
-  and imported declarations),
+  canonical format edit), `textDocument/definition` / `textDocument/declaration` (local,
+  enclosing local/parameter and imported declarations),
   `textDocument/references` (module-resolved identifier locations honoring
   `includeDeclaration`, including locals and parameters in the enclosing function),
   `textDocument/rename` (a `WorkspaceEdit` for those resolved
