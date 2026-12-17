@@ -179,7 +179,9 @@ and every build is byte-for-byte reproducible.
 > `textDocument/selectionRange`
 > climbs from the identifier or brace block at a position through enclosing blocks to the
 > whole document, and `textDocument/linkedEditingRange` returns every same-file range that
-> resolves to the declaration under the cursor with an identifier word pattern, and
+> resolves to the declaration under the cursor, or every same-name identifier in the
+> enclosing function or handler for a visible local or parameter, with an identifier word
+> pattern, and
 > `textDocument/moniker` returns a `heddle` moniker naming the resolved declaration's
 > module path, kind and name, and `textDocument/documentLink` links each `use` module path
 > that resolves in the workspace to that module's file URI. The server

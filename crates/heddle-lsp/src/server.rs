@@ -1967,8 +1967,11 @@ impl<R: BufRead, W: Write> Server<R, W> {
     /// The identifier at the position resolves through its file module to a struct,
     /// function or sprite declaration; the result carries the zero-based UTF-16 range of
     /// every identifier token in the open document whose module lookup resolves to that
-    /// same declaration, plus the identifier `wordPattern`. Unknown URIs, non-identifier
-    /// positions, keywords, unresolved names and other definitions return `null`.
+    /// same declaration, plus the identifier `wordPattern`. When the identifier resolves
+    /// to a `let`/`var` local or parameter visible before it in the enclosing function or
+    /// handler, the ranges cover every same-name identifier in that scope instead.
+    /// Unknown URIs, non-identifier positions, keywords, unresolved names and other
+    /// definitions return `null`.
     fn linked_editing_range(&mut self, uri: &str, line: u64, character: u64) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
             return Value::Null;
@@ -1985,6 +1988,18 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(name) = text.get(start..end) else {
             return Value::Null;
         };
+        if let Some(ranges) = local_identifier_ranges(&text, offset, name) {
+            return json!({
+                "ranges": ranges
+                    .into_iter()
+                    .map(|(start, end)| json!({
+                        "start": position(&text, start),
+                        "end": position(&text, end),
+                    }))
+                    .collect::<Vec<_>>(),
+                "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
+            });
+        }
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, &text);
         let Some(cache) = self.analysis_cache(files) else {
@@ -3055,21 +3070,34 @@ fn declaration_name_type(node: &SyntaxNode) -> Option<(String, String)> {
     Some((name, detail))
 }
 
-/// Every identifier token named `name` inside the enclosing function or handler when
+/// Every same-name identifier range inside the enclosing function or handler when
 /// `name` resolves to a local declaration or parameter before `offset`.
-fn local_highlights(text: &str, offset: u32, name: &str) -> Option<Value> {
+fn local_identifier_ranges(text: &str, offset: u32, name: &str) -> Option<Vec<(u32, u32)>> {
     local_hover_signature(text, offset, name)?;
     let enclosing = enclosing_scope(text, offset)?;
-    let highlights: Vec<Value> = enclosing
+    let ranges = enclosing
         .descendants_with_tokens()
         .filter_map(|element| element.into_token())
         .filter(|token| token.kind() == SyntaxKind::Ident && token.text() == name)
         .map(|token| {
             let range = token.text_range();
+            (u32::from(range.start()), u32::from(range.end()))
+        })
+        .collect();
+    Some(ranges)
+}
+
+/// Every identifier token named `name` inside the enclosing function or handler when
+/// `name` resolves to a local declaration or parameter before `offset`.
+fn local_highlights(text: &str, offset: u32, name: &str) -> Option<Value> {
+    let ranges = local_identifier_ranges(text, offset, name)?;
+    let highlights: Vec<Value> = ranges
+        .into_iter()
+        .map(|(start, end)| {
             json!({
                 "range": {
-                    "start": position(text, u32::from(range.start())),
-                    "end": position(text, u32::from(range.end())),
+                    "start": position(text, start),
+                    "end": position(text, end),
                 },
                 "kind": 1,
             })
@@ -5987,6 +6015,87 @@ mod tests {
         assert_eq!(response(4)["result"], json!([]));
         assert_eq!(response(5)["result"], json!([]));
         assert_eq!(response(6)["result"], json!([]));
+    }
+
+    #[test]
+    fn linked_editing_range_resolves_local_variables() {
+        let uri = "file:///tmp/local_linked.hd";
+        let text = "module demo\n\
+                    fn compute(alpha: f64) -> f64 {\n\
+                    \x20   let value: f64 = alpha\n\
+                    \x20   value + alpha\n\
+                    }\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/linkedEditingRange",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 3, "character": 5}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/linkedEditingRange",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 3, "character": 14}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!({
+                "ranges": [
+                    {
+                        "start": {"line": 2, "character": 8},
+                        "end": {"line": 2, "character": 13},
+                    },
+                    {
+                        "start": {"line": 3, "character": 4},
+                        "end": {"line": 3, "character": 9},
+                    },
+                ],
+                "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
+            })
+        );
+        assert_eq!(
+            response(3)["result"],
+            json!({
+                "ranges": [
+                    {
+                        "start": {"line": 1, "character": 11},
+                        "end": {"line": 1, "character": 16},
+                    },
+                    {
+                        "start": {"line": 2, "character": 21},
+                        "end": {"line": 2, "character": 26},
+                    },
+                    {
+                        "start": {"line": 3, "character": 12},
+                        "end": {"line": 3, "character": 17},
+                    },
+                ],
+                "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
+            })
+        );
     }
 
     #[test]

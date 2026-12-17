@@ -1,13 +1,12 @@
 # Session handoff
 
-> **Wrap-up 2026-12-16 — read this first.**
-> - **Safe state:** code state `af316c5`, working tree clean, CI run
->   [49787923421](https://github.com/NobleChicken97/heddle/actions/runs/49787923421) green
->   (gate + build/determinism/real VM); 381 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** local document highlights — `textDocument/documentHighlight`
->   returns every same-name identifier in the enclosing function/handler when the cursor
->   is on a local or parameter. Next slice handles linkedEditingRange for locals.
+> **Wrap-up 2026-12-17 — read this first.**
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   382 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** linked editing for locals — `textDocument/linkedEditingRange`
+>   returns every same-name identifier range in the enclosing function/handler plus the
+>   identifier word pattern when the cursor is on a local or parameter. Next slice handles
+>   definition for locals.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -21,7 +20,7 @@
 > - **Watch before trusting any diff:** `tools/vm-probe/diff.js` must call `vm.start()`.
 >   Without it the threads never run and comparisons pass vacuously (AGENTS.md §11).
 
-Last updated: 2026-12-16 (Asia/Kolkata).
+Last updated: 2026-12-17 (Asia/Kolkata).
 
 This file is the resume point. It records what is true right now, what was verified how,
 and what to do next. Keep it short enough to read first and specific enough to act on.
@@ -73,9 +72,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 381 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 382 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  56 lsp (54 unit plus the 2 stdio processes).
+  57 lsp (55 unit plus the 2 stdio processes).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -251,6 +250,13 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP linkedEditingRange resolves locals and parameters.** When the identifier at
+  the cursor matches a `let`/`var` local or parameter visible before it in the enclosing
+  function or handler, `textDocument/linkedEditingRange` returns one range per same-name
+  identifier token in that scope plus the identifier `wordPattern`; workspace declaration
+  linked ranges and keyword/unresolved/unknown-URI `null` are unchanged. A server unit test
+  places the cursor on a local reference and a parameter reference and asserts the
+  declaration and reference ranges plus `wordPattern` (382 tests).
 - **M8: LSP documentHighlight resolves locals and parameters.** When the cursor is on a
   `let`/`var` local or parameter visible in the enclosing function or handler,
   `textDocument/documentHighlight` returns every same-name identifier token in that
@@ -1376,13 +1382,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP linkedEditingRange resolves locals and parameters.** When the identifier at
-   the cursor matches a `let`/`var` local or parameter visible in the enclosing function
-   or handler, return one range per same-name identifier token in that function plus the
-   identifier `wordPattern`; keep workspace declaration linked ranges and the
-   keyword/unresolved/unknown-URI `null` unchanged. Add a server test whose cursor is on
-   a local reference and asserts the declaration and reference ranges plus wordPattern;
-   update "What just landed", README, PLAN and the test count.
+1. **M8: LSP definition resolves locals and parameters.** When the identifier at the
+   cursor matches a `let`/`var` local or parameter visible before it in the enclosing
+   function or handler, `textDocument/definition` returns the declaration's identifier
+   range (zero-based UTF-16) as a location in the open document instead of workspace
+   resolution; keep workspace declaration and imported definitions and the
+   unresolved/keyword/unknown-URI `null` unchanged. Add a server test whose cursor is on
+   a local reference and asserts the declaration range; update "What just landed",
+   README, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1448,7 +1455,8 @@ it if asynchronous tests become supported.
   delta-encoded UTF-16 token array against the advertised legend),
   `textDocument/selectionRange` (identifier/brace-block chains up to the document),
   `textDocument/linkedEditingRange` (same-file resolved identifier ranges plus word
-  pattern), `textDocument/semanticTokens/range` (range-filtered token array) and
+  pattern, including locals and parameters in the enclosing function),
+  `textDocument/semanticTokens/range` (range-filtered token array) and
   `textDocument/moniker` (module-path declaration monikers) and
   `textDocument/documentLink` (resolved `use` module paths to workspace module files);
   `textDocument/semanticTokens/full` and `semanticTokens/full/delta` share the
