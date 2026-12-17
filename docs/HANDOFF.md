@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-17 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   387 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `f559050`, working tree clean, CI run
+>   [50107607482](https://github.com/NobleChicken97/heddle/actions/runs/50107607482) green
+>   (gate + build/determinism/real VM); 387 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `for` loop bindings as locals — hover, completion,
 >   documentHighlight, definition, references, linkedEditingRange and prepareRename treat
 >   a `for` binding as a local (range iterables get type detail `f64`). Next slice handles
