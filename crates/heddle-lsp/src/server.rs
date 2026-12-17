@@ -261,6 +261,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
                         "documentFormattingProvider": true,
                         "definitionProvider": true,
                         "declarationProvider": true,
+                        "typeDefinitionProvider": true,
                         "referencesProvider": true,
                         "renameProvider": { "prepareProvider": true },
                         "semanticTokensProvider": {
@@ -422,6 +423,24 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 let result = match (uri, line, character) {
                     (Some(uri), Some(line), Some(character)) => {
                         self.definition(uri, line, character)
+                    }
+                    _ => Value::Null,
+                };
+                self.send_result(id, result)?;
+            }
+            ("textDocument/typeDefinition", Some(id)) => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let line = message
+                    .pointer("/params/position/line")
+                    .and_then(Value::as_u64);
+                let character = message
+                    .pointer("/params/position/character")
+                    .and_then(Value::as_u64);
+                let result = match (uri, line, character) {
+                    (Some(uri), Some(line), Some(character)) => {
+                        self.type_definition(uri, line, character)
                     }
                     _ => Value::Null,
                 };
@@ -1595,6 +1614,97 @@ impl<R: BufRead, W: Write> Server<R, W> {
                 declaring_file.path.clone(),
                 declaring_file.text.clone(),
                 span,
+            )
+        };
+        let declaring_uri = self
+            .documents
+            .keys()
+            .find(|doc_uri| same_path(&uri_to_path(doc_uri), &declaring_path))
+            .cloned()
+            .unwrap_or_else(|| path_to_uri(&declaring_path));
+        json!({
+            "uri": declaring_uri,
+            "range": {
+                "start": position(&declaring_text, span.start()),
+                "end": position(&declaring_text, span.end()),
+            },
+        })
+    }
+
+    /// Builds the `textDocument/typeDefinition` result for a zero-based UTF-16 position.
+    ///
+    /// When the identifier at the position resolves to a `let`/`var` local or parameter
+    /// with a `TypeRef` annotation naming a workspace struct, the struct declaration's
+    /// name becomes a `Location` in the declaring file. Unannotated locals, non-struct
+    /// types, keywords, unresolved names and unknown URIs return `null`.
+    fn type_definition(&mut self, uri: &str, line: u64, character: u64) -> Value {
+        let Some(text) = self.documents.get(uri).cloned() else {
+            return Value::Null;
+        };
+        let (Ok(line), Ok(character)) = (usize::try_from(line), usize::try_from(character)) else {
+            return Value::Null;
+        };
+        let Some(offset) = byte_offset(&text, line, character) else {
+            return Value::Null;
+        };
+        let Some((start, end)) = identifier_span(&text, offset as usize) else {
+            return Value::Null;
+        };
+        let Some(name) = text.get(start..end) else {
+            return Value::Null;
+        };
+        let Some(annotation) = local_type_annotation(&text, offset, name) else {
+            return Value::Null;
+        };
+        let type_name = annotation
+            .rsplit("::")
+            .next()
+            .unwrap_or(annotation.as_str());
+        let path = uri_to_path(uri);
+        let files = self.workspace_files(&path, &text);
+        let (declaring_path, declaring_text, span) = {
+            let Some(cache) = self.analysis_cache(files) else {
+                return Value::Null;
+            };
+            let Some(file_index) = cache
+                .files
+                .iter()
+                .position(|file| same_path(&file.path, &path))
+            else {
+                return Value::Null;
+            };
+            let Some(module) = cache
+                .analysis
+                .project
+                .modules
+                .iter()
+                .find(|module| module.file == file_index)
+            else {
+                return Value::Null;
+            };
+            let Some(Def::Struct(id)) = module.lookup(type_name) else {
+                return Value::Null;
+            };
+            let Some(item) = cache.analysis.project.structs.get(id.0 as usize) else {
+                return Value::Null;
+            };
+            let Some(declaring_index) = cache
+                .analysis
+                .project
+                .modules
+                .iter()
+                .find(|module| module.path == item.module)
+                .map(|module| module.file)
+            else {
+                return Value::Null;
+            };
+            let Some(declaring_file) = cache.files.get(declaring_index) else {
+                return Value::Null;
+            };
+            (
+                declaring_file.path.clone(),
+                declaring_file.text.clone(),
+                item.span,
             )
         };
         let declaring_uri = self
@@ -3172,6 +3282,44 @@ fn local_highlights(text: &str, offset: u32, name: &str) -> Option<Value> {
 /// locally before `offset` in the enclosing function or handler.
 fn local_hover_signature(text: &str, offset: u32, name: &str) -> Option<String> {
     local_declaration(text, offset, name).map(|(signature, _)| signature)
+}
+
+/// The `TypeRef` annotation text of the visible local declaration or parameter named
+/// `name` before `offset` in the enclosing function or handler.
+fn local_type_annotation(text: &str, offset: u32, name: &str) -> Option<String> {
+    let enclosing = enclosing_scope(text, offset)?;
+    let mut found: Option<(u32, String)> = None;
+    for node in enclosing.descendants() {
+        if u32::from(node.text_range().start()) > offset {
+            continue;
+        }
+        if !matches!(
+            node.kind(),
+            SyntaxKind::Param | SyntaxKind::LetStmt | SyntaxKind::VarDecl
+        ) {
+            continue;
+        }
+        let Some((declared, _)) = declaration_name_type(&node) else {
+            continue;
+        };
+        if declared != name {
+            continue;
+        }
+        let Some(type_ref) = node
+            .children()
+            .find(|child| child.kind() == SyntaxKind::TypeRef)
+        else {
+            continue;
+        };
+        let start = u32::from(node.text_range().start());
+        if found
+            .as_ref()
+            .is_none_or(|(previous, _)| start >= *previous)
+        {
+            found = Some((start, type_ref.text().to_string().trim().to_owned()));
+        }
+    }
+    found.map(|(_, annotation)| annotation)
 }
 
 /// The signature and identifier range of the visible local declaration or parameter
@@ -5071,6 +5219,70 @@ mod tests {
         assert!(by_id(5)["result"].is_null());
         assert!(by_id(6)["result"].is_null());
         assert!(by_id(7)["result"].is_null());
+    }
+
+    #[test]
+    fn type_definition_resolves_struct_annotations() {
+        let uri = "file:///tmp/type_definition.hd";
+        let text = "module demo\n\
+                    struct Vec2 {\n\
+                    \x20   x: f64\n\
+                    }\n\
+                    fn move(p: Vec2) -> f64 {\n\
+                    \x20   let limit: f64 = 1.0\n\
+                    \x20   p.x + limit\n\
+                    }\n";
+        let type_definition = |id: i64, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/typeDefinition",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            type_definition(2, 6, 4),
+            type_definition(3, 6, 10),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/typeDefinition",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/type-unknown.hd"},
+                    "position": {"line": 0, "character": 0}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!({
+                "uri": uri,
+                "range": {
+                    "start": {"line": 1, "character": 7},
+                    "end": {"line": 1, "character": 11},
+                },
+            })
+        );
+        assert!(response(3)["result"].is_null());
+        assert!(response(4)["result"].is_null());
     }
 
     #[test]
