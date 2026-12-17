@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-17 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   386 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `3df4074`, working tree clean, CI run
+>   [50106753517](https://github.com/NobleChicken97/heddle/actions/runs/50106753517) green
+>   (gate + build/determinism/real VM); 386 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/declaration` — advertises
 >   `declarationProvider: true` and returns the same `Location` as `textDocument/definition`
 >   for workspace, imported, local and parameter declarations. Next slice handles `for`
