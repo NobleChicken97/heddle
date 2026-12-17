@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-17 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   382 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `9c508b6`, working tree clean, CI run
+>   [50102782870](https://github.com/NobleChicken97/heddle/actions/runs/50102782870) green
+>   (gate + build/determinism/real VM); 382 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** linked editing for locals — `textDocument/linkedEditingRange`
 >   returns every same-name identifier range in the enclosing function/handler plus the
 >   identifier word pattern when the cursor is on a local or parameter. Next slice handles
