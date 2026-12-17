@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-17 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   388 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `0deab5c`, working tree clean, CI run
+>   [50108501720](https://github.com/NobleChicken97/heddle/actions/runs/50108501720) green
+>   (gate + build/determinism/real VM); 388 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** `textDocument/typeDefinition` — resolves a local or
 >   parameter struct annotation to the workspace struct declaration. Next slice handles
 >   typeDefinition on a struct name itself.
