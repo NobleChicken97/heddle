@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-17 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   384 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `dcba738`, working tree clean, CI run
+>   [50104530295](https://github.com/NobleChicken97/heddle/actions/runs/50104530295) green
+>   (gate + build/determinism/real VM); 384 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** local definition and references —
 >   `textDocument/definition` returns the enclosing local/parameter declaration and
 >   `textDocument/references` returns every same-name identifier in the enclosing
