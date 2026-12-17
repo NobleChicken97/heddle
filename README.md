@@ -135,10 +135,11 @@ and every build is byte-for-byte reproducible.
 > zero-based UTF-16 ranges, sorted by source position, and `workspace/symbol` filters the
 > workspace's structs, functions and sprites case-insensitively with per-file URIs and
 > ranges, `textDocument/hover` shows the declaration signature when the cursor is on a
-> struct, function, sprite, function parameter or local `let`/`var` name, `textDocument/completion` filters workspace
+> struct, function, sprite, function parameter, local `let`/`var` name or `for` loop
+> binding, `textDocument/completion` filters workspace
 > declarations and matching language builtins by the identifier prefix at the cursor
-> (builtins deduplicated against declarations), includes enclosing function locals and
-> parameters, appends matching language keywords, offers
+> (builtins deduplicated against declarations), includes enclosing function locals,
+> parameters and `for` loop bindings, appends matching language keywords, offers
 > math intrinsics after `intrinsic::`, returns nothing after an unknown `::` namespace
 > and inside comments or strings,
 > `textDocument/formatting` returns

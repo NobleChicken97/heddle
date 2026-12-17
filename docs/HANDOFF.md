@@ -1,14 +1,12 @@
 # Session handoff
 
 > **Wrap-up 2026-12-17 — read this first.**
-> - **Safe state:** code state `3df4074`, working tree clean, CI run
->   [50106753517](https://github.com/NobleChicken97/heddle/actions/runs/50106753517) green
->   (gate + build/determinism/real VM); 386 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/declaration` — advertises
->   `declarationProvider: true` and returns the same `Location` as `textDocument/definition`
->   for workspace, imported, local and parameter declarations. Next slice handles `for`
->   loop bindings as locals.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   387 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** `for` loop bindings as locals — hover, completion,
+>   documentHighlight, definition, references, linkedEditingRange and prepareRename treat
+>   a `for` binding as a local (range iterables get type detail `f64`). Next slice handles
+>   `textDocument/typeDefinition` for struct annotations.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -74,9 +72,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 386 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 387 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  61 lsp (59 unit plus the 2 stdio processes).
+  62 lsp (60 unit plus the 2 stdio processes).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -252,6 +250,13 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP locals include `for` loop bindings.** The binding identifier of a `ForExpr`
+  visible before the cursor in the enclosing function or handler is treated as a local
+  across hover, completion, documentHighlight, definition, references,
+  linkedEditingRange and prepareRename, using the binding token's identifier range; its
+  type detail is `f64` for range iterables (`..`) and `unknown` otherwise, with hover
+  signature `let name: f64`. A server unit test hovers and resolves a range binding
+  reference and asserts the signature and declaration range (387 tests).
 - **M8: LSP `textDocument/declaration`.** The server advertises
   `declarationProvider: true` and answers `textDocument/declaration` with the same
   `Location` `textDocument/definition` returns for a workspace, imported, local or
@@ -1411,15 +1416,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP locals include `for` loop bindings.** Treat the binding identifier of a
-   `ForExpr` (`for i in ...`) visible before the cursor in the enclosing function or
-   handler as a local across hover, completion, documentHighlight, definition,
-   references, linkedEditingRange and prepareRename, using the binding token's identifier
-   range; its type detail is `f64` when the iterable is a range (`..` token before the
-   loop block) and `unknown` otherwise. Keep workspace declaration resolution unchanged.
-   Add a server unit test hovering and resolving a for-loop binding reference and
-   asserting its signature and declaration range; update "What just landed", README, PLAN
-   and the test count.
+1. **M8: LSP `textDocument/typeDefinition`.** Advertise `typeDefinitionProvider: true`
+   and answer `textDocument/typeDefinition` on a `let`/`var` local or parameter (at its
+   declaration or reference) whose declared `TypeRef` names a workspace struct, returning
+   the struct declaration's `Location` (declaring file URI and zero-based UTF-16 name
+   range) through the module lookup; return `null` for unannotated locals, non-struct
+   types, keywords, unresolved names and unknown URIs. Add a server unit test on a
+   parameter annotated with a struct and on an unannotated local, asserting the struct
+   location and `null`; update "What just landed", README, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1466,10 +1470,11 @@ it if asynchronous tests become supported.
   root), `textDocument/documentSymbol` (top-level structs, functions and sprites with
   their name span as the range), `workspace/symbol` (case-insensitive substring filter
   over workspace declarations as `SymbolInformation`), `textDocument/hover` (markdown
-  signature on declarations and references, including local `let`/`var` and parameter signatures), `textDocument/completion` (identifier-prefix
+  signature on declarations and references, including local `let`/`var`, parameter and
+  `for` loop binding signatures), `textDocument/completion` (identifier-prefix
   filtered declarations with signature detail, then matching builtins as `detail:
   "builtin"` deduplicated against workspace declarations, then matching keywords as
-  `detail: "keyword"`, plus enclosing locals/parameters as `kind: 6` with type detail;
+  `detail: "keyword"`, plus enclosing locals/parameters/loop bindings as `kind: 6` with type detail;
   after `intrinsic::` only matching intrinsics as `detail: "intrinsic"`; nothing after
   an unknown `::` namespace or inside comments or strings), `textDocument/formatting` (whole-document
   canonical format edit), `textDocument/definition` / `textDocument/declaration` (local,

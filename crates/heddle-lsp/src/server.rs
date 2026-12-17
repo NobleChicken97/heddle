@@ -3094,19 +3094,42 @@ fn enclosing_scope(text: &str, offset: u32) -> Option<SyntaxNode> {
         .max_by_key(|node| node.text_range().start())
 }
 
-/// The declared name and type detail of a `Param`, `LetStmt` or `VarDecl` node.
+/// The declared name and type detail of a `Param`, `LetStmt`, `VarDecl` or `ForExpr`
+/// node.
 fn declaration_name_type(node: &SyntaxNode) -> Option<(String, String)> {
     let name = node
         .descendants_with_tokens()
         .filter_map(|element| element.into_token())
         .find(|token| token.kind() == SyntaxKind::Ident)
         .map(|token| token.text().to_owned())?;
-    let detail = node
-        .children()
-        .find(|child| child.kind() == SyntaxKind::TypeRef)
-        .map(|child| child.text().to_string().trim().to_owned())
-        .unwrap_or_else(|| initialiser_type(node));
+    let detail = if node.kind() == SyntaxKind::ForExpr {
+        for_binding_detail(node)
+    } else {
+        node.children()
+            .find(|child| child.kind() == SyntaxKind::TypeRef)
+            .map(|child| child.text().to_string().trim().to_owned())
+            .unwrap_or_else(|| initialiser_type(node))
+    };
     Some((name, detail))
+}
+
+/// The type detail of a `for` loop binding: `f64` for a range iterable, `unknown`
+/// otherwise.
+fn for_binding_detail(node: &SyntaxNode) -> String {
+    let iterable = node
+        .children()
+        .find(|child| child.kind() != SyntaxKind::Block);
+    let is_range = iterable.is_some_and(|iterable| {
+        iterable
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .any(|token| token.kind() == SyntaxKind::DotDot)
+    });
+    if is_range {
+        "f64".into()
+    } else {
+        "unknown".into()
+    }
 }
 
 /// Every same-name identifier range inside the enclosing function or handler when
@@ -3162,7 +3185,7 @@ fn local_declaration(text: &str, offset: u32, name: &str) -> Option<(String, (u3
         }
         if !matches!(
             node.kind(),
-            SyntaxKind::Param | SyntaxKind::LetStmt | SyntaxKind::VarDecl
+            SyntaxKind::Param | SyntaxKind::LetStmt | SyntaxKind::VarDecl | SyntaxKind::ForExpr
         ) {
             continue;
         }
@@ -3174,7 +3197,7 @@ fn local_declaration(text: &str, offset: u32, name: &str) -> Option<(String, (u3
         }
         let signature = match node.kind() {
             SyntaxKind::Param => format!("{declared}: {detail}"),
-            SyntaxKind::LetStmt => format!("let {declared}: {detail}"),
+            SyntaxKind::LetStmt | SyntaxKind::ForExpr => format!("let {declared}: {detail}"),
             _ => format!("var {declared}: {detail}"),
         };
         let Some(range) = node
@@ -3212,7 +3235,7 @@ fn local_declarations(text: &str, offset: u32) -> Vec<(String, String)> {
         }
         if !matches!(
             node.kind(),
-            SyntaxKind::Param | SyntaxKind::LetStmt | SyntaxKind::VarDecl
+            SyntaxKind::Param | SyntaxKind::LetStmt | SyntaxKind::VarDecl | SyntaxKind::ForExpr
         ) {
             continue;
         }
@@ -5048,6 +5071,68 @@ mod tests {
         assert!(by_id(5)["result"].is_null());
         assert!(by_id(6)["result"].is_null());
         assert!(by_id(7)["result"].is_null());
+    }
+
+    #[test]
+    fn locals_include_for_loop_bindings() {
+        let uri = "file:///tmp/for_local.hd";
+        let text = "module demo\n\
+                    fn total(xs: f64) -> f64 {\n\
+                    \x20   let sum: f64 = 0.0\n\
+                    \x20   for i in 0..xs {\n\
+                    \x20       sum = sum + i\n\
+                    \x20   }\n\
+                    \x20   sum\n\
+                    }\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 4, "character": 20}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 4, "character": 20}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"]["contents"]["value"],
+            "```heddle\nlet i: f64\n```"
+        );
+        assert_eq!(
+            response(3)["result"],
+            json!({
+                "uri": uri,
+                "range": {
+                    "start": {"line": 3, "character": 8},
+                    "end": {"line": 3, "character": 9},
+                },
+            })
+        );
     }
 
     #[test]
