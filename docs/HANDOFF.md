@@ -1,8 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-17 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
->   385 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `bfd505e`, working tree clean, CI run
+>   [50105570467](https://github.com/NobleChicken97/heddle/actions/runs/50105570467) green
+>   (gate + build/determinism/real VM); 385 tests. Quick check: `cargo test --workspace`;
+>   the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** prepareRename for locals — `textDocument/prepareRename`
 >   returns the enclosing local/parameter declaration range and name as placeholder when
 >   the cursor is on a local or parameter. Next slice handles `textDocument/declaration`.
