@@ -154,7 +154,8 @@ and every build is byte-for-byte reproducible.
 > visible local or parameter), honoring `context.includeDeclaration`, and `textDocument/rename` returns
 > a `WorkspaceEdit` replacing resolved references and the declaration with a valid
 > identifier, `textDocument/prepareRename` reports the identifier range and placeholder
-> for a resolved declaration at the cursor, `textDocument/signatureHelp` returns a called function's signature,
+> for a resolved declaration or an enclosing local/parameter declaration at the cursor,
+> `textDocument/signatureHelp` returns a called function's signature,
 > its parameters and the active parameter index when the cursor is inside its argument
 > list, `textDocument/documentHighlight` marks every identifier in the open document
 > that resolves to the same struct, function or sprite declaration, and

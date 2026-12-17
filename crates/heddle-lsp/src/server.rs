@@ -2312,8 +2312,9 @@ impl<R: BufRead, W: Write> Server<R, W> {
     ///
     /// The identifier at the position resolves through its file module to a struct,
     /// function or sprite declaration; that identifier becomes `range` plus `placeholder`.
-    /// Unknown URIs, non-identifier positions, keywords, unresolved names and other
-    /// definitions return `null`.
+    /// A visible `let`/`var` local or parameter at the position uses its declaration's
+    /// identifier range and name instead. Unknown URIs, non-identifier positions,
+    /// keywords, unresolved names and other definitions return `null`.
     fn prepare_rename(&mut self, uri: &str, line: u64, character: u64) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
             return Value::Null;
@@ -2330,6 +2331,15 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(name) = text.get(start..end) else {
             return Value::Null;
         };
+        if let Some((_, (local_start, local_end))) = local_declaration(&text, offset, name) {
+            return json!({
+                "range": {
+                    "start": position(&text, local_start),
+                    "end": position(&text, local_end),
+                },
+                "placeholder": name,
+            });
+        }
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, &text);
         let Some(cache) = self.analysis_cache(files) else {
@@ -5722,6 +5732,71 @@ mod tests {
         assert!(response(4).is_null(), "invalid identifier should be null");
         assert!(response(5).is_null(), "keyword should be null");
         assert!(response(6).is_null(), "unresolved name should be null");
+    }
+
+    #[test]
+    fn prepare_rename_resolves_local_variables_and_parameters() {
+        let uri = "file:///tmp/local_prepare.hd";
+        let text = "module demo\n\
+                    fn compute(alpha: f64) -> f64 {\n\
+                    \x20   let value: f64 = alpha\n\
+                    \x20   value + alpha\n\
+                    }\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 3, "character": 5}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 3, "character": 14}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!({
+                "range": {
+                    "start": {"line": 2, "character": 8},
+                    "end": {"line": 2, "character": 13},
+                },
+                "placeholder": "value",
+            })
+        );
+        assert_eq!(
+            response(3)["result"],
+            json!({
+                "range": {
+                    "start": {"line": 1, "character": 11},
+                    "end": {"line": 1, "character": 16},
+                },
+                "placeholder": "alpha",
+            })
+        );
     }
 
     #[test]

@@ -1,15 +1,11 @@
 # Session handoff
 
 > **Wrap-up 2026-12-17 — read this first.**
-> - **Safe state:** code state `dcba738`, working tree clean, CI run
->   [50104530295](https://github.com/NobleChicken97/heddle/actions/runs/50104530295) green
->   (gate + build/determinism/real VM); 384 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** local definition and references —
->   `textDocument/definition` returns the enclosing local/parameter declaration and
->   `textDocument/references` returns every same-name identifier in the enclosing
->   function/handler when the cursor is on a local or parameter, honoring
->   `includeDeclaration`. Next slice handles prepareRename for locals.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   385 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** prepareRename for locals — `textDocument/prepareRename`
+>   returns the enclosing local/parameter declaration range and name as placeholder when
+>   the cursor is on a local or parameter. Next slice handles `textDocument/declaration`.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -75,9 +71,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 384 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 385 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  59 lsp (57 unit plus the 2 stdio processes).
+  60 lsp (58 unit plus the 2 stdio processes).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -253,6 +249,13 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP prepareRename resolves locals and parameters.** When the identifier at the
+  cursor matches a `let`/`var` local or parameter visible before it in the enclosing
+  function or handler, `textDocument/prepareRename` returns the declaration's identifier
+  range and the name as `placeholder`; workspace declaration prepareRename and the
+  keyword/unresolved/unknown-URI `null` are unchanged. A server unit test prepares a
+  rename from a local reference and a parameter reference and asserts both ranges and
+  placeholders (385 tests).
 - **M8: LSP definition resolves locals and parameters.** When the identifier at the
   cursor matches a `let`/`var` local or parameter visible before it in the enclosing
   function or handler, `textDocument/definition` returns the declaration's identifier
@@ -1399,13 +1402,13 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP prepareRename resolves locals and parameters.** When the identifier at the
-   cursor matches a `let`/`var` local or parameter visible before it in the enclosing
-   function or handler, `textDocument/prepareRename` returns the declaration's identifier
-   range (zero-based UTF-16) and the name as `placeholder`; keep workspace declaration
-   prepareRename and the keyword/unresolved/unknown-URI `null` unchanged. Add a server
-   test whose cursor is on a local reference and asserts the declaration range and
-   placeholder; update "What just landed", README, PLAN and the test count.
+1. **M8: LSP `textDocument/declaration`.** Advertise `declarationProvider: true` and
+   answer `textDocument/declaration` with the same `Location` `textDocument/definition`
+   returns for a resolved workspace declaration, local/parameter declaration or imported
+   declaration, and `null` for unresolved names, keywords and unknown URIs. Add a server
+   unit test requesting declaration on a local reference and a workspace function
+   reference and asserting both locations plus an unknown URI `null`; update "What just
+   landed", README, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1469,7 +1472,8 @@ it if asynchronous tests become supported.
   occurrences of the symbol at the cursor, including locals and parameters in the
   enclosing function), `textDocument/foldingRange` (multi-line
   brace block and comment-run fold ranges), `textDocument/prepareRename` (the identifier range and
-  placeholder for a resolved declaration), `textDocument/semanticTokens/full` (the
+  placeholder for a resolved declaration or enclosing local/parameter),
+  `textDocument/semanticTokens/full` (the
   delta-encoded UTF-16 token array against the advertised legend),
   `textDocument/selectionRange` (identifier/brace-block chains up to the document),
   `textDocument/linkedEditingRange` (same-file resolved identifier ranges plus word
