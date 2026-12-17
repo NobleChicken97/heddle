@@ -1,14 +1,13 @@
 # Session handoff
 
 > **Wrap-up 2026-12-17 — read this first.**
-> - **Safe state:** code state `9c508b6`, working tree clean, CI run
->   [50102782870](https://github.com/NobleChicken97/heddle/actions/runs/50102782870) green
->   (gate + build/determinism/real VM); 382 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** linked editing for locals — `textDocument/linkedEditingRange`
->   returns every same-name identifier range in the enclosing function/handler plus the
->   identifier word pattern when the cursor is on a local or parameter. Next slice handles
->   definition for locals.
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   384 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** local definition and references —
+>   `textDocument/definition` returns the enclosing local/parameter declaration and
+>   `textDocument/references` returns every same-name identifier in the enclosing
+>   function/handler when the cursor is on a local or parameter, honoring
+>   `includeDeclaration`. Next slice handles prepareRename for locals.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -74,9 +73,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 382 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 384 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  57 lsp (55 unit plus the 2 stdio processes).
+  59 lsp (57 unit plus the 2 stdio processes).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -252,6 +251,20 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP definition resolves locals and parameters.** When the identifier at the
+  cursor matches a `let`/`var` local or parameter visible before it in the enclosing
+  function or handler, `textDocument/definition` returns the declaration's identifier
+  range as a location in the open document; workspace declaration and imported
+  definitions and the unresolved/keyword/unknown-URI `null` are unchanged. A server unit
+  test jumps from a local reference and a parameter reference to their declarations and
+  keeps a local declaration itself unresolved (384 tests).
+- **M8: LSP references resolves locals and parameters.** When the identifier at the
+  cursor matches a `let`/`var` local or parameter visible before it in the enclosing
+  function or handler, `textDocument/references` returns every same-name identifier in
+  that scope as a location in the open document, omitting the declaration when
+  `context.includeDeclaration` is false; workspace and imported references and the
+  unknown-URI `[]` are unchanged. A server unit test references a local with
+  `includeDeclaration` on and off and a parameter, asserting exact ranges (384 tests).
 - **M8: LSP linkedEditingRange resolves locals and parameters.** When the identifier at
   the cursor matches a `let`/`var` local or parameter visible before it in the enclosing
   function or handler, `textDocument/linkedEditingRange` returns one range per same-name
@@ -1384,14 +1397,13 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP definition resolves locals and parameters.** When the identifier at the
+1. **M8: LSP prepareRename resolves locals and parameters.** When the identifier at the
    cursor matches a `let`/`var` local or parameter visible before it in the enclosing
-   function or handler, `textDocument/definition` returns the declaration's identifier
-   range (zero-based UTF-16) as a location in the open document instead of workspace
-   resolution; keep workspace declaration and imported definitions and the
-   unresolved/keyword/unknown-URI `null` unchanged. Add a server test whose cursor is on
-   a local reference and asserts the declaration range; update "What just landed",
-   README, PLAN and the test count.
+   function or handler, `textDocument/prepareRename` returns the declaration's identifier
+   range (zero-based UTF-16) and the name as `placeholder`; keep workspace declaration
+   prepareRename and the keyword/unresolved/unknown-URI `null` unchanged. Add a server
+   test whose cursor is on a local reference and asserts the declaration range and
+   placeholder; update "What just landed", README, PLAN and the test count.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1444,9 +1456,11 @@ it if asynchronous tests become supported.
   `detail: "keyword"`, plus enclosing locals/parameters as `kind: 6` with type detail;
   after `intrinsic::` only matching intrinsics as `detail: "intrinsic"`; nothing after
   an unknown `::` namespace or inside comments or strings), `textDocument/formatting` (whole-document
-  canonical format edit), `textDocument/definition` (local and imported declarations),
+  canonical format edit), `textDocument/definition` (local, enclosing local/parameter
+  and imported declarations),
   `textDocument/references` (module-resolved identifier locations honoring
-  `includeDeclaration`), `textDocument/rename` (a `WorkspaceEdit` for those resolved
+  `includeDeclaration`, including locals and parameters in the enclosing function),
+  `textDocument/rename` (a `WorkspaceEdit` for those resolved
   occurrences with a validated identifier), `textDocument/signatureHelp` (the called
   function's signature, parameters and active parameter index when the cursor is inside a
   call's argument list), `textDocument/documentHighlight` (same-file resolved

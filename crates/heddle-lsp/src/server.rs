@@ -1502,7 +1502,9 @@ impl<R: BufRead, W: Write> Server<R, W> {
     ///
     /// The identifier at the position is resolved through the file's module, including
     /// resolved imports, and its struct, function or sprite declaration becomes a
-    /// `Location` in the declaring file.
+    /// `Location` in the declaring file. When the identifier matches a `let`/`var` local
+    /// or parameter visible before it in the enclosing function or handler, the location
+    /// is that declaration's identifier range in the open document.
     fn definition(&mut self, uri: &str, line: u64, character: u64) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
             return Value::Null;
@@ -1519,6 +1521,15 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(name) = text.get(start..end) else {
             return Value::Null;
         };
+        if let Some((_, (start, end))) = local_declaration(&text, offset, name) {
+            return json!({
+                "uri": uri,
+                "range": {
+                    "start": position(&text, start),
+                    "end": position(&text, end),
+                },
+            });
+        }
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, &text);
         let (declaring_path, declaring_text, span) = {
@@ -1601,7 +1612,10 @@ impl<R: BufRead, W: Write> Server<R, W> {
 
     /// Resolves the identifier at `uri`/`line`/`character` and collects every workspace
     /// identifier token that module lookup maps to the same struct, function or sprite
-    /// declaration as `(uri, start, end)` LSP positions.
+    /// declaration as `(uri, start, end)` LSP positions. When the identifier resolves to a
+    /// visible `let`/`var` local or parameter, every same-name identifier in the enclosing
+    /// function or handler becomes a location in the open document, omitting the
+    /// declaration when `include_declaration` is false.
     fn reference_locations(
         &mut self,
         uri: &str,
@@ -1615,6 +1629,18 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let offset = byte_offset(&text, line, character)?;
         let (start, end) = identifier_span(&text, offset as usize)?;
         let name = text.get(start..end)?;
+        if let Some((_, declaration)) = local_declaration(&text, offset, name) {
+            let ranges = local_identifier_ranges(&text, offset, name)?;
+            return Some(
+                ranges
+                    .into_iter()
+                    .filter(|range| include_declaration || *range != declaration)
+                    .map(|(start, end)| {
+                        (uri.to_owned(), position(&text, start), position(&text, end))
+                    })
+                    .collect(),
+            );
+        }
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, &text);
         let open_paths: Vec<(String, PathBuf)> = self
@@ -1700,8 +1726,9 @@ impl<R: BufRead, W: Write> Server<R, W> {
     ///
     /// Every identifier token in the workspace whose module lookup resolves to the same
     /// struct, function or sprite declaration becomes a `Location` with the open-buffer
-    /// URI when the file is open. The declaration itself is included only when
-    /// `include_declaration` is true.
+    /// URI when the file is open. A visible local or parameter returns every same-name
+    /// identifier in its enclosing function or handler. The declaration itself is included
+    /// only when `include_declaration` is true.
     fn references(
         &mut self,
         uri: &str,
@@ -3109,8 +3136,14 @@ fn local_highlights(text: &str, offset: u32, name: &str) -> Option<Value> {
 /// The local declaration or parameter signature `hover` shows when `name` resolves
 /// locally before `offset` in the enclosing function or handler.
 fn local_hover_signature(text: &str, offset: u32, name: &str) -> Option<String> {
+    local_declaration(text, offset, name).map(|(signature, _)| signature)
+}
+
+/// The signature and identifier range of the visible local declaration or parameter
+/// named `name` before `offset` in the enclosing function or handler.
+fn local_declaration(text: &str, offset: u32, name: &str) -> Option<(String, (u32, u32))> {
     let enclosing = enclosing_scope(text, offset)?;
-    let mut found: Option<(u32, String)> = None;
+    let mut found: Option<(u32, String, (u32, u32))> = None;
     for node in enclosing.descendants() {
         if u32::from(node.text_range().start()) > offset {
             continue;
@@ -3132,15 +3165,26 @@ fn local_hover_signature(text: &str, offset: u32, name: &str) -> Option<String> 
             SyntaxKind::LetStmt => format!("let {declared}: {detail}"),
             _ => format!("var {declared}: {detail}"),
         };
+        let Some(range) = node
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .find(|token| token.kind() == SyntaxKind::Ident)
+            .map(|token| {
+                let range = token.text_range();
+                (u32::from(range.start()), u32::from(range.end()))
+            })
+        else {
+            continue;
+        };
         let start = u32::from(node.text_range().start());
         if found
             .as_ref()
-            .is_none_or(|(previous, _)| start >= *previous)
+            .is_none_or(|(previous, _, _)| start >= *previous)
         {
-            found = Some((start, signature));
+            found = Some((start, signature, range));
         }
     }
-    found.map(|(_, signature)| signature)
+    found.map(|(_, signature, range)| (signature, range))
 }
 
 /// Local parameter and `let`/`var` declarations visible before `offset` in the
@@ -4995,6 +5039,81 @@ mod tests {
     }
 
     #[test]
+    fn definition_resolves_local_variables() {
+        let uri = "file:///tmp/local_definition.hd";
+        let text = "module demo\n\
+                    fn compute(alpha: f64) -> f64 {\n\
+                    \x20   let value: f64 = alpha\n\
+                    \x20   value + alpha\n\
+                    }\n";
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 3, "character": 5}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 3, "character": 15}
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 2, "character": 5}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        assert_eq!(
+            response(2)["result"],
+            json!({
+                "uri": uri,
+                "range": {
+                    "start": {"line": 2, "character": 8},
+                    "end": {"line": 2, "character": 13},
+                },
+            })
+        );
+        assert_eq!(
+            response(3)["result"],
+            json!({
+                "uri": uri,
+                "range": {
+                    "start": {"line": 1, "character": 11},
+                    "end": {"line": 1, "character": 16},
+                },
+            })
+        );
+        assert!(response(4)["result"].is_null());
+    }
+
+    #[test]
     fn hover_resolves_local_and_imported_references() {
         let dir =
             std::env::temp_dir().join(format!("heddle-lsp-hover-refs-{}", std::process::id()));
@@ -5260,6 +5379,105 @@ mod tests {
                 .as_str()
                 .is_some_and(|value| value.contains("fn second() -> f64")),
             "{hover}"
+        );
+    }
+
+    #[test]
+    fn references_resolve_local_variables_and_parameters() {
+        let uri = "file:///tmp/local_refs.hd";
+        let text = "module demo\n\
+                    fn compute(alpha: f64) -> f64 {\n\
+                    \x20   let value: f64 = alpha\n\
+                    \x20   value + alpha\n\
+                    }\n";
+        let references = |id: i64, line: u64, character: u64, include_declaration: bool| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/references",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character},
+                    "context": {"includeDeclaration": include_declaration}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            references(2, 3, 5, true),
+            references(3, 3, 5, false),
+            references(4, 3, 14, true),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let result = |id: i64| -> Vec<Value> {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .and_then(|message| message["result"].as_array())
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            result(2),
+            vec![
+                json!({
+                    "uri": uri,
+                    "range": {
+                        "start": {"line": 2, "character": 8},
+                        "end": {"line": 2, "character": 13},
+                    },
+                }),
+                json!({
+                    "uri": uri,
+                    "range": {
+                        "start": {"line": 3, "character": 4},
+                        "end": {"line": 3, "character": 9},
+                    },
+                }),
+            ]
+        );
+        assert_eq!(
+            result(3),
+            vec![json!({
+                "uri": uri,
+                "range": {
+                    "start": {"line": 3, "character": 4},
+                    "end": {"line": 3, "character": 9},
+                },
+            })]
+        );
+        assert_eq!(
+            result(4),
+            vec![
+                json!({
+                    "uri": uri,
+                    "range": {
+                        "start": {"line": 1, "character": 11},
+                        "end": {"line": 1, "character": 16},
+                    },
+                }),
+                json!({
+                    "uri": uri,
+                    "range": {
+                        "start": {"line": 2, "character": 21},
+                        "end": {"line": 2, "character": 26},
+                    },
+                }),
+                json!({
+                    "uri": uri,
+                    "range": {
+                        "start": {"line": 3, "character": 12},
+                        "end": {"line": 3, "character": 17},
+                    },
+                }),
+            ]
         );
     }
 

@@ -146,10 +146,12 @@ and every build is byte-for-byte reproducible.
 > `textDocument/documentHighlight` highlights same-file occurrences of a workspace
 > declaration or an enclosing local/parameter, `textDocument/definition` jumps from an
 > identifier to its struct, function or sprite
-> declaration, including imported names, and hover resolves both declarations and
+> declaration (or to the visible enclosing local/parameter declaration), including
+> imported names, and hover resolves both declarations and
 > references through the same module lookup. `textDocument/references` lists every
 > workspace identifier token that resolves to the same struct, function or sprite
-> declaration, honoring `context.includeDeclaration`, and `textDocument/rename` returns
+> declaration (or every same-name identifier in the enclosing function or handler for a
+> visible local or parameter), honoring `context.includeDeclaration`, and `textDocument/rename` returns
 > a `WorkspaceEdit` replacing resolved references and the declaration with a valid
 > identifier, `textDocument/prepareRename` reports the identifier range and placeholder
 > for a resolved declaration at the cursor, `textDocument/signatureHelp` returns a called function's signature,
