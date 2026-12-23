@@ -117,7 +117,7 @@ and `git commit -F`. PowerShell here-strings write a BOM that corrupts the first
 | `build, determinism, real VM` (ubuntu, push to main, PR, weekly) | repo sources check, examples build, source map exists, two builds are identical, output runs in `scratch-vm`, the test harness, optimiser/hoisting/decompile diffs |
 | `portability` (weekly) | Windows stable and MSRV 1.85 |
 | `macos` (weekly) | macOS stable |
-| `release` (tags) | tagged build ships the CLI + examples with checksums |
+| `release` (tags) | validates tag == `workspace.package.version`, runs the gate, ships the CLI + examples with checksums, marks pre-release tags as prereleases (never latest) |
 
 Scheduling is multiplier-aware: macOS bills 10x and Windows 2x, so they run weekly, never on
 every push; docs-only changes (`**/*.md`, `docs/**`) are skipped. Dependabot: cargo weekly
@@ -140,6 +140,46 @@ Rules:
 
 When adding a workspace crate: add the member, the `[lints] workspace = true`, a one-line
 doc comment, the table row in section 2, and the README layout row.
+
+### Releases
+
+Heddle follows the global W22 versioning rule with these project specifics:
+
+- **Single source of truth:** `workspace.package.version` in the root `Cargo.toml`
+  (crates inherit it; `Cargo.lock` carries the resolved version). The release tag
+  `vX.Y.Z` must equal that version; `release.yml` rejects a mismatch.
+- **Version numbers:** Semantic Versioning 2.0.0. While below `1.0.0` the project is
+  in initial development: a backward-compatible feature or a breaking change bumps
+  minor (`0.1.0` -> `0.2.0`), and a backward-compatible fix bumps patch (`0.1.0` ->
+  `0.1.1`). `1.0.0` is tagged only deliberately, when the CLI commands and flags,
+  the `.hd` language and `.sb3`/`.map.json` formats, crate APIs and LSP protocol
+  are declared stable.
+- **Commits:** Conventional Commits (`feat:`, `fix:`, `!` or `BREAKING CHANGE:`;
+  other types do not bump by themselves). At `1.0.0+` they map to minor, patch and
+  major; below `1.0.0` breaking changes bump minor rather than releasing `1.0.0`.
+- **Changelog:** `CHANGELOG.md` follows Keep a Changelog 1.1.0 with user-facing
+  entries: keep upcoming changes under `Unreleased`, and on release move them to
+  `## [x.y.z] - YYYY-MM-DD` with a compare link (the first release links to its
+  tag). Never edit a published version's section.
+- **Release procedure:**
+  1. `main` is green. Bump `workspace.package.version` (and `Cargo.lock`) when the
+     version changes.
+  2. Move the `Unreleased` changelog entries under the new version heading.
+  3. Commit `chore(release): vX.Y.Z`.
+  4. Tag the release commit: `git tag -s vX.Y.Z -m "Release vX.Y.Z"`; use `-a`
+     instead of `-s` when no signing key is configured and say signing was skipped.
+  5. Push the branch and tag explicitly: `git push origin main vX.Y.Z`, then
+     confirm with `git ls-remote --tags origin`.
+  6. `release.yml` gates the tag version, runs the gate, builds the CLI and
+     examples, verifies the binary's `--version` and the checksums, and publishes
+     the GitHub Release. Hyphen tags (`v0.2.0-rc.1`, with matching manifest
+     version `0.2.0-rc.1`) are marked prerelease and never latest; stable tags are
+     latest.
+  7. Watch the release run for the exact pushed commit/tag to a green conclusion
+     and verify the remote tag and release assets before reporting shipped.
+- **Immutability:** Never move, delete, force-push or reuse a published tag; fix
+  forward with a new version. Pre-releases use `-rc.N`; a hotfix branches from the
+  release tag and produces a new patch release.
 
 ## 7. Monitoring contract
 

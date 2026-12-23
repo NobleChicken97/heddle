@@ -1,13 +1,12 @@
 # Session handoff
 
-> **Wrap-up 2026-12-17 — read this first.**
-> - **Safe state:** code state `0deab5c`, working tree clean, CI run
->   [50108501720](https://github.com/NobleChicken97/heddle/actions/runs/50108501720) green
->   (gate + build/determinism/real VM); 388 tests. Quick check: `cargo test --workspace`;
->   the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** `textDocument/typeDefinition` — resolves a local or
->   parameter struct annotation to the workspace struct declaration. Next slice handles
->   typeDefinition on a struct name itself.
+> **Wrap-up 2026-12-24 — read this first.**
+> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+>   388 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Shipped in this slice:** release `v0.1.0` preparation — release policy in
+>   `AGENTS.md` §6, `CHANGELOG.md`, and the release version/prerelease gate wired into
+>   CI and the release workflow. Next slice handles `textDocument/typeDefinition` on a
+>   struct name itself.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -94,7 +93,10 @@ cargo run --release -p heddle-driver --example diagnostics_latency
   decompile round-trip for every example, the aggregate, nested packed and packed
   `contains` fixtures, the LSP stdio process test (`cargo test -p heddle-lsp --test stdio`),
   rustdoc, weekly schedule).
-- Release: `.github/workflows/release.yml` on `v*` tags.
+- Release: `.github/workflows/release.yml` on `v*` tags; `tools/release-version.sh`
+  requires the tag to match `workspace.package.version`, marks hyphen tags as
+  prerelease and never latest, and verifies the binary's `--version` and checksums
+  before publishing. Release policy is in `AGENTS.md` §6 and `CHANGELOG.md`.
 - First run [49005316721](https://github.com/NobleChicken97/heddle/actions/runs/49005316721)
   was 7/8 green: every job passed except `test (ubuntu-latest, 1.85)`.
 - Root cause: `deflate64 0.1.12` (pulled in by `zip`'s default features) uses the unstable
@@ -251,6 +253,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **Release `v0.1.0` preparation.** Added the project release policy to `AGENTS.md`
+  §6 (pre-1.0 features and breaking changes bump minor, fixes bump patch; `1.0.0`
+  is the explicit stable-API commitment), `CHANGELOG.md` (Keep a Changelog 1.1.0
+  with the initial 0.1.0 entries), and `tools/release-version.sh` with regression
+  tests in `ci.yml` and the release workflow. `release.yml` now checks out the
+  release tag for manual dispatches, rejects tags that are not SemVer or do not
+  match `workspace.package.version`, marks pre-release tags `prerelease` and
+  `make_latest: false`, and verifies the built binary's `--version` and checksum
+  file before publishing.
 - **M8: LSP `textDocument/typeDefinition` for struct annotations.** The server advertises
   `typeDefinitionProvider: true` and answers `textDocument/typeDefinition` on a `let`/`var`
   local or parameter (declaration or reference) whose `TypeRef` names a workspace struct

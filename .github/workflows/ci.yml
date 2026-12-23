@@ -39,6 +39,8 @@ jobs:
     if: github.event.pull_request.draft != true
     steps:
       - uses: actions/checkout@v7
+      - name: release version gate
+        run: bash tools/test-release-version.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

@@ -23,6 +23,15 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: check release version
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: bash tools/release-version.sh "$RELEASE_TAG" Cargo.toml
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -39,18 +48,31 @@ jobs:
         run: cargo run -q -p heddle-cli -- build examples --out dist/heddle-examples.sb3
 
       - name: package
+        env:
+          HEDDLE_VERSION: ${{ steps.version.outputs.version }}
         run: |
+          set -euo pipefail
+          reported="$(target/release/heddle --version)"
+          if [ "$reported" != "heddle $HEDDLE_VERSION" ]; then
+            echo "built binary reports '$reported', expected 'heddle $HEDDLE_VERSION'" >&2
+            exit 1
+          fi
           mkdir -p out
           cp target/release/heddle out/heddle
           cp dist/heddle-examples.sb3 out/
           cp dist/heddle-examples.sb3.map.json out/
           tar czf heddle-x86_64-unknown-linux-gnu.tar.gz -C out .
           sha256sum heddle-x86_64-unknown-linux-gnu.tar.gz > heddle-x86_64-unknown-linux-gnu.tar.gz.sha256
+          sha256sum --check heddle-x86_64-unknown-linux-gnu.tar.gz.sha256
+          test -f dist/heddle-examples.sb3
+          test -f dist/heddle-examples.sb3.map.json
 
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           generate_release_notes: true
+          prerelease: ${{ steps.version.outputs.prerelease }}
+          make_latest: ${{ steps.version.outputs.make_latest }}
           files: |
             heddle-x86_64-unknown-linux-gnu.tar.gz
             heddle-x86_64-unknown-linux-gnu.tar.gz.sha256

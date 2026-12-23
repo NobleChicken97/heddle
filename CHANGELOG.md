@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to Heddle are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+While Heddle is below `1.0.0`, features and breaking changes bump the minor version
+and backward-compatible fixes bump the patch version.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-24
+
+First release: the compiler, command-line toolchain and language server as they
+stand today.
+
+### Added
+
+- **Compiler pipeline.** Typed Heddle source (`.hd`) parses to a lossless CST,
+  resolves modules, imports, types and inferred effects in HIR, lowers to a
+  block-graph MIR, and emits a Scratch `.sb3` project plus a `.map.json` source
+  map.
+- **Language and code generation.** Procedures and value-returning functions,
+  structs (sprite, stage-global and local, nested fields, parameters and returns)
+  lowered to scalarised Scratch variables, packed lists (`list<Struct>`,
+  `list<Vec2>`) laid out one Scratch list per field, zero-based list indexing,
+  `for` loops over ranges and lists, value-position `if`/`else if` expressions,
+  string joins and letter access, math intrinsics, module imports, motion/sensing/
+  looks reporters, sound playback, waiting on conditions, and diagnostic spans for
+  unsupported constructs.
+- **Optimizer and cost model.** Constant folding, algebraic simplification,
+  constant-branch elimination, small-procedure inlining and dead-definition
+  pruning; opt-in loop-invariant hoisting with a per-opcode cost model calibrated
+  against the real Scratch VM (`heddle bench --calibrate`). A project manifest
+  (`heddle.json`) can mark variables and lists private so unreferenced
+  declarations can be dropped.
+- **Reproducible builds.** Deterministic block, variable, list and broadcast ids
+  and fixed zip timestamps make repeated builds byte-for-byte identical.
+- **CLI.** `heddle check` (including `--effects`), `fmt`, `build`, `run`, `test`
+  (including `--filter` and `--json` reports), `bench` (`--vm`, `--calibrate`,
+  `--check`), `decompile`, `diff`, and `--version`.
+- **Decompiler and project diffs.** `.sb3` projects decompile back to Heddle
+  source for procedures, structs, packed lists, control flow, intrinsics and
+  sound, and `heddle diff` compares two projects structurally.
+- **Language server.** The stdio JSON-RPC `heddle-lsp` provides workspace
+  diagnostics, document and workspace symbols, hover, completion, formatting,
+  definition/declaration/typeDefinition, references, rename and prepareRename,
+  document highlight, folding and selection ranges, linked editing, semantic
+  tokens (full, delta and range), inlay hints, call hierarchy, pull diagnostics,
+  monikers and document links, reusing cached analysis for unchanged inputs.
+- **Standard library, examples and tests.** `std/` (`math`, `vec2`), example
+  projects and source-level test fixtures run by `heddle test`.
+
+[Unreleased]: https://github.com/NobleChicken97/heddle/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/NobleChicken97/heddle/releases/tag/v0.1.0

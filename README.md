@@ -241,6 +241,7 @@ docs/              plan, RFCs, decision records
 - [`docs/PLAN.md`](docs/PLAN.md) — vision, phases, gates, first ten days
 - [`docs/RFC-0001-architecture.md`](docs/RFC-0001-architecture.md) — the compiler design
 - [`docs/adr/`](docs/adr/) — decision records
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes and version history
 
 ## Building
 
