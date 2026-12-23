@@ -1,12 +1,16 @@
 # Session handoff
 
 > **Wrap-up 2026-12-24 — read this first.**
-> - **Safe state:** code state `TBD`, working tree clean, CI run pending on this commit;
+> - **Safe state:** code state `eb6fdcd`, working tree clean; CI run
+>   [51421126717](https://github.com/NobleChicken97/heddle/actions/runs/51421126717) green
+>   (gate + build/determinism/real VM), release run
+>   [51421128145](https://github.com/NobleChicken97/heddle/actions/runs/51421128145) green;
 >   388 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
-> - **Shipped in this slice:** release `v0.1.0` preparation — release policy in
->   `AGENTS.md` §6, `CHANGELOG.md`, and the release version/prerelease gate wired into
->   CI and the release workflow. Next slice handles `textDocument/typeDefinition` on a
->   struct name itself.
+> - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
+>   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
+>   workflow, annotated tag `v0.1.0` on `eb6fdcd`, and the GitHub Release published as
+>   latest with the CLI tarball, examples `.sb3` and checksum file (checksums verified).
+>   Next slice handles `textDocument/typeDefinition` on a struct name itself.
 > - **Automation:** `heddle-continuous` runs every 20 minutes between **09:00 and 22:59 IST**
 >   and takes the first item under "Next slice". It takes `.heddle/agent.lock`; a lock older
 >   than 3 hours is stale. If the job is gone, recreate it with the prompt in `AGENTS.md` §7.
@@ -20,14 +24,14 @@
 > - **Watch before trusting any diff:** `tools/vm-probe/diff.js` must call `vm.start()`.
 >   Without it the threads never run and comparisons pass vacuously (AGENTS.md §11).
 
-Last updated: 2026-12-17 (Asia/Kolkata).
+Last updated: 2026-12-24 (Asia/Kolkata).
 
 This file is the resume point. It records what is true right now, what was verified how,
 and what to do next. Keep it short enough to read first and specific enough to act on.
 
 ## Where we are
 
-- Repository: `https://github.com/NobleChicken97/heddle` (private), branch `main`.
+- Repository: `https://github.com/NobleChicken97/heddle` (public), branch `main`.
 - Local checkout: `C:\Users\arpan\Desktop\projects\ide`.
 - Milestones: M0 (workspace), M1 (syntax), M2 (resolve + types), M3 (codegen) are in
   progress. M3 covers handlers, procedures, `let` locals, recursive struct scalarisation
