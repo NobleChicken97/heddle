@@ -1,20 +1,17 @@
 # Session handoff
 
 > **Wrap-up 2026-12-29 — read this first.**
-> - **Safe state:** code state `ea71b44` plus this fix uncommitted in the working tree
->   (not yet pushed or CI-verified). Scheduled CI run
->   [52280285288](https://github.com/NobleChicken97/heddle/actions/runs/52280285288)
->   failed in `gate` on clippy `unnecessary closure used with bool::then` at
->   `crates/heddle-opt/src/cost.rs:152` (newer clippy than the local toolchain); fixed
->   locally by using `bool::then_some`, pending push verification. Docs-only pushes skip
->   CI (`paths-ignore` below), so this code fix and HANDOFF refresh must land in the same
->   push for CI to actually run on them. 388 tests. Quick check:
+> - **Safe state:** code state `592a7c6` plus this slice uncommitted in the working tree
+>   (not yet pushed or CI-verified). Latest verified push is `592a7c6` (clippy fix) with
+>   CI run [52582441614](https://github.com/NobleChicken97/heddle/actions/runs/52582441614)
+>   green. Docs-only pushes skip CI (`paths-ignore` below), so this code fix and HANDOFF
+>   refresh must land in the same push for CI to actually run on them. 389 tests. Quick check:
 >   `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
 >   workflow, annotated tag `v0.1.0` on `eb6fdcd`, and the GitHub Release published as
 >   latest with the CLI tarball, examples `.sb3` and checksum file (checksums verified).
->   Next slice handles `textDocument/typeDefinition` on a struct name itself.
+>   This slice adds `textDocument/typeDefinition` on a struct name itself.
 > - **Automation:** none. The `heddle-continuous` automation was deleted on 2026-12-17
 >   and does not run. Development resumes only on user request; do not recreate an
 >   automation without asking first.
@@ -23,8 +20,8 @@
 >   MSRV 1.85) and `macos` run weekly on the Monday schedule; docs-only pushes/PRs are
 >   skipped; Dependabot groups cargo weekly and npm/actions monthly. About 3 billable
 >   minutes per push instead of 20.
-> - **Resume by hand:** `git pull --ff-only`, `cargo test --workspace`, then implement the
->   first item under "Next slice".
+> - **Resume by hand:** `git pull --ff-only`, `cargo test --workspace`, then pick from
+>   "Next slice".
 > - **Watch before trusting any diff:** `tools/vm-probe/diff.js` must call `vm.start()`.
 >   Without it the threads never run and comparisons pass vacuously (AGENTS.md §11).
 
@@ -80,9 +77,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 388 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 389 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  63 lsp (61 unit plus the 2 stdio processes).
+  64 lsp (62 unit plus the 2 stdio processes).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -261,6 +258,15 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M8: LSP `textDocument/typeDefinition` on struct names.** When the identifier at the
+  cursor does not resolve to a local annotation but resolves through the file module to a
+  workspace struct declaration (`Def::Struct`), `textDocument/typeDefinition` returns that
+  struct declaration's `Location` (same as `textDocument/definition`) instead of `null`;
+  the local-annotation path keeps precedence, and unannotated/non-struct locals, unresolved
+  names and unknown URIs stay `null`. A server unit test requests typeDefinition on a
+  parameter's and a `let`'s `TypeRef` annotation struct names and asserts the declaration
+  location, with unresolved-name (`Nope`), unannotated-use and unknown-URI `null` cases
+  (389 tests).
 - **Release `v0.1.0` preparation.** Added the project release policy to `AGENTS.md`
   §6 (pre-1.0 features and breaking changes bump minor, fixes bump patch; `1.0.0`
   is the explicit stable-API commitment), `CHANGELOG.md` (Keep a Changelog 1.1.0
@@ -1442,14 +1448,7 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-1. **M8: LSP `textDocument/typeDefinition` on struct names.** When the identifier at the
-   cursor does not resolve to a local annotation but resolves through the file module to a
-   workspace struct declaration (`Def::Struct`), `textDocument/typeDefinition` returns
-   that struct declaration's `Location` (same as `textDocument/definition`) instead of
-   `null`; keep unannotated/local non-struct `null`, unresolved names and unknown URIs
-   unchanged. Add a server unit test requesting typeDefinition on a parameter's `TypeRef`
-   annotation and on a struct reference and asserting the struct location; update "What
-   just landed", README, PLAN and the test count.
+None queued — pick from Known gaps (`heddle-mcp` stub, package resolver) or user direction.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1505,7 +1504,8 @@ it if asynchronous tests become supported.
   an unknown `::` namespace or inside comments or strings), `textDocument/formatting` (whole-document
   canonical format edit), `textDocument/definition` / `textDocument/declaration` (local,
   enclosing local/parameter and imported declarations), `textDocument/typeDefinition`
-  (local/parameter struct annotations to the struct declaration),
+  (local/parameter struct annotations and struct-name references to the struct
+  declaration),
   `textDocument/references` (module-resolved identifier locations honoring
   `includeDeclaration`, including locals and parameters in the enclosing function),
   `textDocument/rename` (a `WorkspaceEdit` for those resolved

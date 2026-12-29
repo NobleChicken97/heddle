@@ -1635,8 +1635,12 @@ impl<R: BufRead, W: Write> Server<R, W> {
     ///
     /// When the identifier at the position resolves to a `let`/`var` local or parameter
     /// with a `TypeRef` annotation naming a workspace struct, the struct declaration's
-    /// name becomes a `Location` in the declaring file. Unannotated locals, non-struct
-    /// types, keywords, unresolved names and unknown URIs return `null`.
+    /// name becomes a `Location` in the declaring file. When no such local annotation
+    /// applies (for example the cursor is on a struct name in a `TypeRef` annotation
+    /// itself), the identifier at the position resolves through the file module instead:
+    /// a workspace struct (`Def::Struct`) yields the same declaration `Location`.
+    /// Unannotated locals, non-struct types, keywords, unresolved names and unknown URIs
+    /// return `null`.
     fn type_definition(&mut self, uri: &str, line: u64, character: u64) -> Value {
         let Some(text) = self.documents.get(uri).cloned() else {
             return Value::Null;
@@ -1653,13 +1657,11 @@ impl<R: BufRead, W: Write> Server<R, W> {
         let Some(name) = text.get(start..end) else {
             return Value::Null;
         };
-        let Some(annotation) = local_type_annotation(&text, offset, name) else {
-            return Value::Null;
-        };
+        let annotation = local_type_annotation(&text, offset, name);
         let type_name = annotation
-            .rsplit("::")
-            .next()
-            .unwrap_or(annotation.as_str());
+            .as_deref()
+            .map(|annotation| annotation.rsplit("::").next().unwrap_or(annotation))
+            .unwrap_or(name);
         let path = uri_to_path(uri);
         let files = self.workspace_files(&path, &text);
         let (declaring_path, declaring_text, span) = {
@@ -5283,6 +5285,74 @@ mod tests {
         );
         assert!(response(3)["result"].is_null());
         assert!(response(4)["result"].is_null());
+    }
+
+    #[test]
+    fn type_definition_resolves_struct_names() {
+        let uri = "file:///tmp/type_definition_struct_name.hd";
+        let text = "module demo\n\
+                    struct Vec2 {\n\
+                    \x20   x: f64\n\
+                    }\n\
+                    fn move(p: Vec2) -> f64 {\n\
+                    \x20   let v: Vec2 = p\n\
+                    \x20   let plain = 1.0\n\
+                    \x20   let w: Nope = p\n\
+                    \x20   p.x + plain\n\
+                    }\n";
+        let type_definition = |id: i64, line: u64, character: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "textDocument/typeDefinition",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": line, "character": character}
+                }
+            })
+        };
+        let (code, responses) = run_until_exit(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+            type_definition(2, 4, 11),
+            type_definition(3, 5, 11),
+            type_definition(4, 7, 11),
+            type_definition(5, 8, 10),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/typeDefinition",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/type-unknown.hd"},
+                    "position": {"line": 0, "character": 0}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ]);
+        assert_eq!(code, 0);
+        let response = |id: u64| {
+            responses
+                .iter()
+                .find(|message| message["id"] == id)
+                .expect("response")
+        };
+        let struct_location = json!({
+            "uri": uri,
+            "range": {
+                "start": {"line": 1, "character": 7},
+                "end": {"line": 1, "character": 11},
+            },
+        });
+        assert_eq!(response(2)["result"], struct_location);
+        assert_eq!(response(3)["result"], struct_location);
+        assert!(response(4)["result"].is_null());
+        assert!(response(5)["result"].is_null());
+        assert!(response(6)["result"].is_null());
     }
 
     #[test]

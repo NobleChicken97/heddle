@@ -9,6 +9,12 @@ and backward-compatible fixes bump the patch version.
 
 ## [Unreleased]
 
+### Added
+
+- **Language server `textDocument/typeDefinition` on struct names.** A cursor on a
+  struct name in a `TypeRef` annotation now resolves to the struct declaration's
+  location, the same as following a struct-annotated local or parameter.
+
 ## [0.1.0] - 2026-12-24
 
 First release: the compiler, command-line toolchain and language server as they
