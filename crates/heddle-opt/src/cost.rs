@@ -149,7 +149,7 @@ pub fn expression_cost(target: &TargetIr, root: &str) -> f64 {
 #[must_use]
 pub fn break_even_trips(expression: f64, read: f64, store: f64) -> Option<f64> {
     let saved = expression - read;
-    (saved > 0.0).then(|| (expression + store) / saved)
+    (saved > 0.0).then_some((expression + store) / saved)
 }
 
 /// Whether hoisting `root` out of a loop that runs `trips` times is worth the blocks.
