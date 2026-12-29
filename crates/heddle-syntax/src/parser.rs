@@ -83,12 +83,22 @@ fn lex_message(kind: LexErrorKind) -> &'static str {
 
 const UNARY_BP: u8 = 17;
 
+/// Maximum nesting depth for expressions, `if` chains, and type references.
+///
+/// Recursive descent recurses once per nesting level (parentheses, prefix
+/// operators, blocks, call arguments, ...), so an adversarial file with
+/// ~10^4 nested constructs would overflow the stack instead of producing a
+/// diagnostic. Past this depth the parser reports `nested too deeply` and
+/// stops descending, then resynchronises at the next statement boundary.
+const MAX_DEPTH: u32 = 256;
+
 struct Parser<'src> {
     src: &'src str,
     tokens: &'src [crate::token::Token],
     pos: usize,
     builder: GreenNodeBuilder<'static>,
     errors: Vec<SyntaxError>,
+    depth: u32,
 }
 
 impl<'src> Parser<'src> {
@@ -99,6 +109,7 @@ impl<'src> Parser<'src> {
             pos: 0,
             builder: GreenNodeBuilder::new(),
             errors: Vec::new(),
+            depth: 0,
         }
     }
 
@@ -443,12 +454,18 @@ impl<'src> Parser<'src> {
     }
 
     fn type_ref(&mut self) {
+        if self.depth >= MAX_DEPTH {
+            self.error_at_current("type nested too deeply");
+            return;
+        }
+        self.depth += 1;
         self.start(SyntaxKind::TypeRef);
         self.eat(TokenKind::Mut);
 
         if !self.at(TokenKind::Ident) {
             self.error_expected(TokenKind::Ident);
             self.finish();
+            self.depth -= 1;
             return;
         }
 
@@ -469,6 +486,7 @@ impl<'src> Parser<'src> {
         }
 
         self.finish();
+        self.depth -= 1;
     }
 
     fn sprite_def(&mut self) {
@@ -692,6 +710,18 @@ impl<'src> Parser<'src> {
     // ---- expressions ----------------------------------------------------------
 
     fn expr_bp(&mut self, min_bp: u8) {
+        // Every recursive expression path (parentheses, prefix operators,
+        // binary right-hand sides, call/index bases, block and control
+        // bodies) funnels through here, so one guard caps them all. The
+        // callers have already consumed their opening token, so returning
+        // without consuming still unwinds to a resynchronising loop that
+        // consumes the rest of the input as further statements.
+        if self.depth >= MAX_DEPTH {
+            self.error_at_current("expression nested too deeply");
+            return;
+        }
+        let entry_depth = self.depth;
+        self.depth += 1;
         let checkpoint = self.builder.checkpoint();
         self.prefix();
 
@@ -699,6 +729,16 @@ impl<'src> Parser<'src> {
             if lbp < min_bp {
                 break;
             }
+            // Each wrap nests another `BinaryExpr` around all previous ones,
+            // so a long operator chain builds a tree as deep as its length
+            // even though this loop does not recurse. Count wraps against
+            // the same budget (restored below) and stop wrapping past it;
+            // the caller resynchronises on the remaining operators.
+            if self.depth >= MAX_DEPTH {
+                self.error_at_current("expression nested too deeply");
+                break;
+            }
+            self.depth += 1;
             let operator = self.current();
             self.wrap_from(checkpoint, SyntaxKind::BinaryExpr);
             self.bump();
@@ -710,6 +750,7 @@ impl<'src> Parser<'src> {
             }
             self.finish();
         }
+        self.depth = entry_depth;
     }
 
     fn prefix(&mut self) {
@@ -784,14 +825,29 @@ impl<'src> Parser<'src> {
     }
 
     fn postfix(&mut self, checkpoint: rowan::Checkpoint) {
+        // Each wrap nests another node around all previous ones, so a long
+        // call/field/index chain builds a tree as deep as its length even
+        // though this loop does not recurse. Count wraps against the same
+        // depth budget (restored on exit) and stop wrapping past it.
+        let entry_depth = self.depth;
         loop {
+            let is_postfix = matches!(self.current(), TokenKind::LParen | TokenKind::LBracket)
+                || (self.at(TokenKind::Dot) && self.nth(1) == TokenKind::Ident);
+            if !is_postfix {
+                break;
+            }
+            if self.depth >= MAX_DEPTH {
+                self.error_at_current("expression nested too deeply");
+                break;
+            }
+            self.depth += 1;
             match self.current() {
                 TokenKind::LParen => {
                     self.wrap_from(checkpoint, SyntaxKind::CallExpr);
                     self.arg_list();
                     self.finish();
                 }
-                TokenKind::Dot if self.nth(1) == TokenKind::Ident => {
+                TokenKind::Dot => {
                     self.wrap_from(checkpoint, SyntaxKind::FieldExpr);
                     self.bump();
                     self.bump();
@@ -807,6 +863,7 @@ impl<'src> Parser<'src> {
                 _ => break,
             }
         }
+        self.depth = entry_depth;
     }
 
     fn arg_list(&mut self) {
@@ -868,6 +925,13 @@ impl<'src> Parser<'src> {
     }
 
     fn if_expr(&mut self) {
+        // An `else if` chain recurses straight into `if_expr` without passing
+        // through `expr_bp`, so it needs its own guard on the same counter.
+        if self.depth >= MAX_DEPTH {
+            self.error_at_current("expression nested too deeply");
+            return;
+        }
+        self.depth += 1;
         self.start(SyntaxKind::IfExpr);
         self.expect(TokenKind::If);
         self.expr_bp(0);
@@ -889,6 +953,7 @@ impl<'src> Parser<'src> {
         }
 
         self.finish();
+        self.depth -= 1;
     }
 
     fn while_expr(&mut self) {
@@ -1224,5 +1289,71 @@ sprite Cat {
             assert_eq!(parse(prefix).syntax().text().to_string(), prefix);
         }
         assert_eq!(parse(src).syntax().text().to_string(), src);
+    }
+
+    fn assert_nested_too_deeply(src: &str) {
+        let parsed = parse(src);
+        assert!(
+            parsed
+                .errors()
+                .iter()
+                .any(|error| error.message.contains("deeply")),
+            "expected a nesting diagnostic, got {:?}",
+            parsed.errors()
+        );
+        assert_eq!(
+            parsed.syntax().text().to_string(),
+            src,
+            "over-deep input must stay lossless"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_parens_do_not_overflow() {
+        let src = format!("fn f() {{ {}1{} }}", "(".repeat(10_000), ")".repeat(10_000));
+        assert_nested_too_deeply(&src);
+    }
+
+    #[test]
+    fn deep_prefix_chain_does_not_overflow() {
+        let src = format!("fn f() {{ {}1 }}", "-".repeat(10_000));
+        assert_nested_too_deeply(&src);
+    }
+
+    #[test]
+    fn deeply_nested_blocks_do_not_overflow() {
+        let src = format!("fn f() {{ {}1{} }}", "{".repeat(10_000), "}".repeat(10_000));
+        assert_nested_too_deeply(&src);
+    }
+
+    #[test]
+    fn deep_else_if_chain_does_not_overflow() {
+        let src = format!(
+            "fn f() {{ if true {{ 1 }} {} }}",
+            "else if true { 1 } ".repeat(10_000)
+        );
+        assert_nested_too_deeply(&src);
+    }
+
+    #[test]
+    fn long_binary_chain_does_not_overflow() {
+        let src = format!("fn f() {{ 1{} }}", "+1".repeat(10_000));
+        assert_nested_too_deeply(&src);
+    }
+
+    #[test]
+    fn long_field_chain_does_not_overflow() {
+        let src = format!("fn f() {{ a{} }}", ".b".repeat(10_000));
+        assert_nested_too_deeply(&src);
+    }
+
+    #[test]
+    fn deeply_nested_type_refs_do_not_overflow() {
+        let src = format!(
+            "fn f(x: {}f64{}) {{ 1 }}",
+            "list<".repeat(10_000),
+            ">".repeat(10_000)
+        );
+        assert_nested_too_deeply(&src);
     }
 }
