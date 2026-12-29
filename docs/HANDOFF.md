@@ -1,17 +1,20 @@
 # Session handoff
 
 > **Wrap-up 2026-12-29 — read this first.**
-> - **Safe state:** code state `592a7c6` plus this slice uncommitted in the working tree
->   (not yet pushed or CI-verified). Latest verified push is `592a7c6` (clippy fix) with
->   CI run [52582441614](https://github.com/NobleChicken97/heddle/actions/runs/52582441614)
->   green. Docs-only pushes skip CI (`paths-ignore` below), so this code fix and HANDOFF
->   refresh must land in the same push for CI to actually run on them. 389 tests. Quick check:
->   `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `c224e74` plus this slice uncommitted in the working tree
+>   (not yet pushed or CI-verified). Latest verified push is `c224e74`
+>   (`feat(lsp): typeDefinition resolves struct names in annotations`) with
+>   CI run 52584283931 green. Docs-only pushes skip CI (`paths-ignore` below), so this
+>   code fix and HANDOFF refresh must land in the same push for CI to actually run on
+>   them. 400 tests. Quick check: `cargo test --workspace`; the full gate is
+>   `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
 >   workflow, annotated tag `v0.1.0` on `eb6fdcd`, and the GitHub Release published as
 >   latest with the CLI tarball, examples `.sb3` and checksum file (checksums verified).
->   This slice adds `textDocument/typeDefinition` on a struct name itself.
+>   This slice adds `heddle-mcp` slice 1: a stdio NDJSON MCP server with read-only
+>   `heddle_check` + `heddle_format` tools (on `c224e74`, which itself adds
+>   `textDocument/typeDefinition` on a struct name).
 > - **Automation:** none. The `heddle-continuous` automation was deleted on 2026-12-17
 >   and does not run. Development resumes only on user request; do not recreate an
 >   automation without asking first.
@@ -73,13 +76,14 @@ heddle bench --calibrate --check          # prove each calibration pair differs 
 heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 heddle-lsp                                # stdio JSON-RPC: lifecycle + diagnostics
+heddle-mcp                                # stdio NDJSON MCP: heddle_check + heddle_format
 cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 389 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+- 400 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
   23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  64 lsp (62 unit plus the 2 stdio processes).
+  64 lsp (62 unit plus the 2 stdio processes), 11 mcp (10 unit plus the 1 stdio process).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -97,7 +101,7 @@ cargo run --release -p heddle-driver --example diagnostics_latency
   the source map checked against the project the VM loaded (`tools/vm-probe/check-map.js`),
   decompile round-trip for every example, the aggregate, nested packed and packed
   `contains` fixtures, the LSP stdio process test (`cargo test -p heddle-lsp --test stdio`),
-  rustdoc, weekly schedule).
+  the MCP stdio server test (`cargo test -p heddle-mcp`), rustdoc, weekly schedule).
 - Release: `.github/workflows/release.yml` on `v*` tags; `tools/release-version.sh`
   requires the tag to match `workspace.package.version`, marks hyphen tags as
   prerelease and never latest, and verifies the binary's `--version` and checksums
@@ -258,6 +262,22 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M10 slice 1: `heddle-mcp` stdio MCP server.** The stub crate is now a real binary
+  speaking newline-delimited JSON-RPC over stdio: `initialize` (echoes a supported
+  `protocolVersion` — 2024-11-05/2025-03-26/2025-06-18 — else falls back to
+  2025-06-18, advertises `tools.listChanged: false`, `serverInfo.name: heddle-mcp`),
+  `ping`, `tools/list` and `tools/call` with two read-only tools backed by
+  `heddle-driver` (no CLI reimplementation): `heddle_check` takes `text` (single
+  in-memory file named `<mcp>.hd`; imports cannot resolve in single-file mode) or
+  `path` (file/directory checked as a whole workspace; `text` wins when both are
+  given) and returns rendered diagnostics as text with `isError: false`, and
+  `heddle_format` returns `heddle-driver::formatted(text)` and never writes files.
+  Unknown tools are tool-level `isError` results, unknown methods are `-32601`,
+  notifications get no reply, and malformed lines are `-32700` with the loop
+  continuing. 10 unit tests plus `crates/heddle-mcp/tests/stdio.rs` driving the real
+  process; a matching CI step runs `cargo test -p heddle-mcp` beside the LSP stdio
+  step. Build/run/diff/bench tools are deferred, so the M10 gate is not met
+  (400 tests).
 - **M8: LSP `textDocument/typeDefinition` on struct names.** When the identifier at the
   cursor does not resolve to a local annotation but resolves through the file module to a
   workspace struct declaration (`Def::Struct`), `textDocument/typeDefinition` returns that
@@ -1448,7 +1468,7 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-None queued — pick from Known gaps (`heddle-mcp` stub, package resolver) or user direction.
+None queued — pick from Known gaps (package resolver, MCP build/run tools) or user direction.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1542,7 +1562,10 @@ it if asynchronous tests become supported.
   edit re-parses only changed or new files from the path+text parse cache, but resolution
   and type checks still rerun over every cached root. Diagnostics latency meets the gate on
   the generated 5,020-line workspace (~21 ms release median on Windows 11 this run).
-- No package manager, no MCP.
+- No package manager. MCP is slice 1 only: `heddle-mcp` answers
+  `initialize`/`ping`/`tools/list`/`tools/call` over NDJSON stdio with `heddle_check`
+  and `heddle_format`; build/run/diff/bench tools are deferred, so the M10 gate
+  ("agent compiles, runs, diffs, benchmarks") is not met.
 
 ## Environment traps (also in AGENTS.md)
 

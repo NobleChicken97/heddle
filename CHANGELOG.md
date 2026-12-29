@@ -11,6 +11,11 @@ and backward-compatible fixes bump the patch version.
 
 ### Added
 
+- **MCP server `heddle-mcp` (slice 1).** A stdio server speaking newline-delimited
+  JSON answers `initialize`, `ping`, `tools/list` and `tools/call` with two
+  read-only tools backed by the `heddle-driver` analysis the CLI and language
+  server share: `heddle_check` (single in-memory `text` or a whole-workspace
+  `path`) and `heddle_format`. Build/run tools are deferred.
 - **Language server `textDocument/typeDefinition` on struct names.** A cursor on a
   struct name in a `TypeRef` annotation now resolves to the struct declaration's
   location, the same as following a struct-annotated local or parameter.

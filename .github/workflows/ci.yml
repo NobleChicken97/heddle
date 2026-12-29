@@ -122,6 +122,9 @@ jobs:
       - name: the LSP server runs over stdio, publishes diagnostics and shuts down
         run: cargo test -p heddle-lsp --test stdio
 
+      - name: the MCP server runs over stdio and lists its tools
+        run: cargo test -p heddle-mcp
+
       - name: install the VM harness
         run: npm ci
         working-directory: tools/vm-probe

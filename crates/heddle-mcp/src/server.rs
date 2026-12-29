@@ -1,0 +1,448 @@
+//! NDJSON stdio MCP server: one JSON-RPC message per line on stdin/stdout.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+
+use heddle_driver::{
+    SourceFile, analyze_files, check_workspace_files_with, diagnostics_from_analysis, formatted,
+};
+use serde_json::{Value, json};
+
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+/// Virtual path for single-file `text` checks; diagnostics render against it.
+const VIRTUAL_PATH: &str = "<mcp>.hd";
+
+/// Serves MCP requests read line by line until EOF, returning 0.
+///
+/// Malformed lines get a `-32700` parse-error response and the loop continues;
+/// notifications (no `id` field) get no reply. Responses are flushed per
+/// message.
+///
+/// # Errors
+///
+/// Returns the first I/O error from reading requests or writing responses.
+pub fn serve<R: BufRead, W: Write>(reader: R, mut writer: W) -> io::Result<i32> {
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request: Value = match serde_json::from_str(&line) {
+            Ok(request) => request,
+            Err(_) => {
+                write_response(
+                    &mut writer,
+                    &error_response(&Value::Null, -32700, "parse error"),
+                )?;
+                continue;
+            }
+        };
+        let Some(request) = request.as_object() else {
+            write_response(
+                &mut writer,
+                &error_response(&Value::Null, -32600, "invalid request: expected an object"),
+            )?;
+            continue;
+        };
+        // A request carries an `id` (echoed exactly, type preserved); anything
+        // without one is a notification and gets no reply.
+        let Some(id) = request.get("id").cloned() else {
+            continue;
+        };
+        let response = match request.get("method").and_then(Value::as_str) {
+            Some("initialize") => result_response(&id, initialize_result(request.get("params"))),
+            Some("ping") => result_response(&id, json!({})),
+            Some("tools/list") => result_response(&id, tools_list_result()),
+            Some("tools/call") => result_response(&id, tools_call_result(request.get("params"))),
+            Some(method) => error_response(&id, -32601, &format!("method not found: {method}")),
+            None => error_response(&id, -32600, "invalid request: missing method"),
+        };
+        write_response(&mut writer, &response)?;
+    }
+    Ok(0)
+}
+
+fn write_response<W: Write>(writer: &mut W, response: &Value) -> io::Result<()> {
+    let text = serde_json::to_string(response)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    writeln!(writer, "{text}")?;
+    writer.flush()
+}
+
+fn result_response(id: &Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn error_response(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn initialize_result(params: Option<&Value>) -> Value {
+    let requested = params
+        .and_then(|params| params.get("protocolVersion"))
+        .and_then(Value::as_str);
+    let version = match requested {
+        Some(version) if SUPPORTED_PROTOCOL_VERSIONS.contains(&version) => version,
+        _ => DEFAULT_PROTOCOL_VERSION,
+    };
+    json!({
+        "protocolVersion": version,
+        "capabilities": {"tools": {"listChanged": false}},
+        "serverInfo": {"name": "heddle-mcp", "version": env!("CARGO_PKG_VERSION")},
+    })
+}
+
+fn tools_list_result() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "heddle_check",
+                "description": "Check Heddle source with the whole-project analysis used by `heddle check`. \
+                    Give `text` for a single in-memory file (named <mcp>.hd; imports and other modules \
+                    cannot resolve in single-file mode, so use `path` for a project) or `path` for a \
+                    file or directory checked as a whole workspace. If both are given, `text` wins. \
+                    Rendered diagnostics are the payload: they come back as text with isError false \
+                    (isError true only when the check itself could not run). A clean check returns \
+                    \"no errors\".",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": {
+                            "type": "string",
+                            "description": "Heddle source text to check as a single file."
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Path to a .hd file or a directory, checked as a whole workspace."
+                        }
+                    }
+                }
+            },
+            {
+                "name": "heddle_format",
+                "description": "Format Heddle source text canonically (the `heddle fmt` formatting) \
+                    and return the formatted text. Never writes files; `text` is required.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": {
+                            "type": "string",
+                            "description": "Heddle source text to format."
+                        }
+                    },
+                    "required": ["text"]
+                }
+            }
+        ]
+    })
+}
+
+/// Dispatches a `tools/call`; every failure here is a tool result with
+/// `isError: true`, never a JSON-RPC error.
+fn tools_call_result(params: Option<&Value>) -> Value {
+    let Some(params) = params else {
+        return tool_error("missing params: expected {name, arguments}");
+    };
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return tool_error("missing or invalid tool name");
+    };
+    let arguments = params.get("arguments");
+    match name {
+        "heddle_check" => heddle_check(arguments),
+        "heddle_format" => heddle_format(arguments),
+        other => tool_error(&format!(
+            "unknown tool: {other} (available: heddle_check, heddle_format)"
+        )),
+    }
+}
+
+fn tool_text(text: String, is_error: bool) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+}
+
+fn tool_error(message: &str) -> Value {
+    tool_text(message.to_owned(), true)
+}
+
+fn tool_ok(text: String) -> Value {
+    tool_text(text, false)
+}
+
+/// Reads `arguments` as an object; a missing/non-object value reads as empty,
+/// and each tool then reports its own missing-argument error.
+fn argument<'a>(args: Option<&'a Value>, key: &str) -> Option<&'a Value> {
+    args.and_then(|args| args.get(key))
+}
+
+/// The `text`/`path` string argument: `Ok(None)` when absent, `Err` when
+/// present but not a string.
+fn string_argument<'a>(args: Option<&'a Value>, key: &str) -> Result<Option<&'a str>, String> {
+    match argument(args, key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("argument {key} must be a string")),
+    }
+}
+
+fn heddle_check(args: Option<&Value>) -> Value {
+    let text = match string_argument(args, "text") {
+        Ok(text) => text,
+        Err(message) => return tool_error(&message),
+    };
+    let path = match string_argument(args, "path") {
+        Ok(path) => path,
+        Err(message) => return tool_error(&message),
+    };
+    // `text` takes precedence over `path` when both are given.
+    if let Some(text) = text {
+        return tool_ok(check_text(text));
+    }
+    let Some(path) = path else {
+        return tool_error("provide text or path");
+    };
+    match check_workspace_files_with(PathBuf::from(path), &BTreeMap::new()) {
+        Ok(files) => {
+            let mut rendered = Vec::new();
+            for (file, diagnostics) in &files {
+                rendered.extend(
+                    diagnostics
+                        .iter()
+                        .map(|diagnostic| diagnostic.render(&file.text)),
+                );
+            }
+            tool_ok(join_diagnostics(rendered))
+        }
+        Err(error) => tool_error(&format!("could not check {path}: {error}")),
+    }
+}
+
+fn check_text(text: &str) -> String {
+    let file = SourceFile {
+        path: PathBuf::from(VIRTUAL_PATH),
+        text: text.to_owned(),
+    };
+    let analysis = analyze_files(std::slice::from_ref(&file));
+    let diagnostics = diagnostics_from_analysis(std::slice::from_ref(&file), &analysis);
+    join_diagnostics(
+        diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.render(text))
+            .collect(),
+    )
+}
+
+fn join_diagnostics(rendered: Vec<String>) -> String {
+    if rendered.is_empty() {
+        "no errors".to_owned()
+    } else {
+        rendered.join("\n")
+    }
+}
+
+fn heddle_format(args: Option<&Value>) -> Value {
+    match string_argument(args, "text") {
+        Ok(Some(text)) => tool_ok(formatted(text)),
+        Ok(None) => tool_error("argument text is required"),
+        Err(message) => tool_error(&message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::serve;
+    use serde_json::{Value, json};
+    use std::io::Cursor;
+
+    /// Runs NDJSON lines (a blank line is skipped by the server) to EOF and
+    /// returns the exit code plus the parsed response lines.
+    fn run(lines: &[&str]) -> (i32, Vec<Value>) {
+        let mut input = String::new();
+        for line in lines {
+            input.push_str(line);
+            input.push('\n');
+        }
+        run_input(&input)
+    }
+
+    fn run_messages(messages: &[Value]) -> (i32, Vec<Value>) {
+        let lines: Vec<String> = messages.iter().map(|message| message.to_string()).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        run(&refs)
+    }
+
+    fn run_input(input: &str) -> (i32, Vec<Value>) {
+        let mut output = Vec::new();
+        let code = serve(Cursor::new(input.as_bytes()), &mut output).expect("serve");
+        let text = String::from_utf8(output).expect("utf8 output");
+        let responses = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("json line"))
+            .collect();
+        (code, responses)
+    }
+
+    fn call(id: i32, name: &str, arguments: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+    }
+
+    fn tool_text(response: &Value) -> &str {
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content")
+    }
+
+    #[test]
+    fn initialize_echoes_supported_version_and_server_info() {
+        let (code, responses) = run_messages(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": "init-1",
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05"},
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": {"protocolVersion": "1999-01-01"},
+            }),
+        ]);
+        assert_eq!(code, 0);
+        assert_eq!(responses.len(), 2);
+        // The id is echoed exactly, preserving its type.
+        assert_eq!(responses[0]["id"], "init-1");
+        assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(
+            responses[0]["result"]["capabilities"]["tools"]["listChanged"],
+            false
+        );
+        assert_eq!(responses[0]["result"]["serverInfo"]["name"], "heddle-mcp");
+        assert_eq!(
+            responses[0]["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        // An unsupported requested version falls back to the default.
+        assert_eq!(responses[1]["result"]["protocolVersion"], "2025-06-18");
+    }
+
+    #[test]
+    fn tools_list_has_exactly_check_and_format() {
+        let (code, responses) = run_messages(&[json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+        })]);
+        assert_eq!(code, 0);
+        let tools = responses[0]["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "heddle_check");
+        assert_eq!(tools[1]["name"], "heddle_format");
+        let check_schema = &tools[0]["inputSchema"];
+        assert_eq!(check_schema["type"], "object");
+        assert!(check_schema["properties"]["text"].is_object());
+        assert!(check_schema["properties"]["path"].is_object());
+        let format_schema = &tools[1]["inputSchema"];
+        assert_eq!(format_schema["required"], json!(["text"]));
+        assert!(format_schema["properties"]["text"].is_object());
+    }
+
+    #[test]
+    fn format_formats_a_snippet_and_is_idempotent() {
+        let messy = "module demo\nfn f() -> f64 {1}\n";
+        let (code, responses) = run_messages(&[call(1, "heddle_format", json!({"text": messy}))]);
+        assert_eq!(code, 0);
+        assert_eq!(responses[0]["result"]["isError"], false);
+        let formatted = tool_text(&responses[0]).to_owned();
+        assert_ne!(formatted, messy);
+        assert!(formatted.contains("fn f() -> f64 {"), "{formatted}");
+
+        let (_, again) = run_messages(&[call(1, "heddle_format", json!({"text": formatted}))]);
+        assert_eq!(tool_text(&again[0]), formatted);
+    }
+
+    #[test]
+    fn check_clean_snippet_reports_no_errors() {
+        let (code, responses) = run_messages(&[call(
+            1,
+            "heddle_check",
+            json!({"text": "module demo\nfn f() -> f64 { 1 }\n"}),
+        )]);
+        assert_eq!(code, 0);
+        assert_eq!(responses[0]["result"]["isError"], false);
+        assert_eq!(tool_text(&responses[0]), "no errors");
+    }
+
+    #[test]
+    fn check_broken_snippet_reports_a_diagnostic() {
+        let (code, responses) = run_messages(&[call(
+            1,
+            "heddle_check",
+            json!({"text": "module demo\nfn f() -> f64 { \"?\" }\n"}),
+        )]);
+        assert_eq!(code, 0);
+        // Diagnostics are the payload, so the call itself did not fail.
+        assert_eq!(responses[0]["result"]["isError"], false);
+        let text = tool_text(&responses[0]);
+        assert!(text.contains("error"), "expected a diagnostic, got: {text}");
+    }
+
+    #[test]
+    fn check_without_text_or_path_is_a_tool_error() {
+        let (_, responses) = run_messages(&[call(1, "heddle_check", json!({}))]);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        assert!(tool_text(&responses[0]).contains("provide text or path"));
+    }
+
+    #[test]
+    fn unknown_tool_is_a_tool_error_not_a_protocol_error() {
+        let (_, responses) = run_messages(&[call(7, "heddle_build", json!({}))]);
+        assert_eq!(responses[0]["id"], 7);
+        assert!(responses[0]["error"].is_null(), "{:?}", responses[0]);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        assert!(tool_text(&responses[0]).contains("unknown tool"));
+    }
+
+    #[test]
+    fn unknown_method_is_a_json_rpc_error() {
+        let (_, responses) = run_messages(&[json!({
+            "jsonrpc": "2.0", "id": 3, "method": "resources/list"
+        })]);
+        assert_eq!(responses[0]["id"], 3);
+        assert_eq!(responses[0]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn notification_gets_no_response() {
+        let (code, responses) = run_messages(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        ]);
+        assert_eq!(code, 0);
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[1]["id"], 2);
+        assert_eq!(responses[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn malformed_line_is_a_parse_error_and_the_loop_continues() {
+        let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"}).to_string();
+        let (code, responses) = run(&["", "{not json", &ping]);
+        assert_eq!(code, 0);
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["id"], Value::Null);
+        assert_eq!(responses[0]["error"]["code"], -32700);
+        assert_eq!(responses[1]["id"], 9);
+        assert_eq!(responses[1]["result"], json!({}));
+    }
+}

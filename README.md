@@ -198,7 +198,10 @@ and every build is byte-for-byte reproducible.
 > which republishes diagnostics for the open documents while open-buffer overlays still
 > win; each file's parsed
 > syntax tree is also cached by path and text, so after an edit only changed or new files
-> are re-parsed before resolution and type checking run over the cached roots.
+> are re-parsed before resolution and type checking run over the cached roots. The
+> `heddle-mcp` binary is a minimal stdio MCP server (newline-delimited JSON) with
+> read-only `heddle_check` and `heddle_format` tools backed by the same
+> `heddle-driver` analysis and formatting; build/run tools are deferred.
 > See [`docs/PLAN.md`](docs/PLAN.md) for the phase gates.
 
 ## Why
