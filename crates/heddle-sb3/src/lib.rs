@@ -11,7 +11,7 @@ pub mod diff;
 pub mod model;
 
 use std::collections::BTreeMap;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::Path;
 
 use zip::write::SimpleFileOptions;
@@ -21,6 +21,16 @@ pub use assets::default_costume;
 pub use decompile::{Decompiled, decompile_bytes, decompile_project};
 pub use diff::{Change, ChangeKind, diff_projects};
 pub use model::{Block, Costume, Id, List, Meta, Project, Target, Variable};
+
+/// Largest accepted `project.json` entry, decompressed. Real projects are far
+/// smaller; the bound stops a crafted archive from expanding without limit.
+pub const MAX_PROJECT_JSON_BYTES: usize = 64 * 1024 * 1024;
+/// Largest accepted single asset entry, decompressed.
+pub const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
+/// Largest accepted sum of all asset entries, decompressed.
+pub const MAX_TOTAL_ASSET_BYTES: usize = 256 * 1024 * 1024;
+/// Largest accepted number of entries in one archive.
+pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 
 /// A project plus the asset bytes that travel with it.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,29 +117,62 @@ impl Sb3 {
     /// Returns an I/O error if the archive has no readable `project.json`.
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
         let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(io::Error::other)?;
+        if archive.len() > MAX_ARCHIVE_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "archive has {} entries, over the {MAX_ARCHIVE_ENTRIES} limit",
+                    archive.len()
+                ),
+            ));
+        }
 
-        let mut json = String::new();
-        archive
-            .by_name("project.json")
-            .map_err(io::Error::other)?
-            .read_to_string(&mut json)?;
-
-        let project: Project = serde_json::from_str(&json)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let project = read_project(&mut archive)?;
 
         let mut assets = BTreeMap::new();
+        let mut total = 0usize;
         for index in 0..archive.len() {
             let mut file = archive.by_index(index).map_err(io::Error::other)?;
             let name = file.name().to_owned();
             if name == "project.json" || name.ends_with('/') {
                 continue;
             }
-            let mut contents = Vec::new();
-            file.read_to_end(&mut contents)?;
+            if file.size() > MAX_ASSET_BYTES as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("asset `{name}` exceeds the {MAX_ASSET_BYTES}-byte limit"),
+                ));
+            }
+            let contents = read_capped(&mut file, MAX_ASSET_BYTES, "asset")?;
+            total = total.checked_add(contents.len()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("assets exceed the {MAX_TOTAL_ASSET_BYTES}-byte total limit"),
+                )
+            })?;
+            if total > MAX_TOTAL_ASSET_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("assets exceed the {MAX_TOTAL_ASSET_BYTES}-byte total limit"),
+                ));
+            }
             assets.insert(name, contents);
         }
 
         Ok(Self { project, assets })
+    }
+
+    /// Parses only `project.json` from `.sb3` bytes, without reading any asset
+    /// entry. Callers that work on the block graph alone (decompile, diff) use
+    /// this so a crafted archive's assets are never decompressed for them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the archive has no readable `project.json`, or
+    /// if that entry decompresses past [`MAX_PROJECT_JSON_BYTES`].
+    pub fn project_from_bytes(bytes: &[u8]) -> io::Result<Project> {
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(io::Error::other)?;
+        read_project(&mut archive)
     }
 
     /// Writes to a file.
@@ -140,6 +183,30 @@ impl Sb3 {
     pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
         std::fs::write(path, self.to_bytes()?)
     }
+}
+
+/// Reads a zip entry through a cap: at most `cap + 1` decompressed bytes are
+/// ever materialised, and one byte past the cap is an `InvalidData` error, so a
+/// small compressed entry cannot expand into an unbounded allocation.
+fn read_capped(reader: &mut impl Read, cap: usize, what: &str) -> io::Result<Vec<u8>> {
+    let mut contents = Vec::new();
+    reader.take(cap as u64 + 1).read_to_end(&mut contents)?;
+    if contents.len() > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{what} exceeds the {cap}-byte limit"),
+        ));
+    }
+    Ok(contents)
+}
+
+/// Reads and parses the `project.json` entry under [`MAX_PROJECT_JSON_BYTES`].
+fn read_project<R: Read + Seek>(archive: &mut ZipArchive<R>) -> io::Result<Project> {
+    let mut entry = archive.by_name("project.json").map_err(io::Error::other)?;
+    let bytes = read_capped(&mut entry, MAX_PROJECT_JSON_BYTES, "project.json")?;
+    let json = String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    serde_json::from_str(&json).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// The asset file name for some bytes: `{md5}.{extension}` is chosen by the caller, so
@@ -219,7 +286,7 @@ pub mod input {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sb3, input};
+    use super::{MAX_PROJECT_JSON_BYTES, Sb3, input, read_capped};
     use crate::model::Project;
     use std::io::Cursor;
     use zip::{DateTime, ZipArchive};
@@ -291,6 +358,45 @@ mod tests {
             r#"[3,"abc",[4,"0"]]"#
         );
         assert_eq!(input::block("abc").to_string(), r#"[2,"abc"]"#);
+    }
+
+    #[test]
+    fn oversized_project_json_is_rejected() {
+        use std::io::Write;
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        // One MiB past the cap, written to the archive in chunks so the test
+        // itself never holds the whole decompressed entry in one buffer.
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("project.json", options).expect("entry");
+        let chunk = [b' '; 1024 * 1024];
+        for _ in 0..(MAX_PROJECT_JSON_BYTES / chunk.len() + 1) {
+            writer.write_all(&chunk).expect("write");
+        }
+        let bytes = writer.finish().expect("zip").into_inner();
+
+        let error = Sb3::from_bytes(&bytes).expect_err("oversized project.json");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn read_capped_rejects_past_the_cap_and_accepts_at_it() {
+        let mut over = Cursor::new(vec![0u8; 5]);
+        let error = read_capped(&mut over, 4, "entry").expect_err("one past the cap");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+
+        let mut exact = Cursor::new(vec![0u8; 4]);
+        assert_eq!(
+            read_capped(&mut exact, 4, "entry")
+                .expect("at the cap")
+                .len(),
+            4
+        );
     }
 
     #[test]

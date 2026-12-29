@@ -268,8 +268,8 @@ struct RowScan {
 ///
 /// Returns the underlying I/O or format error if the archive cannot be read.
 pub fn decompile_bytes(bytes: &[u8]) -> io::Result<Decompiled> {
-    let sb3 = Sb3::from_bytes(bytes)?;
-    Ok(decompile_project(&sb3.project))
+    let project = Sb3::project_from_bytes(bytes)?;
+    Ok(decompile_project(&project))
 }
 
 /// Decompiles an already-parsed project.
@@ -423,6 +423,7 @@ pub fn decompile_project(project: &Project) -> Decompiled {
             ret_var: None,
             ret_struct: None,
             depth: 0,
+            expr_depth: 0,
         };
         emitter.target();
         if target.is_stage {
@@ -542,6 +543,9 @@ struct Emitter<'a> {
     ret_var: Option<String>,
     ret_struct: Option<FnReturn>,
     depth: usize,
+    /// Reporter nesting depth, counted separately from statement nesting so a
+    /// mutually-referencing pair of reporters cannot recurse without bound.
+    expr_depth: usize,
 }
 
 impl Emitter<'_> {
@@ -931,7 +935,12 @@ impl Emitter<'_> {
         if let Some(function) = &struct_fn {
             let param_names: BTreeSet<&str> =
                 function.argumentnames.iter().map(String::as_str).collect();
+            let mut visited: BTreeSet<Id> = BTreeSet::new();
             while let Some(next_id) = &start {
+                if !visited.insert(next_id.clone()) {
+                    self.warn("cycle in block chain; stopped");
+                    break;
+                }
                 let Some(copy) = self.target.blocks.get(next_id) else {
                     break;
                 };
@@ -963,8 +972,15 @@ impl Emitter<'_> {
 
         let body_start = self.out.len();
         let mut cursor = start;
+        // A crafted archive can point `next` backwards; a statement chain is
+        // linear, so revisiting a block means the chain cycles.
+        let mut visited: BTreeSet<Id> = BTreeSet::new();
         while let Some(id) = cursor {
             if stop == Some(id.as_str()) {
+                break;
+            }
+            if !visited.insert(id.clone()) {
+                self.warn("cycle in block chain; stopped");
                 break;
             }
             let Some(block) = self.target.blocks.get(&id).cloned() else {
@@ -1516,6 +1532,20 @@ impl Emitter<'_> {
     }
 
     fn block_expression(&mut self, id: &str) -> String {
+        // Reporters reference each other by id, so two blocks can name each
+        // other as operands; the depth guard turns that cycle into a warning
+        // and a placeholder instead of a stack overflow.
+        if self.expr_depth > 64 {
+            self.warn("expression nesting too deep; stopped");
+            return "0.0".to_owned();
+        }
+        self.expr_depth += 1;
+        let rendered = self.block_expression_inner(id);
+        self.expr_depth -= 1;
+        rendered
+    }
+
+    fn block_expression_inner(&mut self, id: &str) -> String {
         let Some(block) = self.target.blocks.get(id).cloned() else {
             return "0.0".to_owned();
         };
@@ -1766,7 +1796,7 @@ impl Emitter<'_> {
         for (name, value) in &repeat.inputs {
             if matches!(name.as_str(), "SUBSTACK" | "SUBSTACK2") {
                 if let Some(first_id) = value_block_id(value) {
-                    collect_chain(self.target, &first_id, &mut construct);
+                    collect_chain(self.target, &first_id, &mut construct, 0);
                 }
             } else {
                 collect_reporters(self.target, Some(value), &mut construct);
@@ -1843,7 +1873,12 @@ impl Emitter<'_> {
         }
         let mut adds = Vec::new();
         let mut cursor = clear.next.clone();
+        let mut visited: BTreeSet<Id> = BTreeSet::new();
         while let Some(id) = cursor.clone() {
+            if !visited.insert(id.clone()) {
+                self.warn("cycle in block chain; stopped");
+                break;
+            }
             let Some(block) = self.target.blocks.get(&id).cloned() else {
                 cursor = None;
                 break;
@@ -2030,7 +2065,7 @@ impl Emitter<'_> {
         for (name, value) in &repeat.inputs {
             if matches!(name.as_str(), "SUBSTACK" | "SUBSTACK2") {
                 if let Some(first_id) = value_block_id(value) {
-                    collect_chain(self.target, &first_id, &mut construct);
+                    collect_chain(self.target, &first_id, &mut construct, 0);
                 }
             } else {
                 collect_reporters(self.target, Some(value), &mut construct);
@@ -2165,7 +2200,7 @@ impl Emitter<'_> {
         for (name, value) in &repeat.inputs {
             if matches!(name.as_str(), "SUBSTACK" | "SUBSTACK2") {
                 if let Some(first_id) = value_block_id(value) {
-                    collect_chain(self.target, &first_id, &mut construct);
+                    collect_chain(self.target, &first_id, &mut construct, 0);
                 }
             } else {
                 collect_reporters(self.target, Some(value), &mut construct);
@@ -3314,8 +3349,13 @@ impl Emitter<'_> {
         let width = columns.len();
         let mut chain = vec![first.clone()];
         let mut next = first.next.clone();
+        let mut visited: BTreeSet<Id> = BTreeSet::new();
         while chain.len() < width {
             let id = next.clone()?;
+            if !visited.insert(id.clone()) {
+                self.warn("cycle in block chain; stopped");
+                return None;
+            }
             let block = self.target.blocks.get(&id)?.clone();
             if block.opcode != "data_addtolist" || self.packed_group(&block) != Some(group) {
                 return None;
@@ -3781,7 +3821,7 @@ fn match_value_if_branch(
         Some(_) => {}
         None => *temps = Some(names),
     }
-    collect_chain(target, &first, construct);
+    collect_chain(target, &first, construct, 0);
     if store_start == 0 {
         return Some(ValueIfBranch::Store(stores));
     }
@@ -5333,7 +5373,11 @@ fn add_order(target: &Target, columns: &[(String, String)]) -> Option<Vec<String
         }
         let mut run = Vec::new();
         let mut cursor = Some((*id).clone());
+        let mut visited: BTreeSet<Id> = BTreeSet::new();
         while let Some(current) = cursor {
+            if !visited.insert(current.clone()) {
+                break;
+            }
             let Some(block) = target.blocks.get(&current) else {
                 break;
             };
@@ -5413,7 +5457,11 @@ fn deletealls_complete(target: &Target, columns: &[(String, String)]) -> bool {
         }
         let mut run = Vec::new();
         let mut cursor = Some((*id).clone());
+        let mut visited: BTreeSet<Id> = BTreeSet::new();
         while let Some(current) = cursor {
+            if !visited.insert(current.clone()) {
+                break;
+            }
             let Some(block) = target.blocks.get(&current) else {
                 break;
             };
@@ -5474,7 +5522,11 @@ fn deletes_complete(target: &Target, columns: &[(String, String)]) -> bool {
         }
         let mut run: Vec<&Block> = Vec::new();
         let mut cursor = Some((*id).clone());
+        let mut visited: BTreeSet<Id> = BTreeSet::new();
         while let Some(current) = cursor {
+            if !visited.insert(current.clone()) {
+                break;
+            }
             let Some(block) = target.blocks.get(&current) else {
                 break;
             };
@@ -6371,7 +6423,12 @@ fn collect_reporters(target: &Target, value: Option<&Value>, out: &mut BTreeSet<
     }
 }
 
-fn collect_chain(target: &Target, first: &str, out: &mut BTreeSet<Id>) {
+fn collect_chain(target: &Target, first: &str, out: &mut BTreeSet<Id>, depth: usize) {
+    // A crafted substack can point back at an ancestor; nesting depth (not the
+    // capped chain walk below) is what bounds that recursion.
+    if depth > 64 {
+        return;
+    }
     let mut cursor = Some(first.to_owned());
     for _ in 0..4096 {
         let Some(id) = cursor else {
@@ -6384,7 +6441,7 @@ fn collect_chain(target: &Target, first: &str, out: &mut BTreeSet<Id>) {
         for (name, value) in &block.inputs {
             if matches!(name.as_str(), "SUBSTACK" | "SUBSTACK2") {
                 if let Some(first_id) = value_block_id(value) {
-                    collect_chain(target, &first_id, out);
+                    collect_chain(target, &first_id, out, depth + 1);
                 }
             } else {
                 collect_reporters(target, Some(value), out);
@@ -7729,5 +7786,87 @@ mod tests {
         assert!(source.contains("var a_y: f64\n"), "{source}");
         let parsed = heddle_syntax::parse(source);
         assert!(parsed.ok(), "{:?}\n{source}", parsed.errors());
+    }
+
+    #[test]
+    fn cyclic_next_chain_stops_with_a_warning() {
+        let mut sprite = Target::sprite("Cat", 1);
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+        hat.next = Some("a".to_owned());
+
+        let mut a = Block::new("looks_say");
+        a.inputs
+            .insert("MESSAGE".to_owned(), json!([1, [10, "hello"]]));
+        a.parent = Some("h".to_owned());
+        a.next = Some("b".to_owned());
+
+        let mut b = Block::new("looks_say");
+        b.inputs
+            .insert("MESSAGE".to_owned(), json!([1, [10, "hello"]]));
+        b.parent = Some("a".to_owned());
+        b.next = Some("a".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("a".to_owned(), a);
+        sprite.blocks.insert("b".to_owned(), b);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        assert!(
+            decompiled.source.contains("say(\"hello\")"),
+            "{}",
+            decompiled.source
+        );
+        assert!(
+            decompiled.warnings.iter().any(|w| w.contains("cycle")),
+            "{:?}",
+            decompiled.warnings
+        );
+    }
+
+    #[test]
+    fn mutually_referencing_reporters_stop_with_a_warning() {
+        let mut sprite = Target::sprite("Cat", 1);
+
+        let mut hat = Block::hat("event_whenflagclicked", 0, 0);
+        hat.top_level = true;
+        hat.next = Some("s".to_owned());
+
+        let mut say = Block::new("looks_say");
+        say.inputs
+            .insert("MESSAGE".to_owned(), json!([3, "ra", [10, ""]]));
+        say.parent = Some("h".to_owned());
+
+        let mut a = Block::new("operator_add");
+        a.inputs.insert("NUM1".to_owned(), json!([2, "rb"]));
+        a.inputs.insert("NUM2".to_owned(), input::number(1.0));
+        a.parent = Some("s".to_owned());
+
+        let mut b = Block::new("operator_add");
+        b.inputs.insert("NUM1".to_owned(), json!([2, "ra"]));
+        b.inputs.insert("NUM2".to_owned(), input::number(1.0));
+        b.parent = Some("ra".to_owned());
+
+        sprite.blocks.insert("h".to_owned(), hat);
+        sprite.blocks.insert("s".to_owned(), say);
+        sprite.blocks.insert("ra".to_owned(), a);
+        sprite.blocks.insert("rb".to_owned(), b);
+
+        let project = Project {
+            targets: vec![Target::stage(), sprite],
+            ..Project::default()
+        };
+        let decompiled = decompile_project(&project);
+        assert!(decompiled.source.contains("say("), "{}", decompiled.source);
+        assert!(
+            decompiled.warnings.iter().any(|w| w.contains("too deep")),
+            "{:?}",
+            decompiled.warnings
+        );
     }
 }
