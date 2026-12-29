@@ -6,6 +6,11 @@
 
 use std::io::{self, BufRead, Write};
 
+/// Largest accepted message body. A larger `Content-Length` is rejected
+/// before allocation, so a hostile or broken peer cannot force a huge
+/// allocation by declaring one.
+const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Reads `Content-Length` framed messages from a buffered stream.
 #[derive(Debug)]
 pub struct FrameReader<R> {
@@ -26,7 +31,8 @@ impl<R: BufRead> FrameReader<R> {
     /// # Errors
     ///
     /// Returns `InvalidData` for a malformed header, a missing or unparsable
-    /// `Content-Length`, a truncated body, or a body that is not UTF-8.
+    /// `Content-Length`, a `Content-Length` over the size cap, a truncated
+    /// body, or a body that is not UTF-8.
     pub fn read_message(&mut self) -> io::Result<Option<String>> {
         let mut length: Option<usize> = None;
         let mut saw_header = false;
@@ -61,6 +67,9 @@ impl<R: BufRead> FrameReader<R> {
         }
 
         let length = length.ok_or_else(|| invalid("missing Content-Length header"))?;
+        if length > MAX_MESSAGE_BYTES {
+            return Err(invalid("message too large"));
+        }
         let mut body = vec![0_u8; length];
         self.reader.read_exact(&mut body)?;
         String::from_utf8(body)
@@ -147,6 +156,15 @@ mod tests {
         )));
         let error = reader.read_message().expect_err("error");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rejects_a_content_length_over_the_cap_without_allocating() {
+        let framed = format!("Content-Length: {}\r\n\r\n", super::MAX_MESSAGE_BYTES + 1);
+        let mut reader = FrameReader::new(BufReader::new(Cursor::new(framed.into_bytes())));
+        let error = reader.read_message().expect_err("error");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("message too large"), "{error}");
     }
 
     #[test]

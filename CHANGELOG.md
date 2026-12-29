@@ -20,6 +20,16 @@ and backward-compatible fixes bump the patch version.
   struct name in a `TypeRef` annotation now resolves to the struct declaration's
   location, the same as following a struct-annotated local or parameter.
 
+### Fixed
+
+- **Untrusted input no longer crashes the tools.** Deeply nested `.hd` expressions
+  get a `nested too deeply` diagnostic instead of a stack overflow; `.sb3`
+  decompression is size-capped and cyclic block chains in the decompiler warn
+  instead of hanging; oversized LSP/MCP messages are rejected before allocation;
+  `heddle_check` paths must stay inside the working directory; and CLI
+  `check`/`fmt` reject unknown options while `build`/`decompile` reject a
+  valueless `--out`, instead of silently ignoring them.
+
 ## [0.1.0] - 2026-12-24
 
 First release: the compiler, command-line toolchain and language server as they

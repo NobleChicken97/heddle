@@ -1,7 +1,7 @@
 //! NDJSON stdio MCP server: one JSON-RPC message per line on stdin/stdout.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
 use heddle_driver::{
@@ -13,23 +13,46 @@ const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "202
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 /// Virtual path for single-file `text` checks; diagnostics render against it.
 const VIRTUAL_PATH: &str = "<mcp>.hd";
+/// Largest accepted request line: reading stops at this many bytes plus one,
+/// so an unterminated line cannot grow a buffer without bound.
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Serves MCP requests read line by line until EOF, returning 0.
 ///
 /// Malformed lines get a `-32700` parse-error response and the loop continues;
 /// notifications (no `id` field) get no reply. Responses are flushed per
-/// message.
+/// message. Lines over `MAX_LINE_BYTES` get the same parse-error response
+/// without being buffered whole.
 ///
 /// # Errors
 ///
 /// Returns the first I/O error from reading requests or writing responses.
-pub fn serve<R: BufRead, W: Write>(reader: R, mut writer: W) -> io::Result<i32> {
-    for line in reader.lines() {
-        let line = line?;
+pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<i32> {
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .by_ref()
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            // Capped read: the rest of this oversized line stays in the stream
+            // and is read next iteration, where it fails JSON parsing on its
+            // own. That is acceptable; the important part is not buffering or
+            // acting on an unbounded line.
+            write_response(
+                &mut writer,
+                &error_response(&Value::Null, -32700, "parse error"),
+            )?;
+            continue;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
             continue;
         }
-        let request: Value = match serde_json::from_str(&line) {
+        let request: Value = match serde_json::from_str(line) {
             Ok(request) => request,
             Err(_) => {
                 write_response(
@@ -102,7 +125,8 @@ fn tools_list_result() -> Value {
                 "description": "Check Heddle source with the whole-project analysis used by `heddle check`. \
                     Give `text` for a single in-memory file (named <mcp>.hd; imports and other modules \
                     cannot resolve in single-file mode, so use `path` for a project) or `path` for a \
-                    file or directory checked as a whole workspace. If both are given, `text` wins. \
+                    file or directory checked as a whole workspace. `path` must be inside the current \
+                    working directory. If both are given, `text` wins. \
                     Rendered diagnostics are the payload: they come back as text with isError false \
                     (isError true only when the check itself could not run). A clean check returns \
                     \"no errors\".",
@@ -115,7 +139,7 @@ fn tools_list_result() -> Value {
                         },
                         "path": {
                             "type": "string",
-                            "description": "Path to a .hd file or a directory, checked as a whole workspace."
+                            "description": "Path to a .hd file or a directory inside the current working directory, checked as a whole workspace."
                         }
                     }
                 }
@@ -204,6 +228,9 @@ fn heddle_check(args: Option<&Value>) -> Value {
     let Some(path) = path else {
         return tool_error("provide text or path");
     };
+    if let Err(message) = path_inside_current_dir(path) {
+        return tool_error(&message);
+    }
     match check_workspace_files_with(PathBuf::from(path), &BTreeMap::new()) {
         Ok(files) => {
             let mut rendered = Vec::new();
@@ -217,6 +244,26 @@ fn heddle_check(args: Option<&Value>) -> Value {
             tool_ok(join_diagnostics(rendered))
         }
         Err(error) => tool_error(&format!("could not check {path}: {error}")),
+    }
+}
+
+/// Validates that `path` resolves inside the current working directory.
+///
+/// Both sides are canonicalized (on Windows that yields `\\?\` verbatim
+/// paths on both sides), so a plain `starts_with` component check is sound.
+/// A nonexistent path fails canonicalization and reports like a check that
+/// could not run, matching the existing `could not check ...` wording.
+fn path_inside_current_dir(path: &str) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(PathBuf::from(path))
+        .map_err(|error| format!("could not check {path}: {error}"))?;
+    let cwd =
+        std::env::current_dir().map_err(|error| format!("could not check {path}: {error}"))?;
+    let canonical_cwd =
+        std::fs::canonicalize(&cwd).map_err(|error| format!("could not check {path}: {error}"))?;
+    if canonical.starts_with(&canonical_cwd) {
+        Ok(())
+    } else {
+        Err("path must be inside the current working directory".to_owned())
     }
 }
 
@@ -432,6 +479,43 @@ mod tests {
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[1]["id"], 2);
         assert_eq!(responses[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn oversized_line_is_a_parse_error_and_the_loop_continues() {
+        // The capped first read is a parse error, the leftover bytes plus
+        // newline are a second parse error, then a normal request answers.
+        let mut input = "x".repeat(super::MAX_LINE_BYTES + 2);
+        input.push('\n');
+        let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"}).to_string();
+        input.push_str(&ping);
+        input.push('\n');
+        let (code, responses) = run_input(&input);
+        assert_eq!(code, 0);
+        assert_eq!(responses.len(), 3);
+        assert_eq!(responses[0]["error"]["code"], -32700);
+        assert_eq!(responses[1]["error"]["code"], -32700);
+        assert_eq!(responses[2]["id"], 9);
+        assert_eq!(responses[2]["result"], json!({}));
+    }
+
+    #[test]
+    fn check_path_outside_current_dir_is_rejected() {
+        let outside = std::env::temp_dir();
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_check",
+            json!({"path": outside.to_string_lossy()}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        assert!(tool_text(&responses[0]).contains("inside the current working directory"));
+    }
+
+    #[test]
+    fn check_path_inside_current_dir_is_accepted() {
+        // The test process runs in the crate directory, so "." is inside it.
+        let (_, responses) = run_messages(&[call(1, "heddle_check", json!({"path": "."}))]);
+        assert_eq!(responses[0]["result"]["isError"], false);
     }
 
     #[test]

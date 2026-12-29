@@ -101,12 +101,16 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
     while index < args.len() {
         match args[index].as_str() {
-            "--out" | "-o" => {
-                if let Some(value) = args.get(index + 1) {
+            "--out" | "-o" => match args.get(index + 1) {
+                Some(value) => {
                     out = PathBuf::from(value);
                     index += 1;
                 }
-            }
+                None => {
+                    eprintln!("heddle: {} expects a path", args[index]);
+                    return ExitCode::FAILURE;
+                }
+            },
             "--manifest" => match args.get(index + 1) {
                 Some(value) => {
                     manifest_path = Some(PathBuf::from(value));
@@ -1331,12 +1335,16 @@ fn cmd_decompile(args: &[String]) -> ExitCode {
 
     while index < args.len() {
         match args[index].as_str() {
-            "--out" | "-o" => {
-                if let Some(value) = args.get(index + 1) {
+            "--out" | "-o" => match args.get(index + 1) {
+                Some(value) => {
                     out = Some(PathBuf::from(value));
                     index += 1;
                 }
-            }
+                None => {
+                    eprintln!("heddle: {} expects a path", args[index]);
+                    return ExitCode::FAILURE;
+                }
+            },
             other => input = Some(PathBuf::from(other)),
         }
         index += 1;
@@ -1442,12 +1450,18 @@ fn collect(args: &[String]) -> Result<Vec<PathBuf>, String> {
 }
 
 fn cmd_check(args: &[String]) -> ExitCode {
-    let show_effects = args.iter().any(|arg| arg == "--effects");
-    let roots: Vec<String> = args
-        .iter()
-        .filter(|arg| !arg.starts_with("--"))
-        .cloned()
-        .collect();
+    let mut show_effects = false;
+    let mut roots: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--effects" => show_effects = true,
+            other if other.starts_with("--") => {
+                eprintln!("heddle: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+            other => roots.push(other.to_owned()),
+        }
+    }
 
     let files = match collect(&roots) {
         Ok(files) => files,
@@ -1514,12 +1528,18 @@ fn cmd_check(args: &[String]) -> ExitCode {
 }
 
 fn cmd_fmt(args: &[String]) -> ExitCode {
-    let check_only = args.iter().any(|arg| arg == "--check");
-    let roots: Vec<String> = args
-        .iter()
-        .filter(|arg| !arg.starts_with("--"))
-        .cloned()
-        .collect();
+    let mut check_only = false;
+    let mut roots: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            other if other.starts_with("--") => {
+                eprintln!("heddle: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+            other => roots.push(other.to_owned()),
+        }
+    }
 
     let files = match collect(&roots) {
         Ok(files) => files,
@@ -1569,8 +1589,9 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        BenchRow, TestSpec, bench_json, interpret_tests, json_string, optimize_ir,
-        passes_from_manifest, run_steps, select_tests, unknown_manifest_marks,
+        BenchRow, TestSpec, bench_json, cmd_build, cmd_check, cmd_decompile, cmd_fmt,
+        interpret_tests, json_string, optimize_ir, passes_from_manifest, run_steps, select_tests,
+        unknown_manifest_marks,
     };
     use heddle_codegen::{Options, compile_with};
     use heddle_hir::{Source as HirSource, analyze};
@@ -1926,6 +1947,46 @@ mod tests {
     #[test]
     fn bench_json_is_null_without_a_measurement() {
         assert_eq!(bench_json(None), "null");
+    }
+
+    fn argument_vec(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn check_rejects_an_unknown_long_option() {
+        assert_eq!(
+            cmd_check(&argument_vec(&["--bogus", "std"])),
+            std::process::ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn fmt_rejects_an_unknown_long_option() {
+        assert_eq!(
+            cmd_fmt(&argument_vec(&["--chek", "std"])),
+            std::process::ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn build_rejects_a_valueless_out_option() {
+        assert_eq!(
+            cmd_build(&argument_vec(&["examples", "--out"])),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(
+            cmd_build(&argument_vec(&["examples", "-o"])),
+            std::process::ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn decompile_rejects_a_valueless_out_option() {
+        assert_eq!(
+            cmd_decompile(&argument_vec(&["input.sb3", "--out"])),
+            std::process::ExitCode::FAILURE
+        );
     }
 
     #[test]

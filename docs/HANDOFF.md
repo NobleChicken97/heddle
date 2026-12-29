@@ -1,20 +1,25 @@
 # Session handoff
 
-> **Wrap-up 2026-12-29 — read this first.**
-> - **Safe state:** code state `c224e74` plus this slice uncommitted in the working tree
->   (not yet pushed or CI-verified). Latest verified push is `c224e74`
->   (`feat(lsp): typeDefinition resolves struct names in annotations`) with
->   CI run 52584283931 green. Docs-only pushes skip CI (`paths-ignore` below), so this
->   code fix and HANDOFF refresh must land in the same push for CI to actually run on
->   them. 400 tests. Quick check: `cargo test --workspace`; the full gate is
->   `AGENTS.md` §4.
+> **Wrap-up 2026-12-30 — read this first.**
+> - **Safe state:** code state `f2909b8` plus the robustness fixes below in three
+>   commits (parser depth cap, sb3/decompiler input guards, transport caps + CLI flag
+>   errors), pending push verification. Latest verified push before them is `f2909b8`
+>   (`feat(mcp): stdio MCP server with heddle_check and heddle_format`) with CI run
+>   52586019302 green. 419 tests. Quick check: `cargo test --workspace`; the full gate
+>   is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
 >   workflow, annotated tag `v0.1.0` on `eb6fdcd`, and the GitHub Release published as
 >   latest with the CLI tarball, examples `.sb3` and checksum file (checksums verified).
->   This slice adds `heddle-mcp` slice 1: a stdio NDJSON MCP server with read-only
->   `heddle_check` + `heddle_format` tools (on `c224e74`, which itself adds
->   `textDocument/typeDefinition` on a struct name).
+>   `f2909b8` adds `heddle-mcp` slice 1 (stdio NDJSON server, read-only
+>   `heddle_check` + `heddle_format`); the robustness commits after it cap parser
+>   nesting (256), bound `.sb3` decompression and decompiler chain walks, cap
+>   LSP/MCP message sizes, confine MCP `path` checks to the working directory,
+>   and make CLI unknown options / valueless `--out` hard errors. Found by a
+>   `ponytail-audit` pass and a diff-mode `security-audit` of `f2909b8` (2 low
+>   findings, both fixed). Deferred from that audit: LSP file-list caching,
+>   LineIndex reuse in hot paths, shared JSON-RPC envelope, dead-API deletion,
+>   VM harness timeout.
 > - **Automation:** none. The `heddle-continuous` automation was deleted on 2026-12-17
 >   and does not run. Development resumes only on user request; do not recreate an
 >   automation without asking first.
@@ -28,7 +33,7 @@
 > - **Watch before trusting any diff:** `tools/vm-probe/diff.js` must call `vm.start()`.
 >   Without it the threads never run and comparisons pass vacuously (AGENTS.md §11).
 
-Last updated: 2026-12-29 (Asia/Kolkata).
+Last updated: 2026-12-30 (Asia/Kolkata).
 
 This file is the resume point. It records what is true right now, what was verified how,
 and what to do next. Keep it short enough to read first and specific enough to act on.
@@ -81,9 +86,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 400 tests: 42 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 25 cli, 37 sb3, 11 vmt, 12 driver, 5 pkg,
-  64 lsp (62 unit plus the 2 stdio processes), 11 mcp (10 unit plus the 1 stdio process).
+- 419 tests: 49 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 29 cli, 41 sb3, 11 vmt, 12 driver, 5 pkg,
+  65 lsp (63 unit plus the 2 stdio processes), 14 mcp (13 unit plus the 1 stdio process).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -262,6 +267,18 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **Robustness: untrusted-input guards everywhere a file or message enters.** The
+  parser caps expression/type/if nesting at 256 (shared counter, iterative wraps
+  count too) and reports `nested too deeply` instead of overflowing the stack on
+  10⁴-deep input; `Sb3::from_bytes` caps decompression (64 MiB project.json,
+  64 MiB per asset, 256 MiB total, 10,000 entries) and the decompiler gained
+  visited-set cycle guards on statement/run chains plus a reporter-depth cap, so a
+  crafted `.sb3` warns instead of hanging; decompile reads via the new
+  project-only `Sb3::project_from_bytes`. The LSP transport rejects bodies over
+  32 MiB before allocating and the MCP loop caps lines at 16 MiB; MCP `path`
+  checks must canonicalize inside the working directory. CLI `check`/`fmt` reject
+  unknown `--*` options and `build`/`decompile` reject a valueless `--out` instead
+  of ignoring them. Each fix landed RED-first with a regression test (419 tests).
 - **M10 slice 1: `heddle-mcp` stdio MCP server.** The stub crate is now a real binary
   speaking newline-delimited JSON-RPC over stdio: `initialize` (echoes a supported
   `protocolVersion` — 2024-11-05/2025-03-26/2025-06-18 — else falls back to
