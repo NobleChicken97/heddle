@@ -9,7 +9,12 @@ repository.workspace = true
 description = "Incremental compilation driver and query database."
 
 [dependencies]
+heddle-codegen = { path = "../heddle-codegen" }
 heddle-hir = { path = "../heddle-hir" }
+heddle-ir = { path = "../heddle-ir" }
+heddle-opt = { path = "../heddle-opt" }
+heddle-pkg = { path = "../heddle-pkg" }
+heddle-sb3 = { path = "../heddle-sb3" }
 heddle-syntax = { path = "../heddle-syntax" }
 
 [lints]

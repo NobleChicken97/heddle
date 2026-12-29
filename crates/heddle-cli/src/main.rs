@@ -221,26 +221,7 @@ fn manifest_root(roots: &[String]) -> PathBuf {
 
 /// Builds the IR pass configuration from a manifest.
 fn passes_from_manifest(manifest: &heddle_pkg::Manifest, hoist: bool) -> heddle_opt::Passes {
-    let mut private_variables = heddle_opt::PrivateVariables::new();
-    for (target, variable) in manifest.private_variables() {
-        private_variables.insert(target, variable);
-    }
-    let mut private_lists = heddle_opt::PrivateLists::new();
-    for (target, list) in manifest.private_lists() {
-        private_lists.insert(target, list);
-    }
-    heddle_opt::Passes {
-        hoist,
-        private_variables,
-        private_lists,
-    }
-}
-
-/// Adds `message` unless the same diagnostic was already recorded.
-fn push_unique(messages: &mut Vec<String>, message: String) {
-    if !messages.contains(&message) {
-        messages.push(message);
-    }
+    heddle_driver::passes_from_manifest(manifest, hoist)
 }
 
 /// Manifest marks that name no target, variable or list in the compiled project.
@@ -251,57 +232,7 @@ fn unknown_manifest_marks(
     project: &heddle_ir::ProjectIr,
     passes: &heddle_opt::Passes,
 ) -> Vec<String> {
-    let mut messages = Vec::new();
-    for (target_name, variable_name) in passes.private_variables.iter() {
-        let matching_targets: Vec<&heddle_ir::TargetIr> = project
-            .targets
-            .iter()
-            .filter(|target| target.name == target_name)
-            .collect();
-        if matching_targets.is_empty() {
-            push_unique(
-                &mut messages,
-                format!("manifest marks unknown target `{target_name}`"),
-            );
-            continue;
-        }
-        let declared = matching_targets.iter().any(|target| {
-            target
-                .variables
-                .values()
-                .any(|variable| variable.name == variable_name)
-        });
-        if !declared {
-            push_unique(
-                &mut messages,
-                format!("manifest marks unknown variable `{target_name}.{variable_name}`"),
-            );
-        }
-    }
-    for (target_name, list_name) in passes.private_lists.iter() {
-        let matching_targets: Vec<&heddle_ir::TargetIr> = project
-            .targets
-            .iter()
-            .filter(|target| target.name == target_name)
-            .collect();
-        if matching_targets.is_empty() {
-            push_unique(
-                &mut messages,
-                format!("manifest marks unknown target `{target_name}`"),
-            );
-            continue;
-        }
-        let declared = matching_targets
-            .iter()
-            .any(|target| target.lists.values().any(|list| list.name == list_name));
-        if !declared {
-            push_unique(
-                &mut messages,
-                format!("manifest marks unknown list `{target_name}.{list_name}`"),
-            );
-        }
-    }
-    messages
+    heddle_driver::unknown_manifest_marks(project, passes)
 }
 
 /// One `test` block as the runner needs it: what to report and how long it may run.
@@ -317,6 +248,7 @@ struct TestSpec {
 ///
 /// Filters by the same predicate [`heddle_codegen`] uses, so the expected names and the
 /// step budget always describe exactly the tests the compiled project contains.
+#[cfg(test)]
 fn select_tests(tests: &[heddle_hir::TestDef], filter: Option<&str>) -> Vec<TestSpec> {
     tests
         .iter()
@@ -365,90 +297,49 @@ fn build_project(
         }
     }
 
-    let hir_sources: Vec<HirSource<'_>> = sources
-        .iter()
-        .map(|file| HirSource {
-            path: file.path.to_str().unwrap_or("?"),
-            text: &file.text,
-        })
-        .collect();
-
-    let analysis = analyze(&hir_sources);
-    if !analysis.diagnostics.is_empty() {
-        for diagnostic in &analysis.diagnostics {
-            let file = &sources[diagnostic.file];
-            let (line, column) =
-                LineIndex::new(&file.text).line_col(&file.text, diagnostic.span.start());
-            println!(
-                "{}:{line}:{column}: error: {}",
-                file.path.display(),
-                diagnostic.message
-            );
-        }
-        return Err(ExitCode::FAILURE);
-    }
-
-    if let Some(filter) = test_filter {
-        let selected = select_tests(&analysis.project.tests, Some(filter));
-        if !analysis.project.tests.is_empty() && selected.is_empty() {
-            eprintln!("heddle: no test name contains `{filter}`");
-            return Err(ExitCode::FAILURE);
-        }
-    }
-
-    let parses: Vec<heddle_syntax::Parse> = sources.iter().map(|file| parse(&file.text)).collect();
-    let output = compile_with(
-        &analysis.project,
-        &parses,
-        Options {
+    let built = match heddle_driver::build_sources(
+        &sources,
+        &heddle_driver::BuildOptions {
             optimize,
             test_mode,
             test_filter: test_filter.map(str::to_owned),
+            passes,
         },
-    );
-
-    if !output.diagnostics.is_empty() {
-        for diagnostic in &output.diagnostics {
-            let file = &sources[diagnostic.file];
-            let (line, column) =
-                LineIndex::new(&file.text).line_col(&file.text, diagnostic.span.start());
-            println!(
-                "{}:{line}:{column}: error: {}",
-                file.path.display(),
-                diagnostic.message
-            );
+    ) {
+        Ok(built) => built,
+        Err(heddle_driver::BuildError::Diagnostics(diagnostics)) => {
+            for diagnostic in &diagnostics {
+                let text = sources
+                    .iter()
+                    .find(|file| file.path == diagnostic.path)
+                    .map_or("", |file| file.text.as_str());
+                println!("{}", diagnostic.render(text));
+            }
+            return Err(ExitCode::FAILURE);
         }
-        return Err(ExitCode::FAILURE);
-    }
-
-    let map_files: Vec<String> = sources
-        .iter()
-        .map(|file| file.path.display().to_string())
-        .collect();
-
-    let mut project = output.project;
-    let unknown = unknown_manifest_marks(&project, &passes);
-    if !unknown.is_empty() {
-        for message in &unknown {
-            eprintln!("heddle: {message}");
+        Err(heddle_driver::BuildError::Messages(messages)) => {
+            for message in &messages {
+                eprintln!("heddle: {message}");
+            }
+            return Err(ExitCode::FAILURE);
         }
-        return Err(ExitCode::FAILURE);
-    }
-    let (pass_stats, source_map) = optimize_ir(&mut project, passes);
-    let blocks = project.block_count();
-    let sb3 = Sb3 {
-        project: project.to_project(),
-        assets: output.assets,
     };
 
     Ok(Built {
-        sb3,
-        map_json: source_map.to_json(&map_files),
-        blocks,
-        stats: output.stats,
-        hoisted: pass_stats.hoisted,
-        pruned: pass_stats.pruned_variables + pass_stats.pruned_lists,
-        tests: select_tests(&analysis.project.tests, test_filter),
+        sb3: built.sb3,
+        map_json: built.map_json,
+        blocks: built.blocks,
+        stats: built.stats,
+        hoisted: built.hoisted,
+        pruned: built.pruned,
+        tests: built
+            .tests
+            .into_iter()
+            .map(|test| TestSpec {
+                name: test.name,
+                steps: test.steps,
+            })
+            .collect(),
     })
 }
 
@@ -464,9 +355,7 @@ fn optimize_ir(
     project: &mut heddle_ir::ProjectIr,
     passes: heddle_opt::Passes,
 ) -> (heddle_opt::PassStats, heddle_ir::SourceMap) {
-    let stats = heddle_opt::run(project, passes);
-    project.retain_sources();
-    (stats, project.source_map.clone())
+    heddle_driver::optimize_ir(project, passes)
 }
 
 /// Command `run`: execute a project and report what the VM observed.
@@ -1397,10 +1286,12 @@ fn read_project(path: &str) -> Result<Sb3, ExitCode> {
         eprintln!("{path}: {error}");
         ExitCode::FAILURE
     })?;
-    Sb3::from_bytes(&bytes).map_err(|error| {
-        eprintln!("{path}: {error}");
-        ExitCode::FAILURE
-    })
+    Sb3::project_from_bytes(&bytes)
+        .map(Sb3::new)
+        .map_err(|error| {
+            eprintln!("{path}: {error}");
+            ExitCode::FAILURE
+        })
 }
 
 fn cmd_diff(args: &[String]) -> ExitCode {

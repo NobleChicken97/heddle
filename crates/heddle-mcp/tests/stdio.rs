@@ -69,9 +69,10 @@ fn server_answers_initialize_and_tools_list_then_exits_cleanly() {
     let listed = server.receive();
     assert_eq!(listed["id"], 2);
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 3);
     assert_eq!(tools[0]["name"], "heddle_check");
     assert_eq!(tools[1]["name"], "heddle_format");
+    assert_eq!(tools[2]["name"], "heddle_build");
 
     let status = server.wait();
     assert!(status.success(), "exit status was {status}");

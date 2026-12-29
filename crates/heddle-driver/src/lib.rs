@@ -325,6 +325,283 @@ pub fn collect_sources(root: impl AsRef<Path>) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// Options for [`build_sources`].
+#[derive(Debug, Clone)]
+pub struct BuildOptions {
+    /// Fold constants, apply algebraic identities, and drop constant branches.
+    pub optimize: bool,
+    /// Emit the `test` blocks (with the assertion harness) and nothing else.
+    pub test_mode: bool,
+    /// Run only the tests whose name contains this substring.
+    pub test_filter: Option<String>,
+    /// Which IR passes to run after code generation.
+    pub passes: heddle_opt::Passes,
+}
+
+/// One `test` block in a built project: what to report and how long it may run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltTest {
+    /// The name the test records in `heddle_tests_run`.
+    pub name: String,
+    /// Steps the test declared with `steps N`, or `None` for the default.
+    pub steps: Option<u32>,
+}
+
+/// A compiled project, before anything is written to disk.
+#[derive(Debug)]
+pub struct BuiltProject {
+    /// The project, ready to write.
+    pub sb3: heddle_sb3::Sb3,
+    /// The source map, already serialised.
+    pub map_json: String,
+    /// Number of blocks emitted.
+    pub blocks: usize,
+    /// What code generation's optimiser did.
+    pub stats: heddle_codegen::Stats,
+    /// Expressions moved out of loops by the IR pass.
+    pub hoisted: u64,
+    /// Private variables and lists dropped by the IR pass.
+    pub pruned: u64,
+    /// The `test` blocks selected by the filter, in source order.
+    pub tests: Vec<BuiltTest>,
+}
+
+/// Why [`build_sources`] stopped.
+#[derive(Debug)]
+pub enum BuildError {
+    /// Analysis or code generation diagnostics, each attached to its file.
+    Diagnostics(Vec<Diagnostic>),
+    /// Plain failure messages (no test matched, unknown manifest marks).
+    Messages(Vec<String>),
+}
+
+/// Builds the IR pass configuration from a manifest.
+#[must_use]
+pub fn passes_from_manifest(manifest: &heddle_pkg::Manifest, hoist: bool) -> heddle_opt::Passes {
+    let mut private_variables = heddle_opt::PrivateVariables::new();
+    for (target, variable) in manifest.private_variables() {
+        private_variables.insert(target, variable);
+    }
+    let mut private_lists = heddle_opt::PrivateLists::new();
+    for (target, list) in manifest.private_lists() {
+        private_lists.insert(target, list);
+    }
+    heddle_opt::Passes {
+        hoist,
+        private_variables,
+        private_lists,
+    }
+}
+
+/// Adds `message` unless the same diagnostic was already recorded.
+fn push_unique(messages: &mut Vec<String>, message: String) {
+    if !messages.contains(&message) {
+        messages.push(message);
+    }
+}
+
+/// Manifest marks that name no target, variable or list in the compiled project.
+///
+/// A typo in `private_variables` or `private_lists` must not silently leave a declaration
+/// public, so every mark is checked against the emitted targets and their declared names.
+#[must_use]
+pub fn unknown_manifest_marks(
+    project: &heddle_ir::ProjectIr,
+    passes: &heddle_opt::Passes,
+) -> Vec<String> {
+    let mut messages = Vec::new();
+    for (target_name, variable_name) in passes.private_variables.iter() {
+        let matching_targets: Vec<&heddle_ir::TargetIr> = project
+            .targets
+            .iter()
+            .filter(|target| target.name == target_name)
+            .collect();
+        if matching_targets.is_empty() {
+            push_unique(
+                &mut messages,
+                format!("manifest marks unknown target `{target_name}`"),
+            );
+            continue;
+        }
+        let declared = matching_targets.iter().any(|target| {
+            target
+                .variables
+                .values()
+                .any(|variable| variable.name == variable_name)
+        });
+        if !declared {
+            push_unique(
+                &mut messages,
+                format!("manifest marks unknown variable `{target_name}.{variable_name}`"),
+            );
+        }
+    }
+    for (target_name, list_name) in passes.private_lists.iter() {
+        let matching_targets: Vec<&heddle_ir::TargetIr> = project
+            .targets
+            .iter()
+            .filter(|target| target.name == target_name)
+            .collect();
+        if matching_targets.is_empty() {
+            push_unique(
+                &mut messages,
+                format!("manifest marks unknown target `{target_name}`"),
+            );
+            continue;
+        }
+        let declared = matching_targets
+            .iter()
+            .any(|target| target.lists.values().any(|list| list.name == list_name));
+        if !declared {
+            push_unique(
+                &mut messages,
+                format!("manifest marks unknown list `{target_name}.{list_name}`"),
+            );
+        }
+    }
+    messages
+}
+
+/// Runs the IR pipeline over a compiled project and returns what the passes changed, plus
+/// the source map that describes the graph the pipeline emitted.
+///
+/// The emitter builds the IR directly, so there is nothing to convert on the way in and no
+/// fallback for a project the IR cannot represent: the graph a pass rewrites is the graph
+/// codegen made. The source map travels on the IR rather than beside it, so a pass can
+/// attach a span to a block it creates; after the passes the table is pruned to the blocks
+/// that survived, which keeps "one entry per emitted block" true of the file that is written.
+pub fn optimize_ir(
+    project: &mut heddle_ir::ProjectIr,
+    passes: heddle_opt::Passes,
+) -> (heddle_opt::PassStats, heddle_ir::SourceMap) {
+    let stats = heddle_opt::run(project, passes);
+    project.retain_sources();
+    (stats, project.source_map.clone())
+}
+
+fn selected_tests(tests: &[heddle_hir::TestDef], filter: Option<&str>) -> Vec<BuiltTest> {
+    tests
+        .iter()
+        .filter(|test| heddle_codegen::test_matches_filter(&test.name, filter))
+        .map(|test| BuiltTest {
+            name: test.name.clone(),
+            steps: test.steps,
+        })
+        .collect()
+}
+
+/// Analyses and compiles already-loaded sources into a project without writing anything.
+///
+/// This is the pipeline `heddle build`/`run`/`test` share (and the MCP `heddle_build`
+/// tool): whole-project analysis, the test-filter selection check, code generation, the
+/// unknown-manifest-marks check, then the IR passes. It never prints and never touches
+/// the filesystem beyond what the caller already read.
+///
+/// # Errors
+///
+/// Returns [`BuildError::Diagnostics`] when analysis or code generation produced
+/// diagnostics, and [`BuildError::Messages`] for a filter that matches no test or a
+/// manifest mark naming nothing in the emitted project.
+pub fn build_sources(
+    sources: &[SourceFile],
+    options: &BuildOptions,
+) -> Result<BuiltProject, BuildError> {
+    let analysis = analyze_files(sources);
+    if !analysis.diagnostics.is_empty() {
+        return Err(BuildError::Diagnostics(diagnostics_from_analysis(
+            sources, &analysis,
+        )));
+    }
+
+    if let Some(filter) = &options.test_filter {
+        let selected = selected_tests(&analysis.project.tests, Some(filter));
+        if !analysis.project.tests.is_empty() && selected.is_empty() {
+            return Err(BuildError::Messages(vec![format!(
+                "no test name contains `{filter}`"
+            )]));
+        }
+    }
+
+    let parses: Vec<heddle_syntax::Parse> = sources.iter().map(|file| parse(&file.text)).collect();
+    let output = heddle_codegen::compile_with(
+        &analysis.project,
+        &parses,
+        heddle_codegen::Options {
+            optimize: options.optimize,
+            test_mode: options.test_mode,
+            test_filter: options.test_filter.clone(),
+        },
+    );
+
+    if !output.diagnostics.is_empty() {
+        let diagnostics = output
+            .diagnostics
+            .iter()
+            .filter_map(|diagnostic| {
+                let file = sources.get(diagnostic.file)?;
+                Some(Diagnostic {
+                    path: file.path.clone(),
+                    span: diagnostic.span,
+                    message: diagnostic.message.clone(),
+                })
+            })
+            .collect();
+        return Err(BuildError::Diagnostics(diagnostics));
+    }
+
+    let map_files: Vec<String> = sources
+        .iter()
+        .map(|file| file.path.display().to_string())
+        .collect();
+
+    let mut project = output.project;
+    let unknown = unknown_manifest_marks(&project, &options.passes);
+    if !unknown.is_empty() {
+        return Err(BuildError::Messages(unknown));
+    }
+    let (pass_stats, source_map) = optimize_ir(&mut project, options.passes.clone());
+    let blocks = project.block_count();
+    let sb3 = heddle_sb3::Sb3 {
+        project: project.to_project(),
+        assets: output.assets,
+    };
+
+    Ok(BuiltProject {
+        sb3,
+        map_json: source_map.to_json(&map_files),
+        blocks,
+        stats: output.stats,
+        hoisted: pass_stats.hoisted,
+        pruned: pass_stats.pruned_variables + pass_stats.pruned_lists,
+        tests: selected_tests(&analysis.project.tests, options.test_filter.as_deref()),
+    })
+}
+
+/// The directory a single-root build looks in for `heddle.json` when no manifest was named:
+/// the root itself when it is a directory, otherwise its parent, otherwise `.`.
+#[must_use]
+pub fn manifest_dir_for(root: &Path) -> PathBuf {
+    if root.is_dir() {
+        root.to_path_buf()
+    } else {
+        root.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    }
+}
+
+/// Loads the manifest for a single source root: `heddle.json` in [`manifest_dir_for`],
+/// or an empty manifest when there is none.
+///
+/// # Errors
+///
+/// Returns the manifest error's message (the same string the CLI prints) when a present
+/// manifest cannot be read or parsed.
+pub fn discover_manifest(root: &Path) -> Result<heddle_pkg::Manifest, String> {
+    heddle_pkg::Manifest::discover(&manifest_dir_for(root)).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Diagnostic, LineIndex};
@@ -462,5 +739,74 @@ mod tests {
         let diagnostics = super::check_workspace_with(&dir, &overrides).expect("check");
         std::fs::remove_dir_all(&dir).expect("cleanup");
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    fn hello_source() -> super::SourceFile {
+        super::SourceFile {
+            path: PathBuf::from("main.hd"),
+            text: "sprite Cat {\n    costume \"costume1\"\n\n    fn drift(steps: f64) {\n        change_x(steps)\n    }\n\n    when flag {\n        say(\"hello from heddle\")\n        drift(2.0)\n    }\n}\n"
+                .to_owned(),
+        }
+    }
+
+    fn default_options() -> super::BuildOptions {
+        super::BuildOptions {
+            optimize: true,
+            test_mode: false,
+            test_filter: None,
+            passes: heddle_opt::Passes::default(),
+        }
+    }
+
+    #[test]
+    fn build_sources_compiles_a_tiny_project() {
+        let built = super::build_sources(&[hello_source()], &default_options())
+            .expect("tiny project builds");
+        assert!(built.blocks > 0, "blocks: {}", built.blocks);
+        assert!(!built.sb3.project.targets.is_empty());
+        assert!(built.sb3.to_bytes().expect("encode").starts_with(b"PK"));
+        assert!(!built.map_json.is_empty());
+    }
+
+    #[test]
+    fn build_sources_reports_diagnostics_with_the_source_path() {
+        let broken = super::SourceFile {
+            path: PathBuf::from("broken.hd"),
+            text: "module demo\nfn f() -> f64 { \"?\" }\n".to_owned(),
+        };
+        match super::build_sources(&[broken], &default_options()) {
+            Err(super::BuildError::Diagnostics(diagnostics)) => {
+                assert!(!diagnostics.is_empty());
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|d| d.path == std::path::Path::new("broken.hd")),
+                    "{diagnostics:?}"
+                );
+            }
+            other => panic!("expected diagnostics, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_sources_rejects_unknown_manifest_marks() {
+        let mut private_variables = heddle_opt::PrivateVariables::new();
+        private_variables.insert("Cat", "typo");
+        let options = super::BuildOptions {
+            passes: heddle_opt::Passes {
+                private_variables,
+                ..heddle_opt::Passes::default()
+            },
+            ..default_options()
+        };
+        match super::build_sources(&[hello_source()], &options) {
+            Err(super::BuildError::Messages(messages)) => {
+                assert!(
+                    messages.iter().any(|m| m.contains("unknown")),
+                    "{messages:?}"
+                );
+            }
+            other => panic!("expected messages, got {other:?}"),
+        }
     }
 }

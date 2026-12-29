@@ -5,7 +5,7 @@
 >   commits (parser depth cap, sb3/decompiler input guards, transport caps + CLI flag
 >   errors), pending push verification. Latest verified push before them is `f2909b8`
 >   (`feat(mcp): stdio MCP server with heddle_check and heddle_format`) with CI run
->   52586019302 green. 419 tests. Quick check: `cargo test --workspace`; the full gate
+>   52586019302 green. 428 tests. Quick check: `cargo test --workspace`; the full gate
 >   is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
@@ -17,7 +17,8 @@
 >   LSP/MCP message sizes, confine MCP `path` checks to the working directory,
 >   and make CLI unknown options / valueless `--out` hard errors. Found by a
 >   `ponytail-audit` pass and a diff-mode `security-audit` of `f2909b8` (2 low
->   findings, both fixed). Deferred from that audit: LSP file-list caching,
+>   findings, both fixed). Slice 2 adds `heddle_build` (and extracts the CLI build
+>   pipeline into `heddle-driver::build_sources`, shared by CLI and MCP). Deferred from that audit: LSP file-list caching,
 >   LineIndex reuse in hot paths, shared JSON-RPC envelope, dead-API deletion,
 >   VM harness timeout.
 > - **Automation:** none. The `heddle-continuous` automation was deleted on 2026-12-17
@@ -81,14 +82,14 @@ heddle bench --calibrate --check          # prove each calibration pair differs 
 heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 heddle-lsp                                # stdio JSON-RPC: lifecycle + diagnostics
-heddle-mcp                                # stdio NDJSON MCP: heddle_check + heddle_format
+heddle-mcp                                # stdio NDJSON MCP: heddle_check + heddle_format + heddle_build
 cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 419 tests: 49 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 29 cli, 41 sb3, 11 vmt, 12 driver, 5 pkg,
-  65 lsp (63 unit plus the 2 stdio processes), 14 mcp (13 unit plus the 1 stdio process).
+- 428 tests: 49 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 29 cli, 41 sb3, 11 vmt, 15 driver, 5 pkg,
+  65 lsp (63 unit plus the 2 stdio processes), 20 mcp (19 unit plus the 1 stdio process).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -295,6 +296,20 @@ cargo run --release -p heddle-driver --example diagnostics_latency
   process; a matching CI step runs `cargo test -p heddle-mcp` beside the LSP stdio
   step. Build/run/diff/bench tools are deferred, so the M10 gate is not met
   (400 tests).
+- **M10 slice 2: the CLI build pipeline moves into `heddle-driver`, and `heddle-mcp`
+  gains `heddle_build`.** `heddle_driver::build_sources` now owns the exact pipeline
+  `heddle build`/`run`/`test` used inline (whole-project analysis, test-filter check,
+  codegen, unknown-manifest-marks, IR passes, source map) plus `passes_from_manifest`,
+  `unknown_manifest_marks`, `optimize_ir` and single-root `discover_manifest`; the CLI
+  `build_project` is a thin adapter that only collects/reads files and prints errors
+  (every CLI output string unchanged; `heddle build examples` still prints the same
+  117-block summary). `heddle_build` takes a required in-cwd `path` plus optional
+  `out` (default `dist/heddle.sb3`), `manifest`, `optimize` (default true) and `hoist`
+  (default false), writes the `.sb3` and `.map.json` inside the working directory, and
+  returns the CLI's `wrote ...` summary; build diagnostics are `isError: true`. A parity
+  test proves the MCP output is byte-identical to a direct driver build, and a smoke
+  build of `examples` through the real binary matched the CLI build sha256 exactly.
+  Run/diff/bench tools are still deferred, so the M10 gate is not met (428 tests).
 - **M8: LSP `textDocument/typeDefinition` on struct names.** When the identifier at the
   cursor does not resolve to a local annotation but resolves through the file module to a
   workspace struct declaration (`Def::Struct`), `textDocument/typeDefinition` returns that
@@ -1485,7 +1500,7 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-None queued — pick from Known gaps (package resolver, MCP build/run tools) or user direction.
+None queued — pick from Known gaps (package resolver, MCP run/diff/bench tools) or user direction.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1579,9 +1594,9 @@ it if asynchronous tests become supported.
   edit re-parses only changed or new files from the path+text parse cache, but resolution
   and type checks still rerun over every cached root. Diagnostics latency meets the gate on
   the generated 5,020-line workspace (~21 ms release median on Windows 11 this run).
-- No package manager. MCP is slice 1 only: `heddle-mcp` answers
-  `initialize`/`ping`/`tools/list`/`tools/call` over NDJSON stdio with `heddle_check`
-  and `heddle_format`; build/run/diff/bench tools are deferred, so the M10 gate
+- No package manager. MCP is slice 2: `heddle-mcp` answers
+  `initialize`/`ping`/`tools/list`/`tools/call` over NDJSON stdio with `heddle_check`,
+  `heddle_format` and `heddle_build`; run/diff/bench tools are deferred, so the M10 gate
   ("agent compiles, runs, diffs, benchmarks") is not met.
 
 ## Environment traps (also in AGENTS.md)

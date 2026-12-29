@@ -16,6 +16,14 @@ and backward-compatible fixes bump the patch version.
   read-only tools backed by the `heddle-driver` analysis the CLI and language
   server share: `heddle_check` (single in-memory `text` or a whole-workspace
   `path`) and `heddle_format`. Build/run tools are deferred.
+- **MCP server `heddle-mcp` (slice 2).** A new `heddle_build` tool compiles a
+  `.hd` file or directory inside the working directory to a `.sb3` plus a
+  `.map.json` source map and returns the same `wrote ...` summary as
+  `heddle build` (`path` required; `out` defaults to `dist/heddle.sb3`,
+  `optimize` to true, `hoist` to false; diagnostics return as errors).
+  The CLI's build pipeline now lives in `heddle-driver`
+  (`build_sources`), shared by the CLI and the MCP server, so both produce
+  byte-identical output.
 - **Language server `textDocument/typeDefinition` on struct names.** A cursor on a
   struct name in a `TypeRef` annotation now resolves to the struct declaration's
   location, the same as following a struct-annotated local or parameter.
