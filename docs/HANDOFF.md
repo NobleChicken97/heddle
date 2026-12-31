@@ -1,9 +1,9 @@
 # Session handoff
 
 > **Wrap-up 2026-12-31 — read this first.**
-> - **Safe state:** code state `91e1ea7` plus this slice (`heddle new`
->   scaffold) uncommitted in the working tree, pending push verification.
->   Latest verified push: `55f42bf` CI run 53009044923 green. 450 tests. Quick check:
+> - **Safe state:** code state `1f19802` (`feat(cli): heddle new scaffolds a
+>   runnable project`), working tree clean, CI run 53010037109 green.
+>   450 tests. Quick check:
 >   `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
