@@ -1,10 +1,8 @@
 # Session handoff
 
 > **Wrap-up 2027-01-01 — read this first.**
-> - **Safe state:** code state `4484650` plus the uncommitted M9 slice 5
->   working-tree change (registry dependencies, see What just landed); last
->   committed CI run 53024310105 green. Slice 5 itself is not committed or
->   pushed yet.
+> - **Safe state:** code state `e39af78` (`feat(pkg): semver constraints, local
+>   registry and lockfile v2`), working tree clean, CI run 53026786547 green.
 >   520 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
