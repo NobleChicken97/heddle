@@ -1,10 +1,9 @@
 # Session handoff
 
 > **Wrap-up 2027-01-01 — read this first.**
-> - **Safe state:** code state `b664b01` plus two uncommitted slices in the
->   working tree: the M9 slice 3 lockfile change and the dependency-surface
->   security fix (MCP cwd confinement for manifest deps, walk caps,
->   root/ancestor rejection). CI run 53015895390 green at `77dee05`. 483 tests.
+> - **Safe state:** code state `5eae20b` (`fix(security): confine MCP manifest
+>   dependencies and bound walks`), working tree clean, CI run 53022826282
+>   green. Includes `54a666d` (heddle.lock + `heddle lock`). 483 tests.
 >   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
