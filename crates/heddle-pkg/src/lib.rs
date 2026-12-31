@@ -25,7 +25,10 @@
 //! A `dependencies` entry names a path dependency: a directory of Heddle source
 //! (resolved relative to the directory containing `heddle.json`) whose `.hd`
 //! files join the project's source set, so `use dep/lib.{answer}` resolves a
-//! dependency module the same way it resolves a local one.
+//! dependency module the same way it resolves a local one. Or a registry
+//! dependency: `{"version": "^0.2.1"}` (optional `"registry": "local"`), a
+//! SemVer constraint (see [`version`]) resolved against a local directory
+//! registry by [`registry::resolve`].
 //!
 //! Target, variable and list names are the names Scratch stores in `project.json`: `Stage`
 //! for the stage, the sprite's name for a sprite, and the declared name (a scalarised
@@ -40,18 +43,56 @@ use std::path::{Path, PathBuf};
 use serde_json::Value as Json;
 
 /// The deterministic `heddle.lock` lockfile: resolution of the manifest's
-/// path dependencies into a byte-identical record (see [`lock`]).
+/// dependencies into a byte-identical record (see [`lock`]).
 pub mod lock;
+
+/// A local directory registry and the deterministic backtracking resolver
+/// (see [`registry`]).
+pub mod registry;
+
+/// Semantic versions and version constraints (see [`version`]).
+pub mod version;
+
+pub use version::{Constraint, Version};
 
 /// The manifest file name a project directory may carry.
 pub const MANIFEST_FILE: &str = "heddle.json";
 
-/// One path dependency of a project.
+/// One dependency of a project: either a directory of source on disk, or a
+/// version constraint resolved against a registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dependency {
-    /// Directory of the dependency's source, as written in the manifest.
-    /// Relative paths resolve against the directory containing `heddle.json`.
-    pub path: PathBuf,
+pub enum Dependency {
+    /// A path dependency: a directory of Heddle source, as written in the
+    /// manifest. Relative paths resolve against the directory containing
+    /// `heddle.json`.
+    Path(PathBuf),
+    /// A registry dependency: a named registry (only `"local"` exists) and
+    /// the raw, already-validated constraint string (see
+    /// [`Constraint::parse`]). The raw string is stored so the manifest
+    /// JSON round-trips exactly as written.
+    Registry {
+        /// The registry name (`"local"` for the local directory registry).
+        registry: String,
+        /// The version constraint, e.g. `^0.2.1`.
+        version: String,
+    },
+}
+
+impl Dependency {
+    /// The path of a path dependency, or `None` for a registry dependency.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Path(path) => Some(path),
+            Self::Registry { .. } => None,
+        }
+    }
+
+    /// Whether this is a registry dependency.
+    #[must_use]
+    pub fn is_registry(&self) -> bool {
+        matches!(self, Self::Registry { .. })
+    }
 }
 
 /// A parsed project manifest.
@@ -105,39 +146,92 @@ fn parse_dependencies(
     };
     let deps = entry.as_object().ok_or_else(|| {
         ManifestError::Parse(
-            "`dependencies` must be an object mapping dependency names to path objects".to_owned(),
+            "`dependencies` must be an object mapping dependency names to dependency objects"
+                .to_owned(),
         )
     })?;
     for (name, value) in deps {
         let dep_object = value.as_object().ok_or_else(|| {
             ManifestError::Parse(format!(
-                "`dependencies.{name}` must be an object with a `path` key"
+                "`dependencies.{name}` must be an object with a `path` or `version` key"
             ))
         })?;
         for key in dep_object.keys() {
-            if key != "path" {
+            if key != "path" && key != "version" && key != "registry" {
                 return Err(ManifestError::Parse(format!(
                     "unknown dependency key `{key}` in `{name}`"
                 )));
             }
         }
-        let path_value = dep_object.get("path").ok_or_else(|| {
-            ManifestError::Parse(format!("`dependencies.{name}` must have a `path`"))
-        })?;
-        let path = path_value.as_str().ok_or_else(|| {
-            ManifestError::Parse(format!("`dependencies.{name}.path` must be a string"))
-        })?;
-        if path.is_empty() {
+        let has_path = dep_object.contains_key("path");
+        let has_version = dep_object.contains_key("version");
+        if has_path && has_version {
             return Err(ManifestError::Parse(format!(
-                "`dependencies.{name}.path` must not be empty"
+                "`dependencies.{name}` must not have both `path` and `version`"
             )));
         }
-        dependencies.insert(
-            name.clone(),
-            Dependency {
-                path: PathBuf::from(path),
-            },
-        );
+        if !has_path && !has_version {
+            return Err(ManifestError::Parse(format!(
+                "`dependencies.{name}` must have a `path` or a `version`"
+            )));
+        }
+        if has_path {
+            if dep_object.contains_key("registry") {
+                return Err(ManifestError::Parse(format!(
+                    "`dependencies.{name}.registry` is only allowed with a `version` dependency"
+                )));
+            }
+            let path_value = dep_object.get("path").ok_or_else(|| {
+                ManifestError::Parse(format!("`dependencies.{name}` must have a `path`"))
+            })?;
+            let path = path_value.as_str().ok_or_else(|| {
+                ManifestError::Parse(format!("`dependencies.{name}.path` must be a string"))
+            })?;
+            if path.is_empty() {
+                return Err(ManifestError::Parse(format!(
+                    "`dependencies.{name}.path` must not be empty"
+                )));
+            }
+            dependencies.insert(name.clone(), Dependency::Path(PathBuf::from(path)));
+        } else {
+            let version_value = dep_object.get("version").ok_or_else(|| {
+                ManifestError::Parse(format!("`dependencies.{name}` must have a `version`"))
+            })?;
+            let version = version_value.as_str().ok_or_else(|| {
+                ManifestError::Parse(format!("`dependencies.{name}.version` must be a string"))
+            })?;
+            if version.is_empty() {
+                return Err(ManifestError::Parse(format!(
+                    "`dependencies.{name}.version` must not be empty"
+                )));
+            }
+            Constraint::parse(version).map_err(|error| {
+                ManifestError::Parse(format!("`dependencies.{name}.version` {version}: {error}"))
+            })?;
+            let registry = match dep_object.get("registry") {
+                Some(value) => {
+                    let text = value.as_str().ok_or_else(|| {
+                        ManifestError::Parse(format!(
+                            "`dependencies.{name}.registry` must be a string"
+                        ))
+                    })?;
+                    if text != "local" {
+                        return Err(ManifestError::Parse(format!(
+                            "unknown registry `{text}` in dependency `{name}`"
+                        )));
+                    }
+                    text.to_owned()
+                }
+                None => "local".to_owned(),
+            };
+            dependencies.insert(
+                name.clone(),
+                Dependency::Registry {
+                    registry,
+                    version: version.to_owned(),
+                },
+            );
+        }
     }
     Ok(dependencies)
 }
@@ -246,7 +340,7 @@ impl Manifest {
             .is_some_and(|names| names.contains(list))
     }
 
-    /// Every path dependency by name, in deterministic (name) order.
+    /// Every dependency by name, in deterministic (name) order.
     #[must_use]
     pub fn dependencies(&self) -> &BTreeMap<String, Dependency> {
         &self.dependencies
@@ -255,7 +349,22 @@ impl Manifest {
     /// Records (or replaces) a path dependency.
     pub fn set_dependency(&mut self, name: impl Into<String>, path: impl Into<PathBuf>) {
         self.dependencies
-            .insert(name.into(), Dependency { path: path.into() });
+            .insert(name.into(), Dependency::Path(path.into()));
+    }
+
+    /// Records (or replaces) a registry dependency on the `local` registry.
+    ///
+    /// `version` is the raw constraint string; it is stored as given (the
+    /// caller validates it, as [`Self::parse`] does — an unvalidated string
+    /// fails later at resolution with the constraint parse error).
+    pub fn set_registry_dependency(&mut self, name: impl Into<String>, version: impl Into<String>) {
+        self.dependencies.insert(
+            name.into(),
+            Dependency::Registry {
+                registry: "local".to_owned(),
+                version: version.into(),
+            },
+        );
     }
 
     /// Whether the manifest marks nothing private and declares no dependency.
@@ -298,10 +407,25 @@ impl Manifest {
             let mut deps = serde_json::Map::new();
             for (name, dependency) in &self.dependencies {
                 let mut dep_object = serde_json::Map::new();
-                dep_object.insert(
-                    "path".to_owned(),
-                    Json::String(dependency.path.to_string_lossy().into_owned()),
-                );
+                match dependency {
+                    Dependency::Path(path) => {
+                        dep_object.insert(
+                            "path".to_owned(),
+                            Json::String(path.to_string_lossy().into_owned()),
+                        );
+                    }
+                    Dependency::Registry { registry, version } => {
+                        // The `local` registry is the default and is omitted;
+                        // any other registry name (only reachable via a
+                        // hand-built manifest, since `parse` rejects it) is
+                        // written so the JSON stays faithful.
+                        if registry != "local" {
+                            dep_object
+                                .insert("registry".to_owned(), Json::String(registry.clone()));
+                        }
+                        dep_object.insert("version".to_owned(), Json::String(version.clone()));
+                    }
+                }
                 deps.insert(name.clone(), Json::Object(dep_object));
             }
             root.insert("dependencies".to_owned(), Json::Object(deps));
@@ -352,7 +476,7 @@ impl std::error::Error for ManifestError {}
 
 #[cfg(test)]
 mod tests {
-    use super::{MANIFEST_FILE, Manifest, ManifestError};
+    use super::{Dependency, MANIFEST_FILE, Manifest, ManifestError};
     use std::path::Path;
 
     #[test]
@@ -434,13 +558,14 @@ mod tests {
         .expect("valid manifest");
         assert_eq!(manifest.dependencies().len(), 2);
         assert_eq!(
-            manifest.dependencies()["vec"].path,
-            std::path::PathBuf::from("../vec")
+            manifest.dependencies()["vec"],
+            Dependency::Path(std::path::PathBuf::from("../vec"))
         );
         assert_eq!(
-            manifest.dependencies()["lib"].path,
-            std::path::PathBuf::from("libs/lib")
+            manifest.dependencies()["lib"].path(),
+            Some(Path::new("libs/lib"))
         );
+        assert!(!manifest.dependencies()["vec"].is_registry());
         assert!(!manifest.is_empty());
     }
 
@@ -454,6 +579,14 @@ mod tests {
             r#"{"dependencies":{"vec":{"path":""}}}"#,
             r#"{"dependencies":{"vec":{}}}"#,
             r#"{"dependencies":{"vec":{"other":"../vec"}}}"#,
+            r#"{"dependencies":{"vec":{"path":"../vec","version":"^1.0.0"}}}"#,
+            r#"{"dependencies":{"vec":{"path":"../vec","registry":"local"}}}"#,
+            r#"{"dependencies":{"vec":{"version":""}}}"#,
+            r#"{"dependencies":{"vec":{"version":1}}}"#,
+            r#"{"dependencies":{"vec":{"version":"*"}}}"#,
+            r#"{"dependencies":{"vec":{"version":"^1.0.0 || ^2.0.0"}}}"#,
+            r#"{"dependencies":{"vec":{"version":"^1.0.0","extra":true}}}"#,
+            r#"{"dependencies":{"vec":{"registry":"local"}}}"#,
         ] {
             assert!(
                 matches!(Manifest::parse(text), Err(ManifestError::Parse(_))),
@@ -490,11 +623,82 @@ mod tests {
         manifest.set_dependency("vec", "libs/vec");
         assert_eq!(manifest.dependencies().len(), 1);
         assert_eq!(
-            manifest.dependencies()["vec"].path,
-            std::path::PathBuf::from("libs/vec")
+            manifest.dependencies()["vec"].path(),
+            Some(Path::new("libs/vec"))
         );
         let reparsed = Manifest::parse(&manifest.to_json()).expect("to_json output parses");
         assert_eq!(reparsed, manifest);
+    }
+
+    #[test]
+    fn a_manifest_parses_registry_dependencies() {
+        let manifest = Manifest::parse(
+            r#"{"dependencies":{"math":{"version":"^0.2.1"},"vec":{"path":"../vec"},"old":{"version":"~1.2","registry":"local"}}}"#,
+        )
+        .expect("valid manifest");
+        assert_eq!(
+            manifest.dependencies()["math"],
+            Dependency::Registry {
+                registry: "local".to_owned(),
+                version: "^0.2.1".to_owned(),
+            }
+        );
+        assert!(manifest.dependencies()["math"].is_registry());
+        assert_eq!(manifest.dependencies()["math"].path(), None);
+        assert_eq!(
+            manifest.dependencies()["old"],
+            Dependency::Registry {
+                registry: "local".to_owned(),
+                version: "~1.2".to_owned(),
+            }
+        );
+        assert!(!manifest.is_empty());
+        // Round-trips, with the default `local` registry omitted.
+        let reparsed = Manifest::parse(&manifest.to_json()).expect("to_json output parses");
+        assert_eq!(reparsed, manifest);
+        assert!(
+            !manifest.to_json().contains("\"registry\""),
+            "{}",
+            manifest.to_json()
+        );
+    }
+
+    #[test]
+    fn an_unknown_registry_is_rejected_by_name() {
+        let error = Manifest::parse(
+            r#"{"dependencies":{"math":{"version":"^0.2.1","registry":"central"}}}"#,
+        )
+        .expect_err("unknown registry must fail");
+        assert!(
+            matches!(&error, ManifestError::Parse(message) if message.contains("unknown registry `central`")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn set_registry_dependency_replaces_and_appears_in_to_json() {
+        let mut manifest = Manifest::default();
+        manifest.set_dependency("math", "../math");
+        manifest.set_registry_dependency("math", "^0.2");
+        assert_eq!(
+            manifest.dependencies()["math"],
+            Dependency::Registry {
+                registry: "local".to_owned(),
+                version: "^0.2".to_owned(),
+            }
+        );
+        assert_eq!(
+            manifest.to_json(),
+            "{\n  \"dependencies\": {\n    \"math\": {\n      \"version\": \"^0.2\"\n    }\n  }\n}\n"
+        );
+        let reparsed = Manifest::parse(&manifest.to_json()).expect("to_json output parses");
+        assert_eq!(reparsed, manifest);
+        // And a path dependency replaces a registry one again.
+        manifest.set_dependency("math", "libs/math");
+        assert!(matches!(
+            manifest.dependencies()["math"],
+            Dependency::Path(_)
+        ));
     }
 
     #[test]

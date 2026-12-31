@@ -1,9 +1,11 @@
 # Session handoff
 
 > **Wrap-up 2027-01-01 — read this first.**
-> - **Safe state:** code state `20e61cd` (`feat(build): --locked enforces a
->   fresh heddle.lock`), working tree clean, CI run 53024310105 green.
->   487 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `4484650` plus the uncommitted M9 slice 5
+>   working-tree change (registry dependencies, see What just landed); last
+>   committed CI run 53024310105 green. Slice 5 itself is not committed or
+>   pushed yet.
+>   520 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
 >   workflow, annotated tag `v0.1.0` on `eb6fdcd`, and the GitHub Release published as
@@ -42,7 +44,12 @@
 >   `locked: true` refuse a missing or stale lockfile before compiling or
 >   writing output, sharing `heddle_pkg::lock::differences` with
 >   `lock --check` (whose output is unchanged); registry sources and pubgrub
->   resolution remain gaps.
+>   resolution remain gaps. M9 slice 5 (HEAD `4484650` plus this uncommitted
+>   working-tree change) adds registry dependencies: strict SemVer +
+>   constraints, a local directory registry with a deterministic
+>   backtracking resolver, lockfile v2 (v1 still parses), `heddle add
+>   --version` and `--registry-dir`; a network registry protocol and
+>   pubgrub remain gaps, so M9 itself is not done.
 > - **Automation:** none. The `heddle-continuous` automation was deleted on 2026-12-17
 >   and does not run. Development resumes only on user request; do not recreate an
 >   automation without asking first.
@@ -87,7 +94,7 @@ and what to do next. Keep it short enough to read first and specific enough to a
 
 ```sh
 heddle new my-project         # scaffold heddle.json + src/main.hd
-heddle lock [--check]         # resolve path dependencies into heddle.lock
+heddle lock [--check]         # resolve path + registry dependencies into heddle.lock (v2)
 heddle check std examples     # resolves modules/imports/types, reports spans
 heddle fmt [--check] std      # canonical formatting, idempotent
 heddle build examples --out dist/hello.sb3
@@ -111,9 +118,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 483 tests: 49 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 38 cli, 41 sb3, 11 vmt, 28 driver, 19 pkg,
-  65 lsp (63 unit plus the 2 stdio processes), 39 mcp (38 unit plus the 1 stdio process).
+- 520 tests: 49 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 42 cli, 41 sb3, 11 vmt, 29 driver, 50 pkg,
+  65 lsp (63 unit plus the 2 stdio processes), 40 mcp (39 unit plus the 1 stdio process).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -292,6 +299,33 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M9 slice 5: registry dependencies, local registry, lockfile v2 (uncommitted).**
+  `heddle_pkg::version` adds strict SemVer versions (no leading zeroes,
+  `+build` rejected, SemVer precedence incl. prereleases) and constraints
+  (`= ^ ~ > >= < <=`, comma/whitespace AND, bare = caret, partials pad
+  zeroes, `*`/`||`/hyphen ranges rejected, prereleases gated to same-triple
+  prerelease comparators). The manifest `Dependency` is now an enum: path
+  (`{"path": ...}`) or registry (`{"version": "^0.2.1"}`, optional
+  `"registry": "local"` — anything else is `unknown registry \`x\``), stored
+  as the raw validated constraint string. `heddle_pkg::registry` reads a
+  local directory registry (`<root>/<name>/<version>/` package roots,
+  optional `heddle.json` transitive registry deps; a path dep inside a
+  registry package and an invalid version directory are errors) and
+  resolves by deterministic chronological backtracking (name order,
+  highest match first, one version per name, cycles accepted when
+  constraints hold, conflicts naming package/constraints/available).
+  `heddle.lock` is format version 2 (`kind` per package; registry packages
+  record `registry` + pinned `version`; v1 still parses), `heddle add
+  --version` (XOR `--path`) records registry deps, and `--registry-dir`
+  (else `HEDDLE_REGISTRY_DIR`, else `~/.heddle/registry`) threads through
+  CLI `build`/`lock`/`check`/`run`/`test`/`bench` and the MCP tools (env/
+  home only; path roots confined to the working directory, registry roots
+  to the registry). 520 workspace tests (50 pkg, 42 cli, 29 driver), plus a
+  manual `%TEMP%` round-trip: `new` + `add math --version "^0.2"` + `lock`
+  pins `math 0.2.1` (not 0.2.0), `build --locked` and `test` pass against
+  it, and editing the registry package flips `lock --check` to
+  `changed: math`. A network registry protocol and pubgrub are still
+  absent, so M9 remains in progress.
 - **M9 slice 4: locked builds (`heddle build --locked`, MCP `locked: true`).**
   `heddle_pkg::lock::differences(current, fresh)` is the one comparison
   (`  added: name` / `  removed: name` / `  changed: name`, name order within
@@ -1658,11 +1692,14 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-Registry sources and version constraints (next M9 slice): path dependencies,
-`heddle add --path`, the deterministic `heddle.lock` and locked builds now
-exist (see What just landed), so the next M9 question is the registry source
-shape and the version-constraint/pubgrub design before resolution can pick
-versions.
+Network registry protocol and pubgrub (next M9 slice): path and local
+registry dependencies, SemVer constraints, the deterministic backtracking
+resolver, lockfile v2 and locked builds now exist (see What just landed),
+so the next M9 question is the network registry source shape (index/fetch
+protocol, authentication, caching) and whether pubgrub replaces or extends
+the backtracking resolver — the M9 gate (resolution tests; byte-identical
+lockfile) is evidenced locally, but pubgrub/registry delivery is what keeps
+M9 in progress.
 Otherwise pick from Known gaps or user direction.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
@@ -1757,13 +1794,18 @@ it if asynchronous tests become supported.
   edit re-parses only changed or new files from the path+text parse cache, but resolution
   and type checks still rerun over every cached root. Diagnostics latency meets the gate on
   the generated 5,020-line workspace (~21 ms release median on Windows 11 this run).
-- No registry yet. `heddle new <dir>` scaffolds `heddle.json` +
+- No network registry or pubgrub yet (M9 slice 5 adds the local half).
+  `heddle new <dir>` scaffolds `heddle.json` +
   `src/main.hd` (first M9 slice), `heddle add <name> --path <dir>` records
   path dependencies in the manifest `dependencies` key, which
   `check`/`build`/`run`/`test`/`bench` and the MCP tools resolve by adding
-  dependency source roots, and `heddle lock [--check]` (M9 slice 3) records
-  them deterministically in `heddle.lock` (format version 1, FNV-1a source
-  digests); builds do not require it by default, but `heddle build --locked`
+  dependency source roots, `heddle add <name> --version <req>` records a
+  registry dependency resolved offline from a local directory registry
+  (`<root>/<name>/<version>/`, `--registry-dir`/`HEDDLE_REGISTRY_DIR`/
+  `~/.heddle/registry`) by the deterministic backtracking resolver, and
+  `heddle lock [--check]` records everything deterministically in
+  `heddle.lock` (format version 2, FNV-1a source digests; version 1 still
+  parses); builds do not require it by default, but `heddle build --locked`
   and MCP `heddle_build` with `locked: true` enforce a fresh lockfile
   (slice 4), and pubgrub resolution and a registry do not exist. MCP is
   slice 4: `heddle-mcp` answers

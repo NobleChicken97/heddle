@@ -5,10 +5,10 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use heddle_driver::{
-    BuildError, BuildOptions, BuiltProject, SourceFile, analyze_files, bench_sources,
-    build_sources, check_workspace_files_with, collect_sources, dependency_source_roots,
-    diagnostics_from_analysis, discover_manifest, formatted, manifest_dir_for,
-    passes_from_manifest,
+    BuildError, BuildOptions, BuiltProject, ResolvedDependencyRoot, SourceFile, analyze_files,
+    bench_sources, build_sources, check_workspace_files_with, collect_sources,
+    dependency_roots_detailed, diagnostics_from_analysis, discover_manifest, formatted,
+    manifest_dir_for, passes_from_manifest,
 };
 use serde_json::{Value, json};
 
@@ -392,7 +392,9 @@ fn heddle_check(args: Option<&Value>) -> Value {
         Err(message) => return tool_error(&message),
     };
     let manifest_dir = manifest_dir_for(&root_path);
-    let dep_roots = match dependency_source_roots(&manifest, &manifest_dir) {
+    let registry_root = registry_dir();
+    let dep_roots = match dependency_roots_detailed(&manifest, &manifest_dir, Some(&registry_root))
+    {
         Ok(roots) => roots,
         Err(message) => return tool_error(&format!("could not check {path}: {message}")),
     };
@@ -400,14 +402,16 @@ fn heddle_check(args: Option<&Value>) -> Value {
         Ok(cwd) => cwd,
         Err(message) => return tool_error(&format!("could not check {path}: {message}")),
     };
+    let canonical_registry = std::fs::canonicalize(&registry_root).ok();
     if !dep_roots.is_empty() {
         // Dependency roots are not covered by the direct-path confinement
-        // above: require each inside the working directory before walking
-        // it, and collect from exactly those validated roots.
-        for dep_root in &dep_roots {
-            if let Err(message) = ensure_inside_cwd(dep_root, &canonical_cwd, "dependency root") {
-                return tool_error(&format!("could not check {path}: {message}"));
-            }
+        // above: confine each root by kind (path roots inside the working
+        // directory, registry roots inside the registry) before walking it,
+        // and collect from exactly those validated roots.
+        if let Err(message) =
+            confine_dep_roots(&dep_roots, &canonical_cwd, canonical_registry.as_deref())
+        {
+            return tool_error(&format!("could not check {path}: {message}"));
         }
         let mut files = match collect_sources(&root_path) {
             Ok(files) => files,
@@ -419,12 +423,12 @@ fn heddle_check(args: Option<&Value>) -> Value {
             }
         };
         for dep_root in &dep_roots {
-            match collect_sources(dep_root) {
+            match collect_sources(&dep_root.root) {
                 Ok(mut dep_files) => files.append(&mut dep_files),
                 Err(error) => {
                     return tool_error(&format!(
                         "could not check {path}: {}: {error}",
-                        dep_root.display()
+                        dep_root.root.display()
                     ));
                 }
             }
@@ -432,9 +436,15 @@ fn heddle_check(args: Option<&Value>) -> Value {
         files.sort();
         files.dedup();
         // A symlinked `.hd` file inside a validated root can still point
-        // outside the working directory; reject it before reading sources.
+        // outside the working directory (or the registry); reject it before
+        // reading sources.
         for file_path in &files {
-            if let Err(message) = ensure_inside_cwd(file_path, &canonical_cwd, "source file") {
+            if let Err(message) = ensure_file_allowed(
+                file_path,
+                &canonical_cwd,
+                canonical_registry.as_deref(),
+                "source file",
+            ) {
                 return tool_error(&format!("could not check {path}: {message}"));
             }
         }
@@ -580,9 +590,44 @@ fn canonical_current_dir() -> Result<PathBuf, String> {
 /// read, compile and run arbitrary `.hd` trees outside it. `what` labels the
 /// path in the error (`dependency root`, `source file`).
 fn ensure_inside_cwd(path: &Path, canonical_cwd: &Path, what: &str) -> Result<(), String> {
+    ensure_inside_dir(path, canonical_cwd, what, "the working directory")
+}
+
+/// Requires `path` to canonicalise inside `canonical_dir`; `outside` names
+/// the directory in the error (`the working directory`, `the registry`).
+fn ensure_inside_dir(
+    path: &Path,
+    canonical_dir: &Path,
+    what: &str,
+    outside: &str,
+) -> Result<(), String> {
     let canonical = std::fs::canonicalize(path)
         .map_err(|error| format!("{what} {}: {error}", path.display()))?;
-    if canonical.starts_with(canonical_cwd) {
+    if canonical.starts_with(canonical_dir) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} {} resolves outside {outside}",
+            path.display()
+        ))
+    }
+}
+
+/// Requires a collected source file to canonicalise inside the working
+/// directory or — for registry packages, whose roots legitimately live
+/// outside it under the operator-configured registry — inside the canonical
+/// registry root.
+fn ensure_file_allowed(
+    path: &Path,
+    canonical_cwd: &Path,
+    canonical_registry: Option<&Path>,
+    what: &str,
+) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|error| format!("{what} {}: {error}", path.display()))?;
+    if canonical.starts_with(canonical_cwd)
+        || canonical_registry.is_some_and(|registry| canonical.starts_with(registry))
+    {
         Ok(())
     } else {
         Err(format!(
@@ -590,6 +635,51 @@ fn ensure_inside_cwd(path: &Path, canonical_cwd: &Path, what: &str) -> Result<()
             path.display()
         ))
     }
+}
+
+/// The MCP registry directory: a non-empty `HEDDLE_REGISTRY_DIR`, else
+/// `~/.heddle/registry` under `USERPROFILE`/`HOME`, else the relative
+/// `.heddle/registry`. (The CLI's `--registry-dir` flag outranks the
+/// environment there; MCP takes no registry argument.)
+fn registry_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("HEDDLE_REGISTRY_DIR") {
+        if !env_dir.trim().is_empty() {
+            return PathBuf::from(env_dir);
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    match home {
+        Some(home) => home.join(".heddle").join("registry"),
+        None => PathBuf::from(".heddle").join("registry"),
+    }
+}
+
+/// Confines resolved dependency roots by kind: path roots must stay inside
+/// the working directory; registry roots may live outside it but must stay
+/// inside the canonical registry root (already enforced by the driver —
+/// this re-checks at the MCP boundary before anything is walked).
+fn confine_dep_roots(
+    dep_roots: &[ResolvedDependencyRoot],
+    canonical_cwd: &Path,
+    canonical_registry: Option<&Path>,
+) -> Result<(), String> {
+    for dep_root in dep_roots {
+        if dep_root.registry {
+            if let Some(registry_root) = canonical_registry {
+                ensure_inside_dir(
+                    &dep_root.root,
+                    registry_root,
+                    "dependency root",
+                    "the registry",
+                )?;
+            }
+        } else {
+            ensure_inside_cwd(&dep_root.root, canonical_cwd, "dependency root")?;
+        }
+    }
+    Ok(())
 }
 
 /// Resolves the `out` path: creates its parent directories, requires the
@@ -643,27 +733,34 @@ fn collect_sources_and_manifest(
         None => manifest_dir_for(root),
     };
     // The manifest itself is inside the working directory (resolved by the
-    // caller), but its path dependencies need not be: confine every
-    // dependency root inside the working directory before walking it, then
-    // collect from exactly those validated roots (not a second resolution).
-    let dep_roots = dependency_source_roots(&manifest_obj, &manifest_dir)?;
+    // caller), but its dependencies need not be: confine path roots inside
+    // the working directory and registry roots inside the registry before
+    // walking them, then collect from exactly those validated roots (not a
+    // second resolution).
+    let registry_root = registry_dir();
+    let dep_roots = dependency_roots_detailed(&manifest_obj, &manifest_dir, Some(&registry_root))?;
     let canonical_cwd = canonical_current_dir()?;
-    for dep_root in &dep_roots {
-        ensure_inside_cwd(dep_root, &canonical_cwd, "dependency root")?;
-    }
+    let canonical_registry = std::fs::canonicalize(&registry_root).ok();
+    confine_dep_roots(&dep_roots, &canonical_cwd, canonical_registry.as_deref())?;
     let mut files =
         collect_sources(root).map_err(|error| format!("{}: {error}", root.display()))?;
     for dep_root in &dep_roots {
-        let dep_files = collect_sources(dep_root)
-            .map_err(|error| format!("{}: {error}", dep_root.display()))?;
+        let dep_files = collect_sources(&dep_root.root)
+            .map_err(|error| format!("{}: {error}", dep_root.root.display()))?;
         files.extend(dep_files);
     }
     files.sort();
     files.dedup();
     // A symlinked `.hd` file inside a validated root can still point
-    // outside the working directory; reject it before reading any source.
+    // outside the working directory (or the registry); reject it before
+    // reading any source.
     for file_path in &files {
-        ensure_inside_cwd(file_path, &canonical_cwd, "source file")?;
+        ensure_file_allowed(
+            file_path,
+            &canonical_cwd,
+            canonical_registry.as_deref(),
+            "source file",
+        )?;
     }
     if files.is_empty() {
         return Err("no .hd files found".to_owned());
@@ -761,12 +858,13 @@ fn check_locked_for_build(root: &Path, manifest: Option<&Path>) -> Result<(), St
             .to_path_buf(),
         None => manifest_dir_for(root),
     };
-    let dep_roots = dependency_source_roots(&manifest_obj, &manifest_dir)?;
+    let registry_root = registry_dir();
+    let dep_roots = dependency_roots_detailed(&manifest_obj, &manifest_dir, Some(&registry_root))?;
     let canonical_cwd = canonical_current_dir()?;
-    for dep_root in &dep_roots {
-        ensure_inside_cwd(dep_root, &canonical_cwd, "dependency root")?;
-    }
-    let fresh = heddle_pkg::lock::resolve(&manifest_obj, &manifest_dir)
+    let canonical_registry = std::fs::canonicalize(&registry_root).ok();
+    confine_dep_roots(&dep_roots, &canonical_cwd, canonical_registry.as_deref())?;
+    let local_registry = heddle_pkg::registry::LocalRegistry::new(registry_root);
+    let fresh = heddle_pkg::lock::resolve(&manifest_obj, &manifest_dir, Some(&local_registry))
         .map_err(|error| error.to_string())?;
     let lock_path = manifest_dir.join(heddle_pkg::lock::LOCK_FILE);
     let existing_text = match std::fs::read_to_string(&lock_path) {
@@ -1498,7 +1596,7 @@ mod tests {
 
         // A fresh lockfile lets the locked build through.
         let manifest = heddle_pkg::Manifest::load(&dir.join("heddle.json")).expect("manifest");
-        let fresh = heddle_pkg::lock::resolve(&manifest, &dir).expect("resolve");
+        let fresh = heddle_pkg::lock::resolve(&manifest, &dir, None).expect("resolve");
         std::fs::write(dir.join("heddle.lock"), fresh.to_json()).expect("write lockfile");
         let (_, responses) = run_messages(&[call(
             1,

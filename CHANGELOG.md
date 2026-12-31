@@ -93,6 +93,31 @@ and backward-compatible fixes bump the patch version.
   `heddle_diff` tools take no locked mode. A fresh lockfile builds exactly
   as before.
 
+- **Registry dependencies, the local registry and lockfile v2 (M9 slice 5).**
+  A manifest dependency may now be a version constraint,
+  `{"version": "^0.2.1"}` (with an optional `"registry": "local"` — any
+  other registry name is a parse error), alongside the existing path form;
+  `heddle add <name> --version <req>` (mutually exclusive with `--path`)
+  records one. `heddle_pkg::version` adds strict SemVer versions (no
+  leading zeroes, no `+build`) and constraints (`= ^ ~ > >= < <=`,
+  comma/whitespace AND, bare means caret, partial versions pad zeroes,
+  `*`/`||`/hyphen ranges rejected, prereleases gated to same-triple
+  comparators). Constraints resolve against a local directory registry
+  (`<root>/<name>/<version>/`, each version directory a package root with
+  optional `heddle.json` transitive registry dependencies; a path
+  dependency inside a registry package is an error) with a deterministic
+  chronological-backtracking resolver: one version per name, name order,
+  highest match first, cycles accepted when constraints hold. The registry
+  directory comes from `--registry-dir` on `build`/`lock`/`check`/`run`/
+  `test`/`bench`, else `HEDDLE_REGISTRY_DIR`, else `~/.heddle/registry`;
+  the MCP tools use the environment/home default (path roots stay confined
+  to the working directory, registry roots to the registry). `heddle.lock`
+  is now format version 2 (packages carry `kind`; registry packages record
+  `registry` and the pinned `version`; version 1 still parses), and
+  `heddle lock`/`build --locked` resolve registry dependencies through it.
+  A network registry protocol and pubgrub resolution are still absent, so
+  M9 remains in progress.
+
 ### Fixed
 
 - **Untrusted input no longer crashes the tools.** Deeply nested `.hd` expressions

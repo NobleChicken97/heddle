@@ -917,30 +917,87 @@ fn validate_dependency_root(
     Ok(())
 }
 
-/// Resolves the source roots of a manifest's path dependencies.
+/// One dependency's resolved source root, with its origin kind.
 ///
-/// Each dependency path resolves against `manifest_dir` (the directory
+/// The `registry` flag lets callers apply different confinement to the two
+/// kinds: a path root is project-relative configuration, a registry root is
+/// operator-configured (the registry directory) and may legitimately live
+/// outside the project — or, for the MCP server, outside its working
+/// directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDependencyRoot {
+    /// The dependency name.
+    pub name: String,
+    /// The resolved root directory.
+    pub root: PathBuf,
+    /// Whether this root came from the registry (vs a manifest `path`).
+    pub registry: bool,
+}
+
+/// Validates a registry package root: it must canonicalise inside the
+/// canonical registry root. (The ancestor-of-project rule for path roots
+/// does not apply: the registry root is chosen by the operator, and a
+/// package under it cannot contain the project unless the project itself
+/// lives inside that package directory.)
+fn validate_registry_dependency_root(
+    name: &str,
+    resolved: &Path,
+    canonical_root: &Path,
+    canonical_registry_root: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(registry_root) = canonical_registry_root {
+        if !canonical_root.starts_with(registry_root) {
+            return Err(format!(
+                "dependency `{name}`: {} is outside the registry",
+                resolved.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the source roots of a manifest's dependencies, with kinds.
+///
+/// The manifest is resolved by [`heddle_pkg::registry::resolve`] over the
+/// optional local registry at `registry` (a directory path; `None` is fine
+/// for path-only projects and an error when a registry dependency needs
+/// it). Each path dependency resolves against `manifest_dir` (the directory
 /// containing `heddle.json`); an absolute dependency path is used as written.
 /// Roots come back deduplicated (by canonical identity, keeping the first
 /// lexically normalised spelling encountered in dependency-name order) and
-/// sorted, so collection order is deterministic.
+/// sorted by root path, so collection order is deterministic.
 ///
 /// # Errors
 ///
-/// Returns `dependency `<name>`: <path> does not exist` when a dependency
-/// directory is missing, `... is not a directory` when it names a file,
-/// `... is a filesystem root` for a root path, and
-/// `... contains the project directory` when the root contains or equals
-/// `manifest_dir`.
-pub fn dependency_source_roots(
+/// Returns the resolver's message (missing registry, version conflict, …),
+/// `dependency `<name>`: <path> does not exist` when a dependency directory
+/// is missing, `... is not a directory` when it names a file,
+/// `... is a filesystem root` for a root path, `... contains the project
+/// directory` when a path root contains or equals `manifest_dir`, and
+/// `... is outside the registry` when a registry root escapes the registry.
+pub fn dependency_roots_detailed(
     manifest: &heddle_pkg::Manifest,
     manifest_dir: &Path,
-) -> Result<Vec<PathBuf>, String> {
+    registry: Option<&Path>,
+) -> Result<Vec<ResolvedDependencyRoot>, String> {
+    let local_registry =
+        registry.map(|root| heddle_pkg::registry::LocalRegistry::new(root.to_path_buf()));
+    let resolution = heddle_pkg::registry::resolve(manifest, manifest_dir, local_registry.as_ref())
+        .map_err(|error| error.to_string())?;
+    let canonical_registry_root = registry.and_then(|root| fs::canonicalize(root).ok());
     let canonical_manifest_dir =
         fs::canonicalize(manifest_dir).unwrap_or_else(|_| manifest_dir.to_path_buf());
-    let mut seen: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    for (name, dependency) in manifest.dependencies() {
-        let resolved = normalize_lexically(&manifest_dir.join(&dependency.path));
+    let mut seen: BTreeMap<PathBuf, ResolvedDependencyRoot> = BTreeMap::new();
+    for (name, package) in &resolution.packages {
+        let is_registry = matches!(
+            package.kind,
+            heddle_pkg::registry::ResolvedKind::Registry { .. }
+        );
+        let resolved = if is_registry {
+            package.root.clone()
+        } else {
+            normalize_lexically(&package.root)
+        };
         if !resolved.exists() {
             return Err(format!(
                 "dependency `{name}`: {} does not exist",
@@ -957,17 +1014,50 @@ pub fn dependency_source_roots(
         // `./../vec` vs a symlink); the returned root keeps the normalised
         // spelling the user wrote, so emitted paths stay portable.
         let key = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-        validate_dependency_root(name, &resolved, &key, &canonical_manifest_dir)?;
-        seen.entry(key).or_insert(resolved);
+        if is_registry {
+            validate_registry_dependency_root(
+                name,
+                &resolved,
+                &key,
+                canonical_registry_root.as_deref(),
+            )?;
+        } else {
+            validate_dependency_root(name, &resolved, &key, &canonical_manifest_dir)?;
+        }
+        seen.entry(key).or_insert(ResolvedDependencyRoot {
+            name: name.clone(),
+            root: resolved,
+            registry: is_registry,
+        });
     }
-    let mut roots: Vec<PathBuf> = seen.into_values().collect();
-    roots.sort();
-    roots.dedup();
+    let mut roots: Vec<ResolvedDependencyRoot> = seen.into_values().collect();
+    roots.sort_by(|left, right| {
+        left.root
+            .cmp(&right.root)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    roots.dedup_by(|left, right| left.root == right.root);
     Ok(roots)
 }
 
-/// Collects `.hd` files under `root` plus every path-dependency root of
-/// `manifest`, sorted and deduplicated.
+/// Resolves the source roots of a manifest's dependencies.
+///
+/// See [`dependency_roots_detailed`]; this is the same roots without their
+/// kind flags.
+pub fn dependency_source_roots(
+    manifest: &heddle_pkg::Manifest,
+    manifest_dir: &Path,
+    registry: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    Ok(dependency_roots_detailed(manifest, manifest_dir, registry)?
+        .into_iter()
+        .map(|root| root.root)
+        .collect())
+}
+
+/// Collects `.hd` files under `root` plus every dependency root of
+/// `manifest` (path and registry, resolved over the optional registry at
+/// `registry`), sorted and deduplicated.
 ///
 /// # Errors
 ///
@@ -978,10 +1068,11 @@ pub fn collect_with_dependencies(
     root: &Path,
     manifest: &heddle_pkg::Manifest,
     manifest_dir: &Path,
+    registry: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {
     let mut files =
         collect_sources(root).map_err(|error| format!("{}: {error}", root.display()))?;
-    for dep_root in dependency_source_roots(manifest, manifest_dir)? {
+    for dep_root in dependency_source_roots(manifest, manifest_dir, registry)? {
         let dep_files = collect_sources(&dep_root)
             .map_err(|error| format!("{}: {error}", dep_root.display()))?;
         files.extend(dep_files);
@@ -1225,9 +1316,49 @@ mod tests {
         let mut manifest = heddle_pkg::Manifest::default();
         manifest.set_dependency("dep", "../dep");
         manifest.set_dependency("alias", "./../dep");
-        let roots = super::dependency_source_roots(&manifest, &app).expect("dep roots");
+        let roots = super::dependency_source_roots(&manifest, &app, None).expect("dep roots");
         assert_eq!(roots.len(), 1, "{roots:?}");
         assert!(roots[0].ends_with("dep"), "{roots:?}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn dependency_roots_detailed_marks_registry_roots_and_collects_their_files() {
+        let base = temp_tree("registryroots");
+        let app = base.join("app");
+        let registry_root = base.join("registry");
+        for version in ["0.2.0", "0.2.1"] {
+            let dir = registry_root.join("math").join(version);
+            std::fs::create_dir_all(&dir).expect("registry package dir");
+            std::fs::write(
+                dir.join("lib.hd"),
+                "module math/lib\nfn answer() -> f64 {\n    42.0\n}\n",
+            )
+            .expect("registry package source");
+        }
+        let manifest =
+            heddle_pkg::Manifest::parse(r#"{"dependencies":{"math":{"version":"^0.2"}}}"#)
+                .expect("manifest");
+        let detailed = super::dependency_roots_detailed(&manifest, &app, Some(&registry_root))
+            .expect("detailed roots");
+        assert_eq!(detailed.len(), 1, "{detailed:?}");
+        assert_eq!(detailed[0].name, "math");
+        assert!(detailed[0].registry, "{detailed:?}");
+        assert!(
+            detailed[0].root.ends_with("0.2.1"),
+            "highest ^0.2 match: {:?}",
+            detailed[0].root
+        );
+        let files = super::collect_with_dependencies(&app, &manifest, &app, Some(&registry_root))
+            .expect("collect with registry dep");
+        assert!(
+            files.iter().any(|path| path.ends_with("lib.hd")),
+            "{files:?}"
+        );
+        // Without a registry the same manifest fails by name.
+        let error = super::dependency_source_roots(&manifest, &app, None)
+            .expect_err("registry dep without a registry must fail");
+        assert!(error.contains("registry directory not found"), "{error}");
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
@@ -1237,15 +1368,15 @@ mod tests {
         let app = base.join("app");
         let mut manifest = heddle_pkg::Manifest::default();
         manifest.set_dependency("gone", "../gone");
-        let error =
-            super::dependency_source_roots(&manifest, &app).expect_err("missing dep must fail");
+        let error = super::dependency_source_roots(&manifest, &app, None)
+            .expect_err("missing dep must fail");
         assert!(error.contains("dependency `gone`"), "{error}");
         assert!(error.contains("does not exist"), "{error}");
 
         let mut manifest = heddle_pkg::Manifest::default();
         manifest.set_dependency("file", "../dep/lib.hd");
         let error =
-            super::dependency_source_roots(&manifest, &app).expect_err("file dep must fail");
+            super::dependency_source_roots(&manifest, &app, None).expect_err("file dep must fail");
         assert!(error.contains("dependency `file`"), "{error}");
         assert!(error.contains("is not a directory"), "{error}");
         std::fs::remove_dir_all(&base).expect("cleanup");
@@ -1257,8 +1388,8 @@ mod tests {
         let app = base.join("app");
         let mut manifest = heddle_pkg::Manifest::default();
         manifest.set_dependency("dep", "../dep");
-        let files =
-            super::collect_with_dependencies(&app, &manifest, &app).expect("collect with deps");
+        let files = super::collect_with_dependencies(&app, &manifest, &app, None)
+            .expect("collect with deps");
         assert_eq!(files.len(), 2, "{files:?}");
         assert!(
             files.iter().any(|path| path.ends_with("main.hd")),
@@ -1443,7 +1574,7 @@ mod tests {
         ] {
             let mut manifest = heddle_pkg::Manifest::default();
             manifest.set_dependency("dep", dep_path);
-            let error = super::dependency_source_roots(&manifest, &app)
+            let error = super::dependency_source_roots(&manifest, &app, None)
                 .expect_err("ancestor/self dep must fail");
             assert!(error.contains("dependency `dep`"), "{error}");
             assert!(error.contains(expected), "{error}");
@@ -1451,7 +1582,7 @@ mod tests {
         let mut manifest = heddle_pkg::Manifest::default();
         manifest.set_dependency("dep", filesystem_root().to_string_lossy().into_owned());
         let error =
-            super::dependency_source_roots(&manifest, &app).expect_err("root dep must fail");
+            super::dependency_source_roots(&manifest, &app, None).expect_err("root dep must fail");
         assert!(error.contains("dependency `dep`"), "{error}");
         assert!(error.contains("is a filesystem root"), "{error}");
         std::fs::remove_dir_all(&base).expect("cleanup");

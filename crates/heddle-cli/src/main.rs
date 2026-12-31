@@ -53,10 +53,13 @@ fn print_help() {
     println!();
     println!("commands:");
     println!("  new         scaffold a project (heddle.json, src/main.hd)");
-    println!("  add         add a dependency (--path <dir>)");
-    println!("  lock        resolve path dependencies into heddle.lock");
+    println!("  add         add a dependency (--path <dir> or --version <req>)");
+    println!("  lock        resolve dependencies into heddle.lock");
     println!("    --check   fail if heddle.lock differs from a fresh resolution");
     println!("    --manifest  project manifest (default: heddle.json in the current directory)");
+    println!(
+        "    --registry-dir <dir>  local registry directory (default: $HEDDLE_REGISTRY_DIR or ~/.heddle/registry)"
+    );
     println!("  check       parse and type-check files, reporting diagnostics");
     println!("    --effects list each function's inferred effects");
     println!("  fmt         rewrite files in canonical format");
@@ -67,6 +70,9 @@ fn print_help() {
     println!("    --hoist   evaluate loop-invariant expressions once (experimental)");
     println!("    --locked  require heddle.lock to match a fresh resolution");
     println!("    --manifest  project manifest (default: heddle.json in the source root)");
+    println!(
+        "    --registry-dir <dir>  local registry directory (used by build/lock/check/run/test/bench)"
+    );
     println!("  run         execute a built project in the headless Scratch VM");
     println!("    --steps   runtime steps to execute (default 60)");
     println!("    --json    print the observed state as JSON");
@@ -184,12 +190,15 @@ fn cmd_new(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Command `add`: record a path dependency in `./heddle.json`.
+/// Command `add`: record a dependency in `./heddle.json`.
 ///
-/// The registry does not exist yet, so `--path <dir>` is required; the stored
-/// path is relative to the manifest directory when the dependency lives under
-/// it, and the absolute (verbatim-prefix-stripped) path otherwise. Adding a
-/// name that is already present replaces its path.
+/// Exactly one of `--path <dir>` (a path dependency; the stored path is
+/// relative to the manifest directory when the dependency lives under it,
+/// and the absolute verbatim-prefix-stripped path otherwise) or
+/// `--version <req>` (a registry dependency on the `local` registry; the
+/// constraint is validated with [`heddle_pkg::Constraint::parse`] and
+/// stored as written) is required. Adding a name that is already present
+/// replaces its entry.
 fn cmd_add(args: &[String]) -> ExitCode {
     cmd_add_in(args, Path::new("."))
 }
@@ -197,6 +206,7 @@ fn cmd_add(args: &[String]) -> ExitCode {
 fn cmd_add_in(args: &[String], manifest_dir: &Path) -> ExitCode {
     let mut name: Option<String> = None;
     let mut path_arg: Option<PathBuf> = None;
+    let mut version_arg: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -210,13 +220,23 @@ fn cmd_add_in(args: &[String], manifest_dir: &Path) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--version" => match args.get(index + 1) {
+                Some(value) => {
+                    version_arg = Some(value.clone());
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --version expects a version requirement");
+                    return ExitCode::FAILURE;
+                }
+            },
             other if other.starts_with("--") => {
                 eprintln!("heddle: unknown option `{other}`");
                 return ExitCode::FAILURE;
             }
             other => {
                 if name.is_some() {
-                    eprintln!("usage: heddle add <name> [--path <dir>]");
+                    eprintln!("usage: heddle add <name> [--path <dir> | --version <req>]");
                     return ExitCode::FAILURE;
                 }
                 name = Some(other.to_owned());
@@ -225,7 +245,7 @@ fn cmd_add_in(args: &[String], manifest_dir: &Path) -> ExitCode {
         index += 1;
     }
     let Some(name) = name else {
-        eprintln!("usage: heddle add <name> [--path <dir>]");
+        eprintln!("usage: heddle add <name> [--path <dir> | --version <req>]");
         return ExitCode::FAILURE;
     };
     if name.is_empty()
@@ -237,22 +257,35 @@ fn cmd_add_in(args: &[String], manifest_dir: &Path) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if path_arg.is_some() && version_arg.is_some() {
+        eprintln!("heddle: --path and --version are mutually exclusive");
+        return ExitCode::FAILURE;
+    }
+    if path_arg.is_none() && version_arg.is_none() {
+        eprintln!("heddle: pass --path <dir> or --version <req>");
+        return ExitCode::FAILURE;
+    }
+    if let Some(version_req) = &version_arg {
+        if let Err(error) = heddle_pkg::Constraint::parse(version_req) {
+            eprintln!("heddle: invalid version requirement `{version_req}`: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let manifest_path = manifest_dir.join(heddle_pkg::MANIFEST_FILE);
     if !manifest_path.exists() {
         eprintln!("heddle: no heddle.json in the current directory");
         return ExitCode::FAILURE;
     }
-    let Some(dep_dir) = path_arg else {
-        eprintln!("heddle: registry dependencies are not available yet; pass --path <dir>");
-        return ExitCode::FAILURE;
-    };
-    if !dep_dir.exists() {
-        eprintln!("heddle: --path {} does not exist", dep_dir.display());
-        return ExitCode::FAILURE;
-    }
-    if !dep_dir.is_dir() {
-        eprintln!("heddle: --path {} is not a directory", dep_dir.display());
-        return ExitCode::FAILURE;
+    if let Some(dep_dir) = &path_arg {
+        if !dep_dir.exists() {
+            eprintln!("heddle: --path {} does not exist", dep_dir.display());
+            return ExitCode::FAILURE;
+        }
+        if !dep_dir.is_dir() {
+            eprintln!("heddle: --path {} is not a directory", dep_dir.display());
+            return ExitCode::FAILURE;
+        }
     }
 
     let mut manifest = match heddle_pkg::Manifest::load(&manifest_path) {
@@ -262,17 +295,24 @@ fn cmd_add_in(args: &[String], manifest_dir: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let stored = stored_dependency_path(manifest_dir, &dep_dir);
-    manifest.set_dependency(name.clone(), stored.clone());
+    let summary = if let Some(version_req) = &version_arg {
+        manifest.set_registry_dependency(name.clone(), version_req.clone());
+        format!("{version_req} (registry)")
+    } else {
+        let dep_dir = path_arg.as_deref().expect("checked above");
+        let stored = stored_dependency_path(manifest_dir, dep_dir);
+        manifest.set_dependency(name.clone(), stored.clone());
+        stored.display().to_string()
+    };
     if let Err(error) = fs::write(&manifest_path, manifest.to_json()) {
         eprintln!("heddle: {}: {error}", manifest_path.display());
         return ExitCode::FAILURE;
     }
-    println!("added dependency `{name}` -> {}", stored.display());
+    println!("added dependency `{name}` -> {summary}");
     ExitCode::SUCCESS
 }
 
-/// Command `lock`: resolve the manifest's path dependencies into
+/// Command `lock`: resolve the manifest's dependencies into
 /// `heddle.lock` next to the manifest.
 ///
 /// The lockfile is a deterministic integrity record (name-ordered packages,
@@ -289,6 +329,7 @@ fn cmd_lock(args: &[String]) -> ExitCode {
 fn cmd_lock_in(args: &[String], manifest_dir: &Path) -> ExitCode {
     let mut check = false;
     let mut manifest_arg: Option<PathBuf> = None;
+    let mut registry_arg: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -303,12 +344,22 @@ fn cmd_lock_in(args: &[String], manifest_dir: &Path) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--registry-dir" => match args.get(index + 1) {
+                Some(value) => {
+                    registry_arg = Some(PathBuf::from(value));
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --registry-dir expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
             other if other.starts_with("--") => {
                 eprintln!("heddle: unknown option `{other}`");
                 return ExitCode::FAILURE;
             }
             _ => {
-                eprintln!("usage: heddle lock [--check] [--manifest PATH]");
+                eprintln!("usage: heddle lock [--check] [--manifest PATH] [--registry-dir DIR]");
                 return ExitCode::FAILURE;
             }
         }
@@ -338,7 +389,13 @@ fn cmd_lock_in(args: &[String], manifest_dir: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let lockfile = match heddle_pkg::lock::resolve(&manifest, &effective_manifest_dir) {
+    let registry_dir = registry_dir_for(registry_arg.as_deref());
+    let local_registry = heddle_pkg::registry::LocalRegistry::new(registry_dir.clone());
+    let lockfile = match heddle_pkg::lock::resolve(
+        &manifest,
+        &effective_manifest_dir,
+        Some(&local_registry),
+    ) {
         Ok(lockfile) => lockfile,
         Err(error) => {
             eprintln!("heddle: {error}");
@@ -448,13 +505,37 @@ fn manifest_dir_for(explicit: Option<&Path>, roots: &[String]) -> PathBuf {
     }
 }
 
+/// The local registry directory: `--registry-dir` when given, else a
+/// non-empty `HEDDLE_REGISTRY_DIR`, else `~/.heddle/registry` under
+/// `USERPROFILE` (Windows) or `HOME`. With no home variable at all the
+/// relative `.heddle/registry` is used, which resolution then reports as
+/// not found if a registry dependency actually needs it.
+fn registry_dir_for(flag: Option<&Path>) -> PathBuf {
+    if let Some(flag) = flag {
+        return flag.to_path_buf();
+    }
+    if let Ok(env_dir) = std::env::var("HEDDLE_REGISTRY_DIR") {
+        if !env_dir.trim().is_empty() {
+            return PathBuf::from(env_dir);
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    match home {
+        Some(home) => home.join(".heddle").join("registry"),
+        None => PathBuf::from(".heddle").join("registry"),
+    }
+}
+
 /// A manifest's dependency source roots as root strings, or `ExitCode::FAILURE`
 /// after printing the resolution error the way `load_manifest` prints its own.
 fn dependency_roots_for(
     manifest: &heddle_pkg::Manifest,
     manifest_dir: &Path,
+    registry_dir: &Path,
 ) -> Result<Vec<String>, ExitCode> {
-    heddle_driver::dependency_source_roots(manifest, manifest_dir)
+    heddle_driver::dependency_source_roots(manifest, manifest_dir, Some(registry_dir))
         .map(|roots| {
             roots
                 .iter()
@@ -472,10 +553,11 @@ fn roots_with_dependencies(
     roots: &[String],
     manifest: &heddle_pkg::Manifest,
     explicit_manifest: Option<&Path>,
+    registry_dir: &Path,
 ) -> Result<Vec<String>, ExitCode> {
     let manifest_dir = manifest_dir_for(explicit_manifest, roots);
     let mut extended = roots.to_vec();
-    extended.extend(dependency_roots_for(manifest, &manifest_dir)?);
+    extended.extend(dependency_roots_for(manifest, &manifest_dir, registry_dir)?);
     Ok(extended)
 }
 
@@ -484,8 +566,13 @@ fn roots_with_dependencies(
 /// the manifest is missing, unparseable, or differs from that fresh
 /// resolution. The difference lines are the shared
 /// [`heddle_pkg::lock::differences`] ones, so they match `lock --check`.
-fn check_locked(manifest: &heddle_pkg::Manifest, manifest_dir: &Path) -> Result<(), ExitCode> {
-    let fresh = match heddle_pkg::lock::resolve(manifest, manifest_dir) {
+fn check_locked(
+    manifest: &heddle_pkg::Manifest,
+    manifest_dir: &Path,
+    registry_dir: &Path,
+) -> Result<(), ExitCode> {
+    let local_registry = heddle_pkg::registry::LocalRegistry::new(registry_dir.to_path_buf());
+    let fresh = match heddle_pkg::lock::resolve(manifest, manifest_dir, Some(&local_registry)) {
         Ok(fresh) => fresh,
         Err(error) => {
             eprintln!("heddle: {error}");
@@ -527,11 +614,22 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut hoist = false;
     let mut locked = false;
     let mut manifest_path = None;
+    let mut registry_arg: Option<PathBuf> = None;
     let mut roots = Vec::new();
     let mut index = 0;
 
     while index < args.len() {
         match args[index].as_str() {
+            "--registry-dir" => match args.get(index + 1) {
+                Some(value) => {
+                    registry_arg = Some(PathBuf::from(value));
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --registry-dir expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--out" | "-o" => match args.get(index + 1) {
                 Some(value) => {
                     out = PathBuf::from(value);
@@ -564,18 +662,20 @@ fn cmd_build(args: &[String]) -> ExitCode {
         Ok(manifest) => manifest,
         Err(code) => return code,
     };
+    let registry_dir = registry_dir_for(registry_arg.as_deref());
     // The lockfile gate runs before any compilation or output, so a failed
     // `--locked` build never writes a partial project.
     if locked {
         let manifest_dir = manifest_dir_for(manifest_path.as_deref(), &roots);
-        if let Err(code) = check_locked(&manifest, &manifest_dir) {
+        if let Err(code) = check_locked(&manifest, &manifest_dir, &registry_dir) {
             return code;
         }
     }
-    let roots = match roots_with_dependencies(&roots, &manifest, manifest_path.as_deref()) {
-        Ok(roots) => roots,
-        Err(code) => return code,
-    };
+    let roots =
+        match roots_with_dependencies(&roots, &manifest, manifest_path.as_deref(), &registry_dir) {
+            Ok(roots) => roots,
+            Err(code) => return code,
+        };
     let passes = passes_from_manifest(&manifest, hoist);
     let built = match build_project(&roots, optimize, false, None, passes) {
         Ok(built) => built,
@@ -807,10 +907,21 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut input: Option<PathBuf> = None;
     let mut steps = heddle_vmt::DEFAULT_STEPS;
     let mut json = false;
+    let mut registry_arg: Option<PathBuf> = None;
     let mut index = 0;
 
     while index < args.len() {
         match args[index].as_str() {
+            "--registry-dir" => match args.get(index + 1) {
+                Some(value) => {
+                    registry_arg = Some(PathBuf::from(value));
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --registry-dir expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--steps" | "-n" => match args.get(index + 1).map(|value| value.parse::<u32>()) {
                 Some(Ok(parsed)) => {
                     steps = parsed;
@@ -840,7 +951,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let project = match project_bytes(&input) {
+    let registry_dir = registry_dir_for(registry_arg.as_deref());
+    let project = match project_bytes(&input, &registry_dir) {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
@@ -874,7 +986,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
 ///
 /// Source is compiled from the file's parent directory, which is exactly what
 /// `heddle build <dir>` compiles, so `run` executes the project `build` would produce.
-fn project_bytes(path: &Path) -> Result<Vec<u8>, ExitCode> {
+fn project_bytes(path: &Path, registry_dir: &Path) -> Result<Vec<u8>, ExitCode> {
     let extension = path.extension().and_then(|extension| extension.to_str());
 
     if extension == Some("sb3") {
@@ -900,7 +1012,7 @@ fn project_bytes(path: &Path) -> Result<Vec<u8>, ExitCode> {
 
     let roots = vec![root.display().to_string()];
     let manifest = load_manifest(None, &roots)?;
-    let roots = roots_with_dependencies(&roots, &manifest, None)?;
+    let roots = roots_with_dependencies(&roots, &manifest, None, registry_dir)?;
     let passes = passes_from_manifest(&manifest, false);
     let built = build_project(&roots, true, false, None, passes)?;
     built.sb3.to_bytes().map_err(|error| {
@@ -1089,11 +1201,22 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut step_override: Option<u32> = None;
     let mut filter: Option<String> = None;
     let mut json = false;
+    let mut registry_arg: Option<PathBuf> = None;
     let mut roots: Vec<String> = Vec::new();
     let mut index = 0;
 
     while index < args.len() {
         match args[index].as_str() {
+            "--registry-dir" => match args.get(index + 1) {
+                Some(value) => {
+                    registry_arg = Some(PathBuf::from(value));
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --registry-dir expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--steps" | "-n" => match args.get(index + 1).map(|value| value.parse::<u32>()) {
                 Some(Ok(parsed)) => {
                     step_override = Some(parsed);
@@ -1137,7 +1260,8 @@ fn cmd_test(args: &[String]) -> ExitCode {
         Ok(manifest) => manifest,
         Err(code) => return code,
     };
-    let roots = match roots_with_dependencies(&roots, &manifest, None) {
+    let registry_dir = registry_dir_for(registry_arg.as_deref());
+    let roots = match roots_with_dependencies(&roots, &manifest, None, &registry_dir) {
         Ok(roots) => roots,
         Err(code) => return code,
     };
@@ -1229,10 +1353,21 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let mut iterations = 200_000;
     let mut repeats = 3;
     let mut manifest_path = None;
+    let mut registry_arg: Option<PathBuf> = None;
     let mut index = 0;
 
     while index < args.len() {
         match args[index].as_str() {
+            "--registry-dir" => match args.get(index + 1) {
+                Some(value) => {
+                    registry_arg = Some(PathBuf::from(value));
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --registry-dir expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--vm" => run_vm = true,
             "--json" => json = true,
             "--calibrate" => calibrate = true,
@@ -1320,7 +1455,12 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             Err(code) => return code,
         };
         let manifest_dir = manifest_dir_for(manifest_path.as_deref(), std::slice::from_ref(root));
-        let dep_roots = match heddle_driver::dependency_source_roots(&manifest, &manifest_dir) {
+        let registry_dir = registry_dir_for(registry_arg.as_deref());
+        let dep_roots = match heddle_driver::dependency_source_roots(
+            &manifest,
+            &manifest_dir,
+            Some(&registry_dir),
+        ) {
             Ok(roots) => roots,
             Err(message) => {
                 eprintln!("heddle: {message}");
@@ -1811,17 +1951,31 @@ fn collect(args: &[String]) -> Result<Vec<PathBuf>, String> {
 
 fn cmd_check(args: &[String]) -> ExitCode {
     let mut show_effects = false;
+    let mut registry_arg: Option<PathBuf> = None;
     let mut roots: Vec<String> = Vec::new();
-    for arg in args {
-        match arg.as_str() {
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
             "--effects" => show_effects = true,
+            "--registry-dir" => match args.get(index + 1) {
+                Some(value) => {
+                    registry_arg = Some(PathBuf::from(value));
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --registry-dir expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
             other if other.starts_with("--") => {
                 eprintln!("heddle: unknown option `{other}`");
                 return ExitCode::FAILURE;
             }
             other => roots.push(other.to_owned()),
         }
+        index += 1;
     }
+    let registry_dir = registry_dir_for(registry_arg.as_deref());
 
     // Path dependencies join the checked set: discover each root's manifest
     // (an absent one is empty; a malformed one is an error, as in `build`)
@@ -1841,7 +1995,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        match dependency_roots_for(&manifest, &manifest_dir) {
+        match dependency_roots_for(&manifest, &manifest_dir, &registry_dir) {
             Ok(dep_roots) => extended_roots.extend(dep_roots),
             Err(code) => return code,
         }
@@ -2479,8 +2633,8 @@ mod tests {
         let manifest =
             heddle_pkg::Manifest::load(&dir.join("heddle.json")).expect("manifest parses");
         assert_eq!(
-            manifest.dependencies()["vec"].path,
-            PathBuf::from("libs").join("vec"),
+            manifest.dependencies()["vec"].path(),
+            Some(PathBuf::from("libs").join("vec").as_path()),
             "a dependency under the project stores a relative path"
         );
 
@@ -2494,8 +2648,8 @@ mod tests {
             heddle_pkg::Manifest::load(&dir.join("heddle.json")).expect("manifest parses");
         assert_eq!(manifest.dependencies().len(), 1);
         assert_eq!(
-            manifest.dependencies()["vec"].path,
-            PathBuf::from("libs").join("other")
+            manifest.dependencies()["vec"].path(),
+            Some(PathBuf::from("libs").join("other").as_path())
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -2513,7 +2667,7 @@ mod tests {
         assert_eq!(cmd_add_in(&args, &dir), std::process::ExitCode::FAILURE);
 
         fs::write(dir.join("heddle.json"), "{}\n").expect("manifest");
-        // Registry form is not available yet.
+        // Neither --path nor --version is a usage error.
         assert_eq!(
             cmd_add_in(&argument_vec(&["vec"]), &dir),
             std::process::ExitCode::FAILURE
@@ -2748,6 +2902,251 @@ mod tests {
     }
 
     #[test]
+    fn add_version_writes_a_registry_dependency() {
+        let dir = temp_project("add-version");
+        fs::create_dir_all(&dir).expect("project dir");
+        fs::write(dir.join("heddle.json"), "{}\n").expect("manifest");
+
+        assert_eq!(
+            cmd_add_in(&argument_vec(&["math", "--version", "^0.2"]), &dir),
+            std::process::ExitCode::SUCCESS
+        );
+        let manifest =
+            heddle_pkg::Manifest::load(&dir.join("heddle.json")).expect("manifest parses");
+        assert_eq!(
+            manifest.dependencies()["math"],
+            heddle_pkg::Dependency::Registry {
+                registry: "local".to_owned(),
+                version: "^0.2".to_owned(),
+            }
+        );
+        let text = fs::read_to_string(dir.join("heddle.json")).expect("manifest text");
+        assert!(text.contains("\"version\": \"^0.2\""), "{text}");
+        assert!(!text.contains("\"registry\""), "{text}");
+
+        // Re-adding with a path replaces the registry entry, and back.
+        assert_eq!(
+            cmd_add_in(&argument_vec(&["math", "--version", "~0.2.1"]), &dir),
+            std::process::ExitCode::SUCCESS
+        );
+        let manifest =
+            heddle_pkg::Manifest::load(&dir.join("heddle.json")).expect("manifest parses");
+        assert_eq!(
+            manifest.dependencies()["math"],
+            heddle_pkg::Dependency::Registry {
+                registry: "local".to_owned(),
+                version: "~0.2.1".to_owned(),
+            }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_rejects_both_path_and_version_and_bad_constraints() {
+        let dir = temp_project("add-version-rejects");
+        fs::create_dir_all(&dir).expect("project dir");
+        let dep = dir.join("dep");
+        fs::create_dir_all(&dep).expect("dep dir");
+        fs::write(dir.join("heddle.json"), "{}\n").expect("manifest");
+
+        // Both --path and --version.
+        let both = vec![
+            "math".to_owned(),
+            "--path".to_owned(),
+            dep.to_string_lossy().into_owned(),
+            "--version".to_owned(),
+            "^0.2".to_owned(),
+        ];
+        assert_eq!(cmd_add_in(&both, &dir), std::process::ExitCode::FAILURE);
+        // --version without a value.
+        assert_eq!(
+            cmd_add_in(&argument_vec(&["math", "--version"]), &dir),
+            std::process::ExitCode::FAILURE
+        );
+        // A malformed constraint.
+        assert_eq!(
+            cmd_add_in(&argument_vec(&["math", "--version", "*"]), &dir),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(
+            cmd_add_in(
+                &argument_vec(&["math", "--version", "^1.2.3 || ^2.0.0"]),
+                &dir
+            ),
+            std::process::ExitCode::FAILURE
+        );
+        // --registry-dir is not an `add` option (the registry is chosen at
+        // resolve time, not recorded per dependency beyond "local").
+        assert_eq!(
+            cmd_add_in(
+                &argument_vec(&["math", "--version", "^0.2", "--registry-dir", "somewhere"]),
+                &dir
+            ),
+            std::process::ExitCode::FAILURE
+        );
+
+        let manifest =
+            heddle_pkg::Manifest::load(&dir.join("heddle.json")).expect("manifest parses");
+        assert!(
+            manifest.dependencies().is_empty(),
+            "rejected adds record nothing"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A temp registry with `math` at 0.2.0 and 0.2.1 under `base/registry`,
+    /// plus an app at `base/app` depending on it by `^0.2`.
+    fn registry_project(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = temp_project(tag);
+        let app = base.join("app");
+        let registry_root = base.join("registry");
+        fs::create_dir_all(app.join("src")).expect("app src");
+        fs::write(
+            app.join("heddle.json"),
+            "{\"dependencies\":{\"math\":{\"version\":\"^0.2\"}}}\n",
+        )
+        .expect("app manifest");
+        fs::write(
+            app.join("src").join("main.hd"),
+            "module app\n\nuse math/lib.{answer}\n\nsprite Cat {\n    costume \"costume1\"\n\n    var total: f64 = 0.0\n\n    when flag {\n        total = answer()\n    }\n\n    test \"answer is 42\" {\n        assert_eq(answer(), 42.0)\n    }\n}\n",
+        )
+        .expect("app source");
+        for version in ["0.2.0", "0.2.1"] {
+            let dir = registry_root.join("math").join(version);
+            fs::create_dir_all(&dir).expect("registry package dir");
+            fs::write(
+                dir.join("lib.hd"),
+                "module math/lib\n\nfn answer() -> f64 {\n    42.0\n}\n",
+            )
+            .expect("registry package source");
+        }
+        (base, app, registry_root)
+    }
+
+    #[test]
+    fn lock_and_locked_build_resolve_a_registry_dependency() {
+        let (base, app, registry_root) = registry_project("registry-locked");
+        let registry_arg = registry_root.to_string_lossy().into_owned();
+
+        // Locking against a missing registry fails; with the real
+        // --registry-dir it pins math 0.2.1 (the highest ^0.2 match) in a
+        // version 2 lockfile.
+        assert_eq!(
+            cmd_lock_in(
+                &argument_vec(&[
+                    "--registry-dir",
+                    &base.join("no-such-registry").to_string_lossy()
+                ]),
+                &app
+            ),
+            std::process::ExitCode::FAILURE
+        );
+        assert!(!app.join("heddle.lock").exists());
+        let lock_args = argument_vec(&["--registry-dir", &registry_arg]);
+        assert_eq!(
+            cmd_lock_in(&lock_args, &app),
+            std::process::ExitCode::SUCCESS
+        );
+        let lock_text = fs::read_to_string(app.join("heddle.lock")).expect("lockfile was written");
+        assert!(lock_text.contains("\"version\": 2"), "{lock_text}");
+        assert!(lock_text.contains("\"kind\": \"registry\""), "{lock_text}");
+        assert!(lock_text.contains("\"version\": \"0.2.1\""), "{lock_text}");
+        assert_eq!(
+            cmd_lock_in(
+                &argument_vec(&["--check", "--registry-dir", &registry_arg]),
+                &app
+            ),
+            std::process::ExitCode::SUCCESS
+        );
+
+        // Checking resolves the same registry dependency for `check`.
+        let mut check_args = dir_arg(&app);
+        check_args.push("--registry-dir".to_owned());
+        check_args.push(registry_arg.clone());
+        assert_eq!(cmd_check(&check_args), std::process::ExitCode::SUCCESS);
+
+        // A locked build through the registry succeeds and writes output.
+        let out = base.join("locked.sb3");
+        let build_args = vec![
+            app.to_string_lossy().into_owned(),
+            "--out".to_owned(),
+            out.to_string_lossy().into_owned(),
+            "--locked".to_owned(),
+            "--registry-dir".to_owned(),
+            registry_arg.clone(),
+        ];
+        assert_eq!(cmd_build(&build_args), std::process::ExitCode::SUCCESS);
+        assert!(out.exists(), "locked registry build writes");
+
+        // Editing the registry package source makes the lockfile stale.
+        fs::write(
+            registry_root.join("math").join("0.2.1").join("lib.hd"),
+            "module math/lib\n\nfn answer() -> f64 {\n    43.0\n}\n",
+        )
+        .expect("edit registry source");
+        assert_eq!(
+            cmd_lock_in(
+                &argument_vec(&["--check", "--registry-dir", &registry_arg]),
+                &app
+            ),
+            std::process::ExitCode::FAILURE,
+            "stale after a registry package edit"
+        );
+        let stale_out = base.join("stale.sb3");
+        let stale_args = vec![
+            app.to_string_lossy().into_owned(),
+            "--out".to_owned(),
+            stale_out.to_string_lossy().into_owned(),
+            "--locked".to_owned(),
+            "--registry-dir".to_owned(),
+            registry_arg.clone(),
+        ];
+        assert_eq!(cmd_build(&stale_args), std::process::ExitCode::FAILURE);
+        assert!(
+            !stale_out.exists(),
+            "no output when the registry lock is stale"
+        );
+
+        // Restoring the source and tightening the constraint re-pins to
+        // 0.2.0, which the lockfile reports as a change (version differs).
+        fs::write(
+            registry_root.join("math").join("0.2.1").join("lib.hd"),
+            "module math/lib\n\nfn answer() -> f64 {\n    42.0\n}\n",
+        )
+        .expect("restore registry source");
+        assert_eq!(
+            cmd_lock_in(
+                &argument_vec(&["--check", "--registry-dir", &registry_arg]),
+                &app
+            ),
+            std::process::ExitCode::SUCCESS
+        );
+        fs::write(
+            app.join("heddle.json"),
+            "{\"dependencies\":{\"math\":{\"version\":\"=0.2.0\"}}}\n",
+        )
+        .expect("tightened manifest");
+        assert_eq!(
+            cmd_lock_in(
+                &argument_vec(&["--check", "--registry-dir", &registry_arg]),
+                &app
+            ),
+            std::process::ExitCode::FAILURE,
+            "stale after the pinned version changes"
+        );
+        assert_eq!(
+            cmd_lock_in(&argument_vec(&["--registry-dir", &registry_arg]), &app),
+            std::process::ExitCode::SUCCESS
+        );
+        let relocked = fs::read_to_string(app.join("heddle.lock")).expect("relocked lockfile");
+        assert!(relocked.contains("\"version\": \"0.2.0\""), "{relocked}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn lock_rejects_a_missing_manifest_and_bad_options() {
         let dir = temp_project("lock-rejects");
         fs::create_dir_all(&dir).expect("project dir");
@@ -2779,7 +3178,7 @@ mod tests {
         assert_eq!(cmd_lock_in(&[], &dir), std::process::ExitCode::SUCCESS);
         assert_eq!(
             fs::read_to_string(dir.join("heddle.lock")).expect("lockfile was written"),
-            "{\n  \"version\": 1,\n  \"packages\": []\n}\n"
+            "{\n  \"version\": 2,\n  \"packages\": []\n}\n"
         );
 
         let _ = fs::remove_dir_all(&dir);

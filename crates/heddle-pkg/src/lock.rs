@@ -1,8 +1,10 @@
-//! The `heddle.lock` lockfile: a deterministic record of a project's path
-//! dependencies.
+//! The `heddle.lock` lockfile: a deterministic record of a project's
+//! dependencies (format version 2; version 1 still parses).
 //!
-//! [`resolve`] walks every path dependency declared in a
-//! [`Manifest`](super::Manifest), collects its `.hd` files recursively, and
+//! [`resolve`] walks every dependency declared in a
+//! [`Manifest`](super::Manifest) — path dependencies as written, registry
+//! dependencies at the version the [`registry`]'s resolver assigned —
+//! collects its `.hd` files recursively, and
 //! records each package's manifest path, its sorted relative file list, and a
 //! source digest. The digest is FNV-1a 64 over, for each file in sorted
 //! order, the file's forward-slash relative path, a NUL byte, the file
@@ -25,29 +27,48 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value as Json;
 
-use super::Manifest;
+use super::registry::{LocalRegistry, ResolvedKind};
+use super::{Manifest, Version};
 
 /// The lockfile name written next to `heddle.json`.
 pub const LOCK_FILE: &str = "heddle.lock";
 
-/// The lockfile format version [`Lockfile::parse`] accepts and
-/// [`Lockfile::to_json`] emits.
-pub const LOCK_VERSION: u32 = 1;
+/// The lockfile format version [`Lockfile::to_json`] emits. Version 1
+/// (path packages only, no `kind`) is still accepted by [`Lockfile::parse`].
+pub const LOCK_VERSION: u32 = 2;
 
-/// A resolved lockfile: every path dependency of a manifest, in name order.
+/// A resolved lockfile: every dependency of a manifest, in name order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lockfile {
     packages: Vec<LockedPackage>,
 }
 
-/// One locked path dependency.
+/// How one locked package is sourced (its `kind` in the lockfile).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockedPackageKind {
+    /// A path dependency: `path` is the manifest path exactly as written,
+    /// normalised to forward slashes so the bytes are identical on every
+    /// platform.
+    Path {
+        /// The forward-slash manifest path.
+        path: String,
+    },
+    /// A registry dependency pinned by the resolver.
+    Registry {
+        /// The registry name (`"local"`).
+        registry: String,
+        /// The assigned version, canonical SemVer text.
+        version: String,
+    },
+}
+
+/// One locked dependency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockedPackage {
     /// The dependency name as declared in the manifest.
     pub name: String,
-    /// The dependency path exactly as written in the manifest, normalised to
-    /// forward slashes so the bytes are identical on every platform.
-    pub path: String,
+    /// How the package is sourced.
+    pub kind: LockedPackageKind,
     /// Sixteen lowercase hex digits: the FNV-1a 64 digest of the package's
     /// files (see the module docs).
     pub source: String,
@@ -64,8 +85,10 @@ impl Lockfile {
 
     /// Serialises the lockfile deterministically: pretty 2-space JSON, LF
     /// newlines, a trailing newline, `version` first and packages in name
-    /// order. The empty lockfile is exactly
-    /// `"{\n  \"version\": 1,\n  \"packages\": []\n}\n"`.
+    /// order. Package keys are alphabetical: `files`, `kind`, `name`, then
+    /// `path` (path packages) or `registry`/`source`/`version` (registry
+    /// packages). The empty lockfile is exactly
+    /// `"{\n  \"version\": 2,\n  \"packages\": []\n}\n"`.
     #[must_use]
     pub fn to_json(&self) -> String {
         fn json_string(text: &str) -> String {
@@ -74,7 +97,7 @@ impl Lockfile {
             serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
         }
 
-        let mut out = String::from("{\n  \"version\": 1,\n  \"packages\": ");
+        let mut out = String::from("{\n  \"version\": 2,\n  \"packages\": ");
         if self.packages.is_empty() {
             out.push_str("[]\n");
         } else {
@@ -95,18 +118,33 @@ impl Lockfile {
                     }
                     out.push_str("      ],\n");
                 }
-                out.push_str(&format!(
-                    "      \"name\": {},\n",
-                    json_string(&package.name)
-                ));
-                out.push_str(&format!(
-                    "      \"path\": {},\n",
-                    json_string(&package.path)
-                ));
-                out.push_str(&format!(
-                    "      \"source\": {}\n",
-                    json_string(&package.source)
-                ));
+                match &package.kind {
+                    LockedPackageKind::Path { path } => {
+                        out.push_str("      \"kind\": \"path\",\n");
+                        out.push_str(&format!(
+                            "      \"name\": {},\n",
+                            json_string(&package.name)
+                        ));
+                        out.push_str(&format!("      \"path\": {},\n", json_string(path)));
+                        out.push_str(&format!(
+                            "      \"source\": {}\n",
+                            json_string(&package.source)
+                        ));
+                    }
+                    LockedPackageKind::Registry { registry, version } => {
+                        out.push_str("      \"kind\": \"registry\",\n");
+                        out.push_str(&format!(
+                            "      \"name\": {},\n",
+                            json_string(&package.name)
+                        ));
+                        out.push_str(&format!("      \"registry\": {},\n", json_string(registry)));
+                        out.push_str(&format!(
+                            "      \"source\": {},\n",
+                            json_string(&package.source)
+                        ));
+                        out.push_str(&format!("      \"version\": {}\n", json_string(version)));
+                    }
+                }
                 out.push_str("    }");
                 if package_index + 1 < self.packages.len() {
                     out.push(',');
@@ -119,9 +157,12 @@ impl Lockfile {
         out
     }
 
-    /// Parses a lockfile strictly: `version` must be [`LOCK_VERSION`], only
+    /// Parses a lockfile strictly: `version` must be 1 or 2, only
     /// `version`/`packages` are allowed at the top level, and every package
-    /// object must carry exactly `name`, `path`, `source` and `files`.
+    /// object must carry exactly the fields its `kind` requires. A version
+    /// 1 package has no `kind` (it defaults to a path package) and must not
+    /// carry `registry`/`version` fields; a version 2 package must carry a
+    /// `kind`.
     ///
     /// # Errors
     ///
@@ -141,8 +182,9 @@ impl Lockfile {
         let version = object
             .get("version")
             .ok_or_else(|| LockError::Parse("`version` is required".to_owned()))?;
-        match version.as_u64() {
-            Some(1) => {}
+        let lock_version = match version.as_u64() {
+            Some(1) => 1,
+            Some(2) => 2,
             Some(other) => {
                 return Err(LockError::Parse(format!(
                     "unsupported lockfile version {other}"
@@ -150,10 +192,10 @@ impl Lockfile {
             }
             None => {
                 return Err(LockError::Parse(
-                    "`version` must be the number 1".to_owned(),
+                    "`version` must be the number 1 or 2".to_owned(),
                 ));
             }
-        }
+        };
         let packages_value = object
             .get("packages")
             .ok_or_else(|| LockError::Parse("`packages` is required".to_owned()))?;
@@ -163,7 +205,7 @@ impl Lockfile {
 
         let mut packages = Vec::with_capacity(packages_array.len());
         for (index, entry) in packages_array.iter().enumerate() {
-            packages.push(parse_package(entry, index)?);
+            packages.push(parse_package(entry, index, lock_version)?);
         }
         Ok(Self { packages })
     }
@@ -183,12 +225,23 @@ impl Lockfile {
     }
 }
 
-fn parse_package(entry: &Json, index: usize) -> Result<LockedPackage, LockError> {
+fn parse_package(
+    entry: &Json,
+    index: usize,
+    lock_version: u64,
+) -> Result<LockedPackage, LockError> {
     let object = entry
         .as_object()
         .ok_or_else(|| LockError::Parse(format!("`packages[{index}]` must be an object")))?;
     for key in object.keys() {
-        if key != "name" && key != "path" && key != "source" && key != "files" {
+        if key != "name"
+            && key != "path"
+            && key != "source"
+            && key != "files"
+            && key != "kind"
+            && key != "registry"
+            && key != "version"
+        {
             return Err(LockError::Parse(format!(
                 "unknown lockfile key `{key}` in `packages[{index}]`"
             )));
@@ -209,8 +262,73 @@ fn parse_package(entry: &Json, index: usize) -> Result<LockedPackage, LockError>
         Ok(text.to_owned())
     };
     let name = string_field("name")?;
-    let path = string_field("path")?;
     let source = string_field("source")?;
+
+    // The `kind` decides which remaining fields the package must and must
+    // not carry. Version 1 predates `kind`: a missing kind is a path
+    // package there, and only there.
+    let kind_text: Option<String> = match object.get("kind") {
+        Some(value) => {
+            let text = value.as_str().ok_or_else(|| {
+                LockError::Parse(format!("`packages[{index}].kind` must be a string"))
+            })?;
+            if text.is_empty() {
+                return Err(LockError::Parse(format!(
+                    "`packages[{index}].kind` must not be empty"
+                )));
+            }
+            Some(text.to_owned())
+        }
+        None => None,
+    };
+    let forbid = |key: &str| -> Result<(), LockError> {
+        if object.contains_key(key) {
+            return Err(LockError::Parse(format!(
+                "`packages[{index}]` must not have a `{key}`"
+            )));
+        }
+        Ok(())
+    };
+    let kind = match kind_text.as_deref() {
+        None if lock_version == 1 => {
+            forbid("registry")?;
+            forbid("version")?;
+            LockedPackageKind::Path {
+                path: string_field("path")?,
+            }
+        }
+        Some("path") => {
+            forbid("registry")?;
+            forbid("version")?;
+            LockedPackageKind::Path {
+                path: string_field("path")?,
+            }
+        }
+        Some("registry") => {
+            if lock_version == 1 {
+                return Err(LockError::Parse(format!(
+                    "`packages[{index}]`: a registry package requires lockfile version 2"
+                )));
+            }
+            forbid("path")?;
+            let registry = string_field("registry")?;
+            let version = string_field("version")?;
+            Version::parse(&version).map_err(|error| {
+                LockError::Parse(format!("`packages[{index}].version` {version}: {error}"))
+            })?;
+            LockedPackageKind::Registry { registry, version }
+        }
+        Some(other) => {
+            return Err(LockError::Parse(format!(
+                "unknown lockfile kind `{other}` in `packages[{index}]`"
+            )));
+        }
+        None => {
+            return Err(LockError::Parse(format!(
+                "`packages[{index}]` must have a `kind`"
+            )));
+        }
+    };
     let files_value = object
         .get("files")
         .ok_or_else(|| LockError::Parse(format!("`packages[{index}]` must have a `files`")))?;
@@ -233,30 +351,43 @@ fn parse_package(entry: &Json, index: usize) -> Result<LockedPackage, LockError>
     }
     Ok(LockedPackage {
         name,
-        path,
+        kind,
         source,
         files,
     })
 }
 
-/// Resolves a manifest's path dependencies into a lockfile.
+/// Resolves a manifest's dependencies into a lockfile.
 ///
-/// Dependencies are visited in name order ([`Manifest::dependencies`] is a
-/// `BTreeMap`). Each dependency directory resolves against `manifest_dir`
-/// exactly as the driver resolves it for a build; a missing directory, a
+/// The manifest is first resolved with [`registry::resolve`] over
+/// `registry` (path dependencies as written; registry dependencies at
+/// their assigned versions), then each resolved package is walked in name
+/// order. A path package keeps the version 1 rules: its directory resolves
+/// against `manifest_dir`, and a filesystem root or a directory containing
+/// the project is rejected. A registry package instead must canonicalise
+/// inside the canonical registry root. A missing directory, a
 /// non-directory, or a directory without any `.hd` file is an error naming
 /// the dependency.
 ///
 /// # Errors
 ///
-/// Returns a [`LockError`] naming the offending dependency, or
+/// Returns a [`LockError`] naming the offending dependency,
+/// [`LockError::Resolve`] when registry resolution itself fails, or
 /// [`LockError::Read`] for an I/O error while walking or reading a source
 /// file.
-pub fn resolve(manifest: &Manifest, manifest_dir: &Path) -> Result<Lockfile, LockError> {
+pub fn resolve(
+    manifest: &Manifest,
+    manifest_dir: &Path,
+    registry: Option<&LocalRegistry>,
+) -> Result<Lockfile, LockError> {
+    let resolution = super::registry::resolve(manifest, manifest_dir, registry)
+        .map_err(|error| LockError::Resolve(error.to_string()))?;
+    let canonical_registry_root =
+        registry.and_then(|registry| fs::canonicalize(registry.root()).ok());
     let canonical_manifest_dir = fs::canonicalize(manifest_dir).ok();
-    let mut packages = Vec::with_capacity(manifest.dependencies().len());
-    for (name, dependency) in manifest.dependencies() {
-        let resolved = manifest_dir.join(&dependency.path);
+    let mut packages = Vec::with_capacity(resolution.packages.len());
+    for (name, package) in &resolution.packages {
+        let resolved = package.root.clone();
         if !resolved.exists() {
             return Err(LockError::MissingDependency {
                 dependency: name.clone(),
@@ -273,21 +404,46 @@ pub fn resolve(manifest: &Manifest, manifest_dir: &Path) -> Result<Lockfile, Loc
             path: resolved.clone(),
             message: error.to_string(),
         })?;
-        if canonical.parent().is_none() {
-            return Err(LockError::RootDependency {
-                dependency: name.clone(),
-                path: resolved,
-            });
-        }
-        if canonical_manifest_dir
-            .as_deref()
-            .is_some_and(|project| project.starts_with(&canonical))
-        {
-            return Err(LockError::ContainsProject {
-                dependency: name.clone(),
-                path: resolved,
-            });
-        }
+        let locked_kind = match &package.kind {
+            ResolvedKind::Path { path } => {
+                if canonical.parent().is_none() {
+                    return Err(LockError::RootDependency {
+                        dependency: name.clone(),
+                        path: resolved,
+                    });
+                }
+                if canonical_manifest_dir
+                    .as_deref()
+                    .is_some_and(|project| project.starts_with(&canonical))
+                {
+                    return Err(LockError::ContainsProject {
+                        dependency: name.clone(),
+                        path: resolved,
+                    });
+                }
+                LockedPackageKind::Path {
+                    path: forward_slashes(path),
+                }
+            }
+            ResolvedKind::Registry {
+                registry: registry_name,
+                version,
+            } => {
+                let inside = canonical_registry_root
+                    .as_deref()
+                    .is_some_and(|root| canonical.starts_with(root));
+                if !inside {
+                    return Err(LockError::OutsideRegistry {
+                        dependency: name.clone(),
+                        path: resolved,
+                    });
+                }
+                LockedPackageKind::Registry {
+                    registry: registry_name.clone(),
+                    version: version.to_string(),
+                }
+            }
+        };
         let mut found: Vec<(String, PathBuf)> = Vec::new();
         let mut walk = WalkState {
             entries: 0,
@@ -319,7 +475,7 @@ pub fn resolve(manifest: &Manifest, manifest_dir: &Path) -> Result<Lockfile, Loc
         }
         packages.push(LockedPackage {
             name: name.clone(),
-            path: forward_slashes(&dependency.path),
+            kind: locked_kind,
             source: format!("{hash:016x}"),
             files,
         });
@@ -518,6 +674,15 @@ pub enum LockError {
         /// The resolved dependency path.
         path: PathBuf,
     },
+    /// A registry package's root canonicalises outside the registry root.
+    OutsideRegistry {
+        /// The dependency name.
+        dependency: String,
+        /// The resolved package root.
+        path: PathBuf,
+    },
+    /// Registry resolution failed (conflict, missing registry, bad data).
+    Resolve(String),
     /// Walking a dependency exceeded a depth, entry, file or size limit.
     Limit(String),
     /// A file or directory could not be read.
@@ -559,6 +724,12 @@ impl fmt::Display for LockError {
                 "dependency `{dependency}`: {} contains the project directory",
                 path.display()
             ),
+            Self::OutsideRegistry { dependency, path } => write!(
+                formatter,
+                "dependency `{dependency}`: {} is outside the registry",
+                path.display()
+            ),
+            Self::Resolve(message) => write!(formatter, "{message}"),
             Self::Limit(message) => write!(formatter, "{message}"),
             Self::Read { path, message } => write!(formatter, "{}: {message}", path.display()),
             Self::Parse(message) => write!(formatter, "invalid lockfile: {message}"),
@@ -610,11 +781,16 @@ mod tests {
     fn resolve_lists_sorted_forward_slash_files_and_a_hex_source() {
         let (app, _dep) = dep_tree("nested");
         let manifest = manifest_with_dep("../dep");
-        let lock = resolve(&manifest, &app).expect("resolves");
+        let lock = resolve(&manifest, &app, None).expect("resolves");
         assert_eq!(lock.packages().len(), 1);
         let package = &lock.packages()[0];
         assert_eq!(package.name, "dep");
-        assert_eq!(package.path, "../dep");
+        assert_eq!(
+            package.kind,
+            super::LockedPackageKind::Path {
+                path: "../dep".to_owned()
+            }
+        );
         assert_eq!(package.files, ["lib.hd", "lib/a.hd", "lib/b.hd"]);
         assert_eq!(package.source.len(), 16);
         assert!(package.source.chars().all(hex_check), "{}", package.source);
@@ -629,14 +805,14 @@ mod tests {
     fn two_resolves_of_the_same_tree_are_byte_identical() {
         let (app, _dep) = dep_tree("identical");
         let manifest = manifest_with_dep("../dep");
-        let first = resolve(&manifest, &app).expect("first resolve");
-        let second = resolve(&manifest, &app).expect("second resolve");
+        let first = resolve(&manifest, &app, None).expect("first resolve");
+        let second = resolve(&manifest, &app, None).expect("second resolve");
         assert_eq!(first, second);
         assert_eq!(first.to_json(), second.to_json());
         // The exact serialised shape, with the digest filled from the
         // resolve so the layout is pinned independently of the hash.
         let expected = format!(
-            "{{\n  \"version\": 1,\n  \"packages\": [\n    {{\n      \"files\": [\n        \"lib.hd\",\n        \"lib/a.hd\",\n        \"lib/b.hd\"\n      ],\n      \"name\": \"dep\",\n      \"path\": \"../dep\",\n      \"source\": \"{}\"\n    }}\n  ]\n}}\n",
+            "{{\n  \"version\": 2,\n  \"packages\": [\n    {{\n      \"files\": [\n        \"lib.hd\",\n        \"lib/a.hd\",\n        \"lib/b.hd\"\n      ],\n      \"kind\": \"path\",\n      \"name\": \"dep\",\n      \"path\": \"../dep\",\n      \"source\": \"{}\"\n    }}\n  ]\n}}\n",
             first.packages()[0].source
         );
         assert_eq!(first.to_json(), expected);
@@ -647,7 +823,7 @@ mod tests {
     fn editing_or_adding_a_file_changes_the_source_digest() {
         let (app, dep) = dep_tree("digest");
         let manifest = manifest_with_dep("../dep");
-        let before = resolve(&manifest, &app).expect("resolves");
+        let before = resolve(&manifest, &app, None).expect("resolves");
         let source_before = before.packages()[0].source.clone();
 
         fs::write(
@@ -655,12 +831,12 @@ mod tests {
             "module dep/lib/a\n// changed\n",
         )
         .expect("edit dep source");
-        let edited = resolve(&manifest, &app).expect("resolves after edit");
+        let edited = resolve(&manifest, &app, None).expect("resolves after edit");
         assert_ne!(edited.packages()[0].source, source_before);
         assert_eq!(edited.packages()[0].files, before.packages()[0].files);
 
         fs::write(dep.join("lib").join("c.hd"), "module dep/lib/c\n").expect("new dep source");
-        let grown = resolve(&manifest, &app).expect("resolves after add");
+        let grown = resolve(&manifest, &app, None).expect("resolves after add");
         assert_ne!(grown.packages()[0].source, edited.packages()[0].source);
         assert_eq!(
             grown.packages()[0].files,
@@ -675,8 +851,8 @@ mod tests {
         let app = base.join("app");
         fs::create_dir_all(&app).expect("app dir");
 
-        let missing =
-            resolve(&manifest_with_dep("../gone"), &app).expect_err("missing dependency must fail");
+        let missing = resolve(&manifest_with_dep("../gone"), &app, None)
+            .expect_err("missing dependency must fail");
         assert_eq!(
             missing,
             LockError::MissingDependency {
@@ -691,8 +867,8 @@ mod tests {
 
         let file_dep = base.join("afile");
         fs::write(&file_dep, "not a directory").expect("file dep");
-        let not_dir =
-            resolve(&manifest_with_dep("../afile"), &app).expect_err("file dependency must fail");
+        let not_dir = resolve(&manifest_with_dep("../afile"), &app, None)
+            .expect_err("file dependency must fail");
         assert!(
             matches!(not_dir, LockError::NotDirectory { .. }),
             "{not_dir}"
@@ -705,7 +881,7 @@ mod tests {
         let empty_dep = base.join("empty");
         fs::create_dir_all(empty_dep.join("sub")).expect("empty dep dir");
         fs::write(empty_dep.join("readme.txt"), "no sources").expect("non-source file");
-        let no_sources = resolve(&manifest_with_dep("../empty"), &app)
+        let no_sources = resolve(&manifest_with_dep("../empty"), &app, None)
             .expect_err("sourceless dependency must fail");
         assert_eq!(
             no_sources,
@@ -721,7 +897,7 @@ mod tests {
     fn a_lockfile_round_trips_through_parse() {
         let (app, _dep) = dep_tree("roundtrip");
         let manifest = manifest_with_dep("../dep");
-        let lock = resolve(&manifest, &app).expect("resolves");
+        let lock = resolve(&manifest, &app, None).expect("resolves");
         let reparsed = Lockfile::parse(&lock.to_json()).expect("to_json output parses");
         assert_eq!(reparsed, lock);
         let _ = fs::remove_dir_all(app.parent().expect("base"));
@@ -732,7 +908,7 @@ mod tests {
         for text in [
             "not json",
             "[]",
-            r#"{"version":2,"packages":[]}"#,
+            r#"{"version":3,"packages":[]}"#,
             r#"{"version":"1","packages":[]}"#,
             r#"{"packages":[]}"#,
             r#"{"version":1}"#,
@@ -742,20 +918,157 @@ mod tests {
             r#"{"version":1,"packages":[{"name":"dep","path":"../dep","source":"x","files":[],"extra":1}]}"#,
             r#"{"version":1,"packages":[{"name":1,"path":"../dep","source":"x","files":[]}]}"#,
             r#"{"version":1,"packages":[{"name":"dep","path":"../dep","source":"x","files":[1]}]}"#,
+            // Version 2 requires a `kind`; version 1 forbids registry fields.
+            r#"{"version":2,"packages":[{"name":"dep","path":"../dep","source":"x","files":[]}]}"#,
+            r#"{"version":2,"packages":[{"name":"dep","kind":"bogus","path":"../dep","source":"x","files":[]}]}"#,
+            r#"{"version":2,"packages":[{"name":"dep","kind":"registry","path":"../dep","registry":"local","version":"0.2.1","source":"x","files":[]}]}"#,
+            r#"{"version":2,"packages":[{"name":"dep","kind":"registry","registry":"local","source":"x","files":[]}]}"#,
+            r#"{"version":2,"packages":[{"name":"dep","kind":"registry","registry":"local","version":"0.2","source":"x","files":[]}]}"#,
+            r#"{"version":2,"packages":[{"name":"dep","kind":"path","registry":"local","path":"../dep","source":"x","files":[]}]}"#,
+            r#"{"version":1,"packages":[{"name":"dep","kind":"registry","registry":"local","version":"0.2.1","source":"x","files":[]}]}"#,
+            r#"{"version":1,"packages":[{"name":"dep","registry":"local","path":"../dep","source":"x","files":[]}]}"#,
         ] {
             assert!(
                 matches!(Lockfile::parse(text), Err(LockError::Parse(_))),
                 "`{text}` must be rejected"
             );
         }
-        let bad_version = Lockfile::parse(r#"{"version":2,"packages":[]}"#)
-            .expect_err("version 2 must be rejected");
+        let bad_version = Lockfile::parse(r#"{"version":3,"packages":[]}"#)
+            .expect_err("version 3 must be rejected");
         assert!(
             bad_version
                 .to_string()
-                .contains("unsupported lockfile version 2"),
+                .contains("unsupported lockfile version 3"),
             "{bad_version}"
         );
+    }
+
+    #[test]
+    fn a_version_1_lockfile_parses_as_path_packages() {
+        let text = "{\n  \"version\": 1,\n  \"packages\": [\n    {\n      \"files\": [\n        \"lib.hd\"\n      ],\n      \"name\": \"dep\",\n      \"path\": \"../dep\",\n      \"source\": \"0123456789abcdef\"\n    }\n  ]\n}\n";
+        let parsed = Lockfile::parse(text).expect("v1 parses");
+        assert_eq!(
+            parsed.packages(),
+            [locked_package("dep", "0123456789abcdef")]
+        );
+        assert_eq!(
+            parsed.packages()[0].kind,
+            super::LockedPackageKind::Path {
+                path: "../dep".to_owned()
+            }
+        );
+        // An explicit `"kind": "path"` in a v1 file is also accepted.
+        let with_kind = Lockfile::parse(
+            r#"{"version":1,"packages":[{"name":"dep","kind":"path","path":"../dep","source":"x","files":[]}]}"#,
+        )
+        .expect("v1 with kind parses");
+        assert_eq!(with_kind.packages()[0].kind, parsed.packages()[0].kind);
+        // Re-emitting upgrades to version 2 with the kind spelled out.
+        assert!(parsed.to_json().contains("\"version\": 2"));
+        assert!(parsed.to_json().contains("\"kind\": \"path\""));
+    }
+
+    #[test]
+    fn a_registry_package_serialises_exactly_and_round_trips() {
+        let lock = Lockfile {
+            packages: vec![locked_registry_package("math", "0.2.1", "0123456789abcdef")],
+        };
+        let expected = "{\n  \"version\": 2,\n  \"packages\": [\n    {\n      \"files\": [\n        \"lib.hd\"\n      ],\n      \"kind\": \"registry\",\n      \"name\": \"math\",\n      \"registry\": \"local\",\n      \"source\": \"0123456789abcdef\",\n      \"version\": \"0.2.1\"\n    }\n  ]\n}\n";
+        assert_eq!(lock.to_json(), expected);
+        let reparsed = Lockfile::parse(expected).expect("v2 registry parses");
+        assert_eq!(reparsed, lock);
+    }
+
+    #[test]
+    fn resolve_with_a_registry_writes_path_and_registry_packages() {
+        let base = temp_tree("registryresolve");
+        let app = base.join("app");
+        let dep = base.join("dep");
+        let registry_root = base.join("registry");
+        fs::create_dir_all(app.join("src")).expect("app dir");
+        fs::create_dir_all(dep.join("lib")).expect("dep dir");
+        fs::write(dep.join("lib.hd"), "module dep/lib\n").expect("dep source");
+        for version in ["0.2.0", "0.2.1"] {
+            let dir = registry_root.join("math").join(version);
+            fs::create_dir_all(&dir).expect("registry package dir");
+            fs::write(dir.join("lib.hd"), "module math/lib\n").expect("registry source");
+        }
+        let manifest = Manifest::parse(
+            r#"{"dependencies":{"dep":{"path":"../dep"},"math":{"version":"^0.2"}}}"#,
+        )
+        .expect("valid manifest");
+        let registry = crate::registry::LocalRegistry::new(&registry_root);
+        let lock = resolve(&manifest, &app, Some(&registry)).expect("resolves");
+        assert_eq!(lock.packages().len(), 2);
+        // Name order: dep, then math.
+        assert_eq!(
+            lock.packages()[0].kind,
+            super::LockedPackageKind::Path {
+                path: "../dep".to_owned()
+            }
+        );
+        assert_eq!(
+            lock.packages()[1].kind,
+            super::LockedPackageKind::Registry {
+                registry: "local".to_owned(),
+                version: "0.2.1".to_owned(),
+            }
+        );
+        assert_eq!(lock.packages()[1].files, ["lib.hd"]);
+        assert!(lock.to_json().contains("\"kind\": \"registry\""));
+        let reparsed = Lockfile::parse(&lock.to_json()).expect("lock round-trips");
+        assert_eq!(reparsed, lock);
+        // Deterministic: a second resolve is byte-identical.
+        let again = resolve(&manifest, &app, Some(&registry)).expect("resolves again");
+        assert_eq!(again.to_json(), lock.to_json());
+
+        // Editing the registry package source changes its digest.
+        let before = lock.packages()[1].source.clone();
+        fs::write(
+            registry_root.join("math").join("0.2.1").join("lib.hd"),
+            "module math/lib\n// changed\n",
+        )
+        .expect("edit registry source");
+        let edited = resolve(&manifest, &app, Some(&registry)).expect("resolves after edit");
+        assert_ne!(edited.packages()[1].source, before);
+        assert_eq!(
+            differences(&lock, &edited),
+            ["  changed: math"],
+            "digest edit names only the registry package"
+        );
+
+        // Tightening the constraint so a different version is picked shows
+        // as `changed: math` too (version is part of the package record).
+        let tighter = Manifest::parse(
+            r#"{"dependencies":{"dep":{"path":"../dep"},"math":{"version":"=0.2.0"}}}"#,
+        )
+        .expect("valid manifest");
+        let repinned = resolve(&tighter, &app, Some(&registry)).expect("repinned");
+        assert_eq!(
+            repinned.packages()[1].kind,
+            super::LockedPackageKind::Registry {
+                registry: "local".to_owned(),
+                version: "0.2.0".to_owned(),
+            }
+        );
+        assert_eq!(differences(&lock, &repinned), ["  changed: math"]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn differences_notice_a_kind_or_version_change() {
+        let current = Lockfile {
+            packages: vec![locked_registry_package("math", "0.2.0", "aaaa")],
+        };
+        let repinned = Lockfile {
+            packages: vec![locked_registry_package("math", "0.2.1", "aaaa")],
+        };
+        assert_eq!(differences(&current, &repinned), ["  changed: math"]);
+        let as_path = Lockfile {
+            packages: vec![locked_package("math", "aaaa")],
+        };
+        assert_eq!(differences(&current, &as_path), ["  changed: math"]);
     }
 
     #[test]
@@ -774,7 +1087,7 @@ mod tests {
         let mut manifest = Manifest::default();
 
         manifest.set_dependency("dep", PathBuf::from(".."));
-        let error = resolve(&manifest, &app).expect_err("parent directory must fail");
+        let error = resolve(&manifest, &app, None).expect_err("parent directory must fail");
         assert!(
             matches!(error, LockError::ContainsProject { .. }),
             "{error}"
@@ -782,7 +1095,7 @@ mod tests {
         assert!(error.to_string().contains("contains the project directory"));
 
         manifest.set_dependency("dep", PathBuf::from("."));
-        let error = resolve(&manifest, &app).expect_err("self dependency must fail");
+        let error = resolve(&manifest, &app, None).expect_err("self dependency must fail");
         assert!(
             matches!(error, LockError::ContainsProject { .. }),
             "{error}"
@@ -799,7 +1112,7 @@ mod tests {
             PathBuf::from("/")
         };
         manifest.set_dependency("dep", root);
-        let error = resolve(&manifest, &app).expect_err("filesystem root must fail");
+        let error = resolve(&manifest, &app, None).expect_err("filesystem root must fail");
         assert!(matches!(error, LockError::RootDependency { .. }), "{error}");
         assert!(error.to_string().contains("is a filesystem root"));
 
@@ -808,12 +1121,12 @@ mod tests {
 
     #[test]
     fn an_empty_manifest_gives_the_exact_empty_lockfile() {
-        let lock =
-            resolve(&Manifest::default(), Path::new("anywhere")).expect("no dependencies resolves");
+        let lock = resolve(&Manifest::default(), Path::new("anywhere"), None)
+            .expect("no dependencies resolves");
         assert!(lock.packages().is_empty());
         assert_eq!(
             lock.to_json(),
-            "{\n  \"version\": 1,\n  \"packages\": []\n}\n"
+            "{\n  \"version\": 2,\n  \"packages\": []\n}\n"
         );
         assert_eq!(Lockfile::default().to_json(), lock.to_json());
         assert_eq!(LOCK_FILE, "heddle.lock");
@@ -822,7 +1135,21 @@ mod tests {
     fn locked_package(name: &str, source: &str) -> LockedPackage {
         LockedPackage {
             name: name.to_owned(),
-            path: "../dep".to_owned(),
+            kind: super::LockedPackageKind::Path {
+                path: "../dep".to_owned(),
+            },
+            source: source.to_owned(),
+            files: vec!["lib.hd".to_owned()],
+        }
+    }
+
+    fn locked_registry_package(name: &str, version: &str, source: &str) -> LockedPackage {
+        LockedPackage {
+            name: name.to_owned(),
+            kind: super::LockedPackageKind::Registry {
+                registry: "local".to_owned(),
+                version: version.to_owned(),
+            },
             source: source.to_owned(),
             files: vec!["lib.hd".to_owned()],
         }
