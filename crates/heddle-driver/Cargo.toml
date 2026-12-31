@@ -16,6 +16,7 @@ heddle-opt = { path = "../heddle-opt" }
 heddle-pkg = { path = "../heddle-pkg" }
 heddle-sb3 = { path = "../heddle-sb3" }
 heddle-syntax = { path = "../heddle-syntax" }
+heddle-vmt = { path = "../heddle-vmt" }
 
 [lints]
 workspace = true

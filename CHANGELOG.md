@@ -31,6 +31,16 @@ and backward-compatible fixes bump the patch version.
   shared driver pipeline (nothing is written) and an `.sb3` runs as-is;
   `steps` defaults to 60 and is capped at 1000000, `optimize` to true and
   `hoist` to false.
+- **MCP server `heddle-mcp` (slice 4).** `heddle_diff` structurally compares
+  two `.sb3` projects inside the working directory (targets, variables, lists,
+  costumes and block opcodes; differences return as text with `isError: false`,
+  identical projects read `no structural differences`), and `heddle_bench`
+  returns the optimised-vs-unoptimised comparison as JSON (`blocks`/
+  `raw_blocks`, optimiser statistics, and with `vm: true` headless-VM
+  measurements for both builds; bench always hoists, `steps` defaults to 60
+  and is capped at 1000000). The comparison lives in the shared
+  `heddle-driver::bench_sources`; the CLI `bench` command is unchanged. With
+  diff/bench the M10 gate (agent compiles, runs, diffs, benchmarks) is met.
 - **Language server `textDocument/typeDefinition` on struct names.** A cursor on a
   struct name in a `TypeRef` annotation now resolves to the struct declaration's
   location, the same as following a struct-annotated local or parameter.

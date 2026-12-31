@@ -1,12 +1,11 @@
 # Session handoff
 
-> **Wrap-up 2026-12-30 — read this first.**
-> - **Safe state:** code state `f2909b8` plus the robustness fixes below in three
->   commits (parser depth cap, sb3/decompiler input guards, transport caps + CLI flag
->   errors), pending push verification. Latest verified push before them is `f2909b8`
->   (`feat(mcp): stdio MCP server with heddle_check and heddle_format`) with CI run
->   52586019302 green. 434 tests. Quick check: `cargo test --workspace`; the full gate
->   is `AGENTS.md` §4.
+> **Wrap-up 2026-12-31 — read this first.**
+> - **Safe state:** code state `59ee739` plus this slice (`heddle_diff` +
+>   `heddle_bench`) uncommitted in the working tree, pending push verification.
+>   Latest verified pushes: `7cda4f8` CI run 53006649641 green, `59ee739` CI
+>   run 53006895043 green. 446 tests. Quick check:
+>   `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
 >   workflow, annotated tag `v0.1.0` on `eb6fdcd`, and the GitHub Release published as
@@ -22,7 +21,14 @@
 >   adds `heddle_run` (a directory, `.hd` file or `.sb3` in the working directory
 >   runs in the headless Scratch VM and returns the trace JSON; source is compiled
 >   in memory through the shared pipeline, nothing written, `steps` capped at
->   1000000). Deferred from that audit: LSP file-list caching,
+>   1000000). Slice 4 adds `heddle_diff` (two in-cwd `.sb3` projects compared
+>   structurally, differences as text at `isError: false`) and `heddle_bench`
+>   (optimised-vs-unoptimised JSON via the shared `heddle-driver::bench_sources`,
+>   always hoisting, optional VM measurements for both builds), completing all
+>   six tools; the M10 gate (compiles, runs, diffs, benchmarks) is met. The CLI
+>   `bench` command keeps its inline pipeline and output: its manifest-load and
+>   diagnostic ordering differs from the driver's, so folding it in would not
+>   have been byte-identical. Deferred from that audit: LSP file-list caching,
 >   LineIndex reuse in hot paths, shared JSON-RPC envelope, dead-API deletion,
 >   VM harness timeout.
 > - **Automation:** none. The `heddle-continuous` automation was deleted on 2026-12-17
@@ -38,7 +44,7 @@
 > - **Watch before trusting any diff:** `tools/vm-probe/diff.js` must call `vm.start()`.
 >   Without it the threads never run and comparisons pass vacuously (AGENTS.md §11).
 
-Last updated: 2026-12-30 (Asia/Kolkata).
+Last updated: 2026-12-31 (Asia/Kolkata).
 
 This file is the resume point. It records what is true right now, what was verified how,
 and what to do next. Keep it short enough to read first and specific enough to act on.
@@ -86,14 +92,14 @@ heddle bench --calibrate --check          # prove each calibration pair differs 
 heddle decompile dist/hello.sb3 --out dist/hello.hd
 node tools/vm-probe/probe.js dist/hello.sb3 --expect-x-increase --sprite Cat
 heddle-lsp                                # stdio JSON-RPC: lifecycle + diagnostics
-heddle-mcp                                # stdio NDJSON MCP: heddle_check + heddle_format + heddle_build + heddle_run
+heddle-mcp                                # stdio NDJSON MCP: heddle_check + heddle_format + heddle_build + heddle_run + heddle_diff + heddle_bench
 cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 434 tests: 49 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 29 cli, 41 sb3, 11 vmt, 15 driver, 5 pkg,
-  65 lsp (63 unit plus the 2 stdio processes), 26 mcp (25 unit plus the 1 stdio process).
+- 446 tests: 49 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 29 cli, 41 sb3, 11 vmt, 16 driver, 5 pkg,
+  65 lsp (63 unit plus the 2 stdio processes), 37 mcp (36 unit plus the 1 stdio process).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -272,6 +278,31 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M10 slice 4: `heddle-mcp` gains `heddle_diff` and `heddle_bench`; the M10 gate
+  is met.** `heddle_diff` takes two required in-cwd `.sb3` paths (`a`/`b`, both
+  resolved through the existing cwd confinement), parses them with
+  `Sb3::project_from_bytes` and diffs structurally (`diff_projects`); differences
+  are the payload as rendered lines with `isError: false` (the CLI exits failure
+  instead), identical projects read `no structural differences`, and unreadable
+  or unparseable inputs are tool errors. `heddle_bench` takes a required in-cwd
+  `path` (directory or `.hd` file from its parent; an `.sb3` is rejected because
+  bench compares compiles of source) plus optional `manifest`, `vm` (default
+  false) and `steps` (shared validation with `heddle_run`: default 60, capped at
+  1000000), and returns JSON (`input`, `blocks`, `raw_blocks`, `folded`,
+  `simplified`, `hoisted`, `pruned`, and `optimised`/`raw` VM measurements when
+  `vm` is set). The comparison itself is the new shared
+  `heddle-driver::bench_sources` (`BenchReport`): analysis, optimised and raw
+  compiles (raw diagnostics ignored, mirroring `heddle bench`), unknown-mark
+  check, IR passes, and both builds encoded and measured when asked. The CLI
+  `bench` command was deliberately not folded into it: it loads the manifest
+  after compiling and renders analysis vs codegen failures differently from the
+  driver's single `BuildError`, so delegation would have changed combined-
+  failure output; its output is unchanged (`heddle bench std examples --json`
+  still prints the same rows). `tools/list` now advertises exactly six tools.
+  Tests cover identical/different/unparseable/out-of-cwd/missing-arg diffs,
+  bench counts (`blocks <= raw_blocks`), steps validation shared with run,
+  `.sb3` rejection, a VM bench gated on the harness like the run tests, and a
+  driver unit test for `bench_sources` without the VM (446 tests).
 - **M10 slice 3: `heddle-mcp` gains `heddle_run`.** The build half of `heddle_build`
   is extracted into a shared `build_from_root` helper (collect and read sources,
   explicit-or-discovered manifest, `build_sources`), which `heddle_build` and the
@@ -1518,7 +1549,7 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-None queued — pick from Known gaps (package resolver, MCP diff/bench tools) or user direction.
+None queued — pick from Known gaps (package resolver) or user direction.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1612,11 +1643,14 @@ it if asynchronous tests become supported.
   edit re-parses only changed or new files from the path+text parse cache, but resolution
   and type checks still rerun over every cached root. Diagnostics latency meets the gate on
   the generated 5,020-line workspace (~21 ms release median on Windows 11 this run).
-- No package manager. MCP is slice 3: `heddle-mcp` answers
+- No package manager. MCP is slice 4: `heddle-mcp` answers
   `initialize`/`ping`/`tools/list`/`tools/call` over NDJSON stdio with `heddle_check`,
-  `heddle_format`, `heddle_build` and `heddle_run` (headless-VM trace JSON; source
-  compiled in memory, nothing written, `steps` capped at 1000000); diff/bench tools
-  are deferred, so the M10 gate ("agent compiles, runs, diffs, benchmarks") is not met.
+  `heddle_format`, `heddle_build`, `heddle_run` (headless-VM trace JSON; source
+  compiled in memory, nothing written, `steps` capped at 1000000), `heddle_diff`
+  (structural `.sb3` diff, differences as text at `isError: false`) and
+  `heddle_bench` (optimised-vs-raw JSON via shared `heddle-driver::bench_sources`,
+  optional VM measurements for both builds); the M10 gate ("agent compiles, runs,
+  diffs, benchmarks") is met.
 
 ## Environment traps (also in AGENTS.md)
 

@@ -5,9 +5,9 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use heddle_driver::{
-    BuildError, BuildOptions, BuiltProject, SourceFile, analyze_files, build_sources,
-    check_workspace_files_with, collect_sources, diagnostics_from_analysis, discover_manifest,
-    formatted, passes_from_manifest,
+    BuildError, BuildOptions, BuiltProject, SourceFile, analyze_files, bench_sources,
+    build_sources, check_workspace_files_with, collect_sources, diagnostics_from_analysis,
+    discover_manifest, formatted, passes_from_manifest,
 };
 use serde_json::{Value, json};
 
@@ -231,6 +231,63 @@ fn tools_list_result() -> Value {
                     },
                     "required": ["path"]
                 }
+            },
+            {
+                "name": "heddle_diff",
+                "description": "Structurally diff two Scratch .sb3 projects (targets, variables, lists, \
+                    costumes and the multiset of block opcodes; block ids are build-specific and \
+                    ignored). `a` and `b` are required and must stay inside the current working \
+                    directory. Differences are the payload: they come back as text lines with \
+                    isError false (the CLI `heddle diff` exits with failure instead), and \
+                    identical projects return \"no structural differences\".",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "a": {
+                            "type": "string",
+                            "description": "Path to the first .sb3 project inside the current working directory."
+                        },
+                        "b": {
+                            "type": "string",
+                            "description": "Path to the second .sb3 project inside the current working directory."
+                        }
+                    },
+                    "required": ["a", "b"]
+                }
+            },
+            {
+                "name": "heddle_bench",
+                "description": "Compare optimised and unoptimised builds of Heddle source (the \
+                    `heddle bench` comparison, always with hoisting) and return JSON with the \
+                    block counts and optimiser statistics. `path` (a directory or an .hd file) \
+                    is required and must be inside the current working directory, as must an \
+                    explicit `manifest`. With `vm` true both builds also run in the headless \
+                    Scratch VM and the JSON gains `optimised` and `raw` measurements; `steps` \
+                    defaults to 60 and is capped at 1000000.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Path to a directory or an .hd file inside the current working directory to benchmark."
+                        },
+                        "steps": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 1000000,
+                            "description": "Runtime steps for each VM measurement (default 60, maximum 1000000)."
+                        },
+                        "vm": {
+                            "type": "boolean",
+                            "description": "Also run both builds in the headless Scratch VM (default false)."
+                        },
+                        "manifest": {
+                            "type": "string",
+                            "description": "Explicit heddle.json manifest path inside the current working directory."
+                        }
+                    },
+                    "required": ["path"]
+                }
             }
         ]
     })
@@ -251,8 +308,11 @@ fn tools_call_result(params: Option<&Value>) -> Value {
         "heddle_format" => heddle_format(arguments),
         "heddle_build" => heddle_build(arguments),
         "heddle_run" => heddle_run(arguments),
+        "heddle_diff" => heddle_diff(arguments),
+        "heddle_bench" => heddle_bench(arguments),
         other => tool_error(&format!(
-            "unknown tool: {other} (available: heddle_check, heddle_format, heddle_build, heddle_run)"
+            "unknown tool: {other} (available: heddle_check, heddle_format, heddle_build, \
+             heddle_run, heddle_diff, heddle_bench)"
         )),
     }
 }
@@ -426,17 +486,15 @@ fn resolve_out_inside_cwd(raw: &str) -> Result<PathBuf, String> {
     Ok(canonical_parent.join(file_name))
 }
 
-/// Collects and reads the sources under `root`, loads the manifest (the
+/// Collects and reads the sources under `root` and loads its manifest (the
 /// explicit `manifest` when given, already resolved inside the working
-/// directory by the caller, otherwise the discovered one), and runs the
-/// shared driver build pipeline. I/O failures and build failures come back
-/// as the rendered message text the tools return as their error payload.
-fn build_from_root(
+/// directory by the caller, otherwise the discovered one). I/O and manifest
+/// failures come back as the message text the tools return as their error
+/// payload.
+fn collect_sources_and_manifest(
     root: &Path,
     manifest: Option<&Path>,
-    optimize: bool,
-    hoist: bool,
-) -> Result<BuiltProject, String> {
+) -> Result<(Vec<SourceFile>, heddle_pkg::Manifest), String> {
     let files = collect_sources(root).map_err(|error| format!("{}: {error}", root.display()))?;
     if files.is_empty() {
         return Err("no .hd files found".to_owned());
@@ -452,6 +510,37 @@ fn build_from_root(
         Some(path) => heddle_pkg::Manifest::load(path).map_err(|error| error.to_string())?,
         None => discover_manifest(root)?,
     };
+    Ok((sources, manifest))
+}
+
+/// Renders a driver build failure as the text the tools return as their error
+/// payload: diagnostics rendered against the source they name, messages joined.
+fn build_error_text(error: BuildError, sources: &[SourceFile]) -> String {
+    match error {
+        BuildError::Diagnostics(diagnostics) => diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let text = sources
+                    .iter()
+                    .find(|file| file.path == diagnostic.path)
+                    .map_or("", |file| file.text.as_str());
+                diagnostic.render(text)
+            })
+            .collect::<Vec<String>>()
+            .join("\n"),
+        BuildError::Messages(messages) => messages.join("\n"),
+    }
+}
+
+/// Collects and reads the sources under `root`, loads the manifest, and runs
+/// the shared driver build pipeline.
+fn build_from_root(
+    root: &Path,
+    manifest: Option<&Path>,
+    optimize: bool,
+    hoist: bool,
+) -> Result<BuiltProject, String> {
+    let (sources, manifest) = collect_sources_and_manifest(root, manifest)?;
     let passes = passes_from_manifest(&manifest, hoist);
 
     match build_sources(
@@ -464,20 +553,24 @@ fn build_from_root(
         },
     ) {
         Ok(built) => Ok(built),
-        Err(BuildError::Diagnostics(diagnostics)) => {
-            let rendered: Vec<String> = diagnostics
-                .iter()
-                .map(|diagnostic| {
-                    let text = sources
-                        .iter()
-                        .find(|file| file.path == diagnostic.path)
-                        .map_or("", |file| file.text.as_str());
-                    diagnostic.render(text)
-                })
-                .collect();
-            Err(rendered.join("\n"))
+        Err(error) => Err(build_error_text(error, &sources)),
+    }
+}
+
+/// The `steps` argument: the VM default when absent, `Err` when present but
+/// not a non-negative integer within the cap.
+fn steps_argument(args: Option<&Value>) -> Result<u32, String> {
+    match argument(args, "steps") {
+        None => Ok(heddle_vmt::DEFAULT_STEPS),
+        Some(value) => {
+            let Some(steps) = value.as_u64() else {
+                return Err("steps must be a non-negative integer".to_owned());
+            };
+            if steps > u64::from(MAX_RUN_STEPS) {
+                return Err("steps exceeds the maximum of 1000000".to_owned());
+            }
+            u32::try_from(steps).map_err(|_| "steps exceeds the maximum of 1000000".to_owned())
         }
-        Err(BuildError::Messages(messages)) => Err(messages.join("\n")),
     }
 }
 
@@ -568,20 +661,9 @@ fn heddle_run(args: Option<&Value>) -> Value {
     let Some(path) = path else {
         return tool_error("argument path is required");
     };
-    let steps = match argument(args, "steps") {
-        None => heddle_vmt::DEFAULT_STEPS,
-        Some(value) => {
-            let Some(steps) = value.as_u64() else {
-                return tool_error("steps must be a non-negative integer");
-            };
-            if steps > u64::from(MAX_RUN_STEPS) {
-                return tool_error("steps exceeds the maximum of 1000000");
-            }
-            match u32::try_from(steps) {
-                Ok(steps) => steps,
-                Err(_) => return tool_error("steps exceeds the maximum of 1000000"),
-            }
-        }
+    let steps = match steps_argument(args) {
+        Ok(steps) => steps,
+        Err(message) => return tool_error(&message),
     };
     let resolved = match resolve_inside_cwd(path, "run") {
         Ok(path) => path,
@@ -634,6 +716,130 @@ fn heddle_run(args: Option<&Value>) -> Value {
             Ok(text) => tool_ok(text),
             Err(error) => tool_error(&format!("{error}")),
         },
+        Err(error) => tool_error(&format!("{error}")),
+    }
+}
+
+fn heddle_diff(args: Option<&Value>) -> Value {
+    let a = match string_argument(args, "a") {
+        Ok(a) => a,
+        Err(message) => return tool_error(&message),
+    };
+    let b = match string_argument(args, "b") {
+        Ok(b) => b,
+        Err(message) => return tool_error(&message),
+    };
+    let Some(a) = a else {
+        return tool_error("argument a is required");
+    };
+    let Some(b) = b else {
+        return tool_error("argument b is required");
+    };
+    let left = match diff_project_argument(a) {
+        Ok(project) => project,
+        Err(message) => return tool_error(&message),
+    };
+    let right = match diff_project_argument(b) {
+        Ok(project) => project,
+        Err(message) => return tool_error(&message),
+    };
+    let changes = heddle_sb3::diff_projects(&left, &right);
+    if changes.is_empty() {
+        tool_ok("no structural differences".to_owned())
+    } else {
+        tool_ok(
+            changes
+                .iter()
+                .map(|change| change.render())
+                .collect::<Vec<String>>()
+                .join("\n"),
+        )
+    }
+}
+
+/// Reads and parses one `heddle_diff` argument: confined to the working
+/// directory, then read and parsed with the CLI's `{arg}: {error}` wording.
+fn diff_project_argument(raw: &str) -> Result<heddle_sb3::Project, String> {
+    let path = resolve_inside_cwd(raw, "diff")?;
+    let bytes = std::fs::read(&path).map_err(|error| format!("{raw}: {error}"))?;
+    heddle_sb3::Sb3::project_from_bytes(&bytes).map_err(|error| format!("{raw}: {error}"))
+}
+
+fn heddle_bench(args: Option<&Value>) -> Value {
+    let path = match string_argument(args, "path") {
+        Ok(path) => path,
+        Err(message) => return tool_error(&message),
+    };
+    let manifest_arg = match string_argument(args, "manifest") {
+        Ok(manifest) => manifest,
+        Err(message) => return tool_error(&message),
+    };
+    let vm = match bool_argument(args, "vm", false) {
+        Ok(value) => value,
+        Err(message) => return tool_error(&message),
+    };
+    let Some(path) = path else {
+        return tool_error("argument path is required");
+    };
+    let steps = match steps_argument(args) {
+        Ok(steps) => steps,
+        Err(message) => return tool_error(&message),
+    };
+    let resolved = match resolve_inside_cwd(path, "bench") {
+        Ok(path) => path,
+        Err(message) => return tool_error(&message),
+    };
+    let extension = resolved
+        .extension()
+        .and_then(|extension| extension.to_str());
+    // Like `heddle_run` minus the .sb3 case: bench compares compiles of
+    // source, so a directory is the root and an .hd file builds from its parent.
+    let root = if resolved.is_dir() {
+        resolved.clone()
+    } else if extension == Some("hd") {
+        resolved
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    } else {
+        return tool_error(&format!("`{path}` is not a directory or an .hd file"));
+    };
+    let manifest_path = match manifest_arg {
+        Some(manifest) => match resolve_inside_cwd(manifest, "bench") {
+            Ok(path) => Some(path),
+            Err(message) => return tool_error(&message),
+        },
+        None => None,
+    };
+    let (sources, manifest) = match collect_sources_and_manifest(&root, manifest_path.as_deref()) {
+        Ok(collected) => collected,
+        Err(message) => return tool_error(&message),
+    };
+    let report = match bench_sources(&sources, &manifest, true, vm, steps) {
+        Ok(report) => report,
+        Err(error) => return tool_error(&build_error_text(error, &sources)),
+    };
+
+    let mut value = json!({
+        "input": path,
+        "blocks": report.blocks,
+        "raw_blocks": report.raw_blocks,
+        "folded": report.folded,
+        "simplified": report.simplified,
+        "hoisted": report.hoisted,
+        "pruned": report.pruned,
+    });
+    if let Some(trace) = &report.optimised_vm {
+        if let Ok(trace) = serde_json::to_value(trace) {
+            value["optimised"] = trace;
+        }
+    }
+    if let Some(trace) = &report.raw_vm {
+        if let Ok(trace) = serde_json::to_value(trace) {
+            value["raw"] = trace;
+        }
+    }
+    match serde_json::to_string_pretty(&value) {
+        Ok(text) => tool_ok(text),
         Err(error) => tool_error(&format!("{error}")),
     }
 }
@@ -723,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_exactly_check_format_build_and_run() {
+    fn tools_list_has_exactly_check_format_build_run_diff_and_bench() {
         let (code, responses) = run_messages(&[json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/list"
         })]);
@@ -731,11 +937,13 @@ mod tests {
         let tools = responses[0]["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 6);
         assert_eq!(tools[0]["name"], "heddle_check");
         assert_eq!(tools[1]["name"], "heddle_format");
         assert_eq!(tools[2]["name"], "heddle_build");
         assert_eq!(tools[3]["name"], "heddle_run");
+        assert_eq!(tools[4]["name"], "heddle_diff");
+        assert_eq!(tools[5]["name"], "heddle_bench");
         let check_schema = &tools[0]["inputSchema"];
         assert_eq!(check_schema["type"], "object");
         assert!(check_schema["properties"]["text"].is_object());
@@ -754,6 +962,20 @@ mod tests {
             assert!(run_schema["properties"][key].is_object(), "{key}");
         }
         assert_eq!(run_schema["properties"]["steps"]["maximum"], json!(1000000));
+        let diff_schema = &tools[4]["inputSchema"];
+        assert_eq!(diff_schema["required"], json!(["a", "b"]));
+        for key in ["a", "b"] {
+            assert!(diff_schema["properties"][key].is_object(), "{key}");
+        }
+        let bench_schema = &tools[5]["inputSchema"];
+        assert_eq!(bench_schema["required"], json!(["path"]));
+        for key in ["path", "steps", "vm", "manifest"] {
+            assert!(bench_schema["properties"][key].is_object(), "{key}");
+        }
+        assert_eq!(
+            bench_schema["properties"]["steps"]["maximum"],
+            json!(1000000)
+        );
     }
 
     #[test]
@@ -816,6 +1038,8 @@ mod tests {
             "heddle_format",
             "heddle_build",
             "heddle_run",
+            "heddle_diff",
+            "heddle_bench",
         ] {
             assert!(text.contains(name), "{text}");
         }
@@ -1162,6 +1386,190 @@ mod tests {
             "{}",
             tool_text(&responses[0])
         );
+        cleanup(&dir);
+    }
+
+    /// Builds `source` as a temp project through `heddle_build` and returns the
+    /// project dir plus the built file's path relative to the working directory.
+    fn built_project(tag: &str, source: &str) -> (std::path::PathBuf, String) {
+        let (relative, dir) = temp_project(tag, source);
+        let out_relative = format!("{relative}/built.sb3");
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_build",
+            json!({"path": relative, "out": out_relative}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        (dir, out_relative)
+    }
+
+    #[test]
+    fn diff_identical_builds_reports_no_differences() {
+        let (dir_a, a_relative) = built_project("diff-same-a", RUN_SOURCE);
+        let (dir_b, b_relative) = built_project("diff-same-b", RUN_SOURCE);
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_diff",
+            json!({"a": a_relative, "b": b_relative}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        assert_eq!(tool_text(&responses[0]), "no structural differences");
+        cleanup(&dir_a);
+        cleanup(&dir_b);
+    }
+
+    #[test]
+    fn diff_different_builds_reports_the_difference() {
+        // The extra handler adds blocks, so the opcode counts differ.
+        let variant = RUN_SOURCE.replace(
+            "    when flag {\n        say(\"hello from heddle\")\n        drift(10.0)\n    }\n",
+            "    when flag {\n        say(\"hello from heddle\")\n        drift(10.0)\n    }\n\n    when flag {\n        say(\"goodbye\")\n    }\n",
+        );
+        assert_ne!(variant, RUN_SOURCE);
+        let (dir_a, a_relative) = built_project("diff-a", RUN_SOURCE);
+        let (dir_b, b_relative) = built_project("diff-b", &variant);
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_diff",
+            json!({"a": a_relative, "b": b_relative}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        let text = tool_text(&responses[0]);
+        assert_ne!(text, "no structural differences", "{text}");
+        assert!(text.contains("Cat"), "{text}");
+        cleanup(&dir_a);
+        cleanup(&dir_b);
+    }
+
+    #[test]
+    fn diff_unparseable_sb3_is_a_tool_error() {
+        let (relative, dir) = temp_project("diff-bad", RUN_SOURCE);
+        std::fs::write(dir.join("bad.sb3"), "not a zip").expect("write bad.sb3");
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_diff",
+            json!({"a": format!("{relative}/bad.sb3"), "b": format!("{relative}/bad.sb3")}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn diff_outside_current_dir_is_rejected() {
+        let outside = std::env::temp_dir();
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_diff",
+            json!({"a": outside.to_string_lossy(), "b": "x.sb3"}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        assert!(tool_text(&responses[0]).contains("inside the current working directory"));
+    }
+
+    #[test]
+    fn diff_missing_or_non_string_arguments_are_tool_errors() {
+        for arguments in [json!({"a": "x.sb3"}), json!({"a": 1, "b": "y.sb3"})] {
+            let (_, responses) = run_messages(&[call(1, "heddle_diff", arguments.clone())]);
+            assert_eq!(
+                responses[0]["result"]["isError"], true,
+                "{arguments}: {responses:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bench_without_vm_returns_block_counts() {
+        let (relative, dir) = temp_project("bench-plain", RUN_SOURCE);
+        let (_, responses) = run_messages(&[call(1, "heddle_bench", json!({"path": relative}))]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        let report: Value = serde_json::from_str(tool_text(&responses[0])).expect("bench JSON");
+        let blocks = report["blocks"].as_u64().expect("blocks");
+        let raw_blocks = report["raw_blocks"].as_u64().expect("raw_blocks");
+        assert!(raw_blocks > 0, "{report}");
+        assert!(blocks <= raw_blocks, "{report}");
+        assert!(report["optimised"].is_null(), "{report}");
+        assert!(report["raw"].is_null(), "{report}");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn bench_missing_path_is_a_tool_error() {
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_bench",
+            json!({"path": "target/mcp-bench-does-not-exist"}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        assert!(
+            tool_text(&responses[0]).contains("could not bench"),
+            "{}",
+            tool_text(&responses[0])
+        );
+    }
+
+    #[test]
+    fn bench_steps_must_be_a_bounded_non_negative_integer() {
+        for steps in [json!("60"), json!(1.5), json!(1000001), json!(-1)] {
+            let (_, responses) = run_messages(&[call(
+                1,
+                "heddle_bench",
+                json!({"path": ".", "steps": steps}),
+            )]);
+            assert_eq!(
+                responses[0]["result"]["isError"], true,
+                "steps {steps}: {responses:?}"
+            );
+            let expected = if steps == json!(1000001) {
+                "maximum"
+            } else {
+                "non-negative integer"
+            };
+            assert!(tool_text(&responses[0]).contains(expected), "{steps}");
+        }
+    }
+
+    #[test]
+    fn bench_outside_current_dir_is_rejected() {
+        let outside = std::env::temp_dir();
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_bench",
+            json!({"path": outside.to_string_lossy()}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        assert!(tool_text(&responses[0]).contains("inside the current working directory"));
+    }
+
+    #[test]
+    fn bench_sb3_input_is_a_tool_error() {
+        let (dir, built_relative) = built_project("bench-sb3", RUN_SOURCE);
+        let (_, responses) =
+            run_messages(&[call(1, "heddle_bench", json!({"path": built_relative}))]);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        assert!(
+            tool_text(&responses[0]).contains("not a directory"),
+            "{}",
+            tool_text(&responses[0])
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn bench_with_vm_returns_both_measurements() {
+        if !vm_harness_ready() {
+            eprintln!("skipping: scratch-vm not installed (npm ci in tools/vm-probe)");
+            return;
+        }
+        let (relative, dir) = temp_project("bench-vm", RUN_SOURCE);
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_bench",
+            json!({"path": relative, "vm": true, "steps": 60}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        let text = tool_text(&responses[0]);
+        assert!(text.contains("\"optimised\""), "{text}");
+        assert!(text.contains("\"raw\""), "{text}");
         cleanup(&dir);
     }
 }

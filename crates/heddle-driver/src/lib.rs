@@ -534,19 +534,10 @@ pub fn build_sources(
     );
 
     if !output.diagnostics.is_empty() {
-        let diagnostics = output
-            .diagnostics
-            .iter()
-            .filter_map(|diagnostic| {
-                let file = sources.get(diagnostic.file)?;
-                Some(Diagnostic {
-                    path: file.path.clone(),
-                    span: diagnostic.span,
-                    message: diagnostic.message.clone(),
-                })
-            })
-            .collect();
-        return Err(BuildError::Diagnostics(diagnostics));
+        return Err(BuildError::Diagnostics(codegen_diagnostics(
+            sources,
+            &output.diagnostics,
+        )));
     }
 
     let map_files: Vec<String> = sources
@@ -574,6 +565,141 @@ pub fn build_sources(
         hoisted: pass_stats.hoisted,
         pruned: pass_stats.pruned_variables + pass_stats.pruned_lists,
         tests: selected_tests(&analysis.project.tests, options.test_filter.as_deref()),
+    })
+}
+
+/// Attaches code generation diagnostics to the source file each one names.
+fn codegen_diagnostics(
+    sources: &[SourceFile],
+    diagnostics: &[heddle_codegen::CodegenDiagnostic],
+) -> Vec<Diagnostic> {
+    diagnostics
+        .iter()
+        .filter_map(|diagnostic| {
+            let file = sources.get(diagnostic.file)?;
+            Some(Diagnostic {
+                path: file.path.clone(),
+                span: diagnostic.span,
+                message: diagnostic.message.clone(),
+            })
+        })
+        .collect()
+}
+
+/// What one optimised-vs-unoptimised comparison observed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchReport {
+    /// Blocks in the optimised build, after the IR passes.
+    pub blocks: usize,
+    /// Blocks the unoptimised compile emitted.
+    pub raw_blocks: usize,
+    /// Expressions the optimiser replaced by a literal.
+    pub folded: u64,
+    /// Blocks the optimiser removed by an identity or a constant branch.
+    pub simplified: u64,
+    /// Expressions the IR passes moved out of loops.
+    pub hoisted: u64,
+    /// Private variables and lists the IR passes dropped.
+    pub pruned: u64,
+    /// The optimised build measured in the headless VM, when asked for.
+    pub optimised_vm: Option<heddle_vmt::BenchTrace>,
+    /// The unoptimised build measured in the headless VM, when asked for.
+    pub raw_vm: Option<heddle_vmt::BenchTrace>,
+}
+
+/// Compiles `sources` optimised and unoptimised and compares them: block counts and
+/// optimiser statistics, and (when `run_vm`) both builds measured in the headless
+/// Scratch VM for `steps` runtime steps each. This is the single-root comparison
+/// `heddle bench` performs, shared so callers do not reimplement it.
+///
+/// Diagnostics from the unoptimised compile are ignored, mirroring `heddle bench`,
+/// which only fails when the optimised build cannot be produced.
+///
+/// # Errors
+///
+/// Returns [`BuildError::Diagnostics`] when analysis or the optimised code generation
+/// produced diagnostics, and [`BuildError::Messages`] for a manifest mark naming
+/// nothing in the emitted project, a project that cannot be encoded, or a VM
+/// benchmark that could not run.
+pub fn bench_sources(
+    sources: &[SourceFile],
+    manifest: &heddle_pkg::Manifest,
+    hoist: bool,
+    run_vm: bool,
+    steps: u32,
+) -> Result<BenchReport, BuildError> {
+    let analysis = analyze_files(sources);
+    if !analysis.diagnostics.is_empty() {
+        return Err(BuildError::Diagnostics(diagnostics_from_analysis(
+            sources, &analysis,
+        )));
+    }
+
+    let parses: Vec<heddle_syntax::Parse> = sources.iter().map(|file| parse(&file.text)).collect();
+    let mut optimised = heddle_codegen::compile_with(
+        &analysis.project,
+        &parses,
+        heddle_codegen::Options {
+            optimize: true,
+            test_mode: false,
+            test_filter: None,
+        },
+    );
+    let raw = heddle_codegen::compile_with(
+        &analysis.project,
+        &parses,
+        heddle_codegen::Options {
+            optimize: false,
+            test_mode: false,
+            test_filter: None,
+        },
+    );
+    if !optimised.diagnostics.is_empty() {
+        return Err(BuildError::Diagnostics(codegen_diagnostics(
+            sources,
+            &optimised.diagnostics,
+        )));
+    }
+
+    let passes = passes_from_manifest(manifest, hoist);
+    let unknown = unknown_manifest_marks(&optimised.project, &passes);
+    if !unknown.is_empty() {
+        return Err(BuildError::Messages(unknown));
+    }
+    let (pass_stats, _) = optimize_ir(&mut optimised.project, passes);
+
+    let (optimised_vm, raw_vm) = if run_vm {
+        let encode = |project: &heddle_ir::ProjectIr,
+                      assets: &std::collections::BTreeMap<String, Vec<u8>>|
+         -> Result<Vec<u8>, BuildError> {
+            heddle_sb3::Sb3 {
+                project: project.to_project(),
+                assets: assets.clone(),
+            }
+            .to_bytes()
+            .map_err(|error| {
+                BuildError::Messages(vec![format!("could not encode the project: {error}")])
+            })
+        };
+        let optimised_bench =
+            heddle_vmt::bench(&encode(&optimised.project, &optimised.assets)?, steps)
+                .map_err(|error| BuildError::Messages(vec![format!("{error}")]))?;
+        let raw_bench = heddle_vmt::bench(&encode(&raw.project, &raw.assets)?, steps)
+            .map_err(|error| BuildError::Messages(vec![format!("{error}")]))?;
+        (Some(optimised_bench), Some(raw_bench))
+    } else {
+        (None, None)
+    };
+
+    Ok(BenchReport {
+        blocks: optimised.project.block_count(),
+        raw_blocks: raw.blocks,
+        folded: optimised.stats.folded,
+        simplified: optimised.stats.simplified,
+        hoisted: pass_stats.hoisted,
+        pruned: pass_stats.pruned_variables + pass_stats.pruned_lists,
+        optimised_vm,
+        raw_vm,
     })
 }
 
@@ -808,5 +934,21 @@ mod tests {
             }
             other => panic!("expected messages, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bench_sources_compares_optimised_and_raw_without_the_vm() {
+        let manifest = heddle_pkg::Manifest::default();
+        let report = super::bench_sources(&[hello_source()], &manifest, true, false, 0)
+            .expect("tiny project benches");
+        assert!(report.raw_blocks > 0, "raw blocks: {}", report.raw_blocks);
+        assert!(
+            report.blocks <= report.raw_blocks,
+            "optimised {} exceeds raw {}",
+            report.blocks,
+            report.raw_blocks
+        );
+        assert!(report.optimised_vm.is_none());
+        assert!(report.raw_vm.is_none());
     }
 }
