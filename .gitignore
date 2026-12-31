@@ -1,4 +1,6 @@
 /target
+# MCP test temp projects are created under the crate dir (current_dir/target)
+crates/*/target
 /dist
 /node_modules
 **/node_modules
