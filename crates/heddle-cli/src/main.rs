@@ -37,6 +37,7 @@ fn main() -> ExitCode {
         Some("test") => cmd_test(&args[1..]),
         Some("new") => cmd_new(&args[1..]),
         Some("add") => cmd_add(&args[1..]),
+        Some("lock") => cmd_lock(&args[1..]),
         Some(other) => {
             eprintln!("heddle: unknown command `{other}`");
             eprintln!("run `heddle help` for a list of commands");
@@ -53,6 +54,9 @@ fn print_help() {
     println!("commands:");
     println!("  new         scaffold a project (heddle.json, src/main.hd)");
     println!("  add         add a dependency (--path <dir>)");
+    println!("  lock        resolve path dependencies into heddle.lock");
+    println!("    --check   fail if heddle.lock differs from a fresh resolution");
+    println!("    --manifest  project manifest (default: heddle.json in the current directory)");
     println!("  check       parse and type-check files, reporting diagnostics");
     println!("    --effects list each function's inferred effects");
     println!("  fmt         rewrite files in canonical format");
@@ -265,6 +269,165 @@ fn cmd_add_in(args: &[String], manifest_dir: &Path) -> ExitCode {
     }
     println!("added dependency `{name}` -> {}", stored.display());
     ExitCode::SUCCESS
+}
+
+/// Command `lock`: resolve the manifest's path dependencies into
+/// `heddle.lock` next to the manifest.
+///
+/// The lockfile is a deterministic integrity record (name-ordered packages,
+/// sorted file lists, an FNV-1a source digest per package); builds do not
+/// require it yet and read path dependencies live. With `--check` nothing is
+/// written: a missing or byte-different lockfile is a failure naming the
+/// added, removed and changed packages, and an identical one prints
+/// `heddle.lock is up to date`.
+fn cmd_lock(args: &[String]) -> ExitCode {
+    cmd_lock_in(args, Path::new("."))
+}
+
+fn cmd_lock_in(args: &[String], manifest_dir: &Path) -> ExitCode {
+    let mut check = false;
+    let mut manifest_arg: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--check" => check = true,
+            "--manifest" => match args.get(index + 1) {
+                Some(value) => {
+                    manifest_arg = Some(PathBuf::from(value));
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --manifest expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
+            other if other.starts_with("--") => {
+                eprintln!("heddle: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+            _ => {
+                eprintln!("usage: heddle lock [--check] [--manifest PATH]");
+                return ExitCode::FAILURE;
+            }
+        }
+        index += 1;
+    }
+
+    let manifest_path = manifest_arg
+        .clone()
+        .unwrap_or_else(|| manifest_dir.join(heddle_pkg::MANIFEST_FILE));
+    if !manifest_path.exists() {
+        if manifest_arg.is_some() {
+            eprintln!("heddle: {} does not exist", manifest_path.display());
+        } else {
+            eprintln!("heddle: no heddle.json in the current directory");
+        }
+        return ExitCode::FAILURE;
+    }
+    let effective_manifest_dir = manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let manifest = match heddle_pkg::Manifest::load(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            eprintln!("heddle: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let lockfile = match heddle_pkg::lock::resolve(&manifest, &effective_manifest_dir) {
+        Ok(lockfile) => lockfile,
+        Err(error) => {
+            eprintln!("heddle: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let lock_path = effective_manifest_dir.join(heddle_pkg::lock::LOCK_FILE);
+    let fresh = lockfile.to_json();
+
+    if !check {
+        if let Err(error) = fs::write(&lock_path, &fresh) {
+            eprintln!("heddle: {}: {error}", lock_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "wrote {} ({} package(s))",
+            lock_path.display(),
+            lockfile.packages().len()
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    match fs::read_to_string(&lock_path) {
+        Ok(existing) if existing == fresh => {
+            println!("heddle.lock is up to date");
+            ExitCode::SUCCESS
+        }
+        Ok(existing) => {
+            eprintln!("heddle: heddle.lock is out of date");
+            for line in lock_diff_lines(&existing, &lockfile) {
+                eprintln!("{line}");
+            }
+            ExitCode::FAILURE
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("heddle: heddle.lock is missing");
+            for package in lockfile.packages() {
+                eprintln!("  added: {}", package.name);
+            }
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("heddle: {}: {error}", lock_path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Concise `added:`/`removed:`/`changed:` lines comparing an existing
+/// lockfile's text with a freshly resolved one, in name order within each
+/// group. An unparseable existing lockfile yields one explanatory line;
+/// a formatting-only difference yields no lines (the caller still reports
+/// the lockfile out of date, because the bytes differ).
+fn lock_diff_lines(existing_text: &str, fresh: &heddle_pkg::lock::Lockfile) -> Vec<String> {
+    use std::collections::BTreeMap;
+
+    let existing = match heddle_pkg::lock::Lockfile::parse(existing_text) {
+        Ok(existing) => existing,
+        Err(error) => return vec![format!("  existing heddle.lock: {error}")],
+    };
+    let existing_by_name: BTreeMap<&str, &heddle_pkg::lock::LockedPackage> = existing
+        .packages()
+        .iter()
+        .map(|package| (package.name.as_str(), package))
+        .collect();
+    let fresh_by_name: BTreeMap<&str, &heddle_pkg::lock::LockedPackage> = fresh
+        .packages()
+        .iter()
+        .map(|package| (package.name.as_str(), package))
+        .collect();
+
+    let mut lines = Vec::new();
+    for name in fresh_by_name.keys() {
+        if !existing_by_name.contains_key(name) {
+            lines.push(format!("  added: {name}"));
+        }
+    }
+    for name in existing_by_name.keys() {
+        if !fresh_by_name.contains_key(name) {
+            lines.push(format!("  removed: {name}"));
+        }
+    }
+    for (name, package) in &fresh_by_name {
+        if existing_by_name
+            .get(name)
+            .is_some_and(|old| *old != *package)
+        {
+            lines.push(format!("  changed: {name}"));
+        }
+    }
+    lines
 }
 
 /// The path written into `heddle.json` for a dependency at `dep_dir`.
@@ -1789,8 +1952,8 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 mod tests {
     use super::{
         BenchRow, TestSpec, bench_json, cmd_add_in, cmd_build, cmd_check, cmd_decompile, cmd_fmt,
-        cmd_new, interpret_tests, json_string, optimize_ir, passes_from_manifest, run_steps,
-        select_tests, unknown_manifest_marks,
+        cmd_lock_in, cmd_new, interpret_tests, json_string, optimize_ir, passes_from_manifest,
+        run_steps, select_tests, unknown_manifest_marks,
     };
     use heddle_codegen::{Options, compile_with};
     use heddle_hir::{Source as HirSource, analyze};
@@ -2406,5 +2569,119 @@ mod tests {
         assert!(out.exists(), "built .sb3 exists");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lock_writes_a_deterministic_lockfile_and_check_proves_it() {
+        let base = temp_project("lock-writes");
+        let app = base.join("app");
+        let dep = base.join("dep");
+        fs::create_dir_all(app.join("src")).expect("app src");
+        fs::create_dir_all(dep.join("lib")).expect("dep dir");
+        fs::write(
+            app.join("heddle.json"),
+            "{\"dependencies\":{\"dep\":{\"path\":\"../dep\"}}}\n",
+        )
+        .expect("app manifest");
+        fs::write(dep.join("lib.hd"), "module dep/lib\n").expect("dep source");
+        fs::write(dep.join("lib").join("a.hd"), "module dep/lib/a\n").expect("dep nested source");
+
+        // --check before any lockfile exists fails without writing one.
+        assert_eq!(
+            cmd_lock_in(&argument_vec(&["--check"]), &app),
+            std::process::ExitCode::FAILURE
+        );
+        assert!(!app.join("heddle.lock").exists());
+
+        assert_eq!(cmd_lock_in(&[], &app), std::process::ExitCode::SUCCESS);
+        let lock_path = app.join("heddle.lock");
+        let first = fs::read(&lock_path).expect("lockfile was written");
+        let parsed = heddle_pkg::lock::Lockfile::parse(
+            std::str::from_utf8(&first).expect("lockfile is text"),
+        )
+        .expect("lockfile parses");
+        assert_eq!(parsed.packages().len(), 1);
+        assert_eq!(parsed.packages()[0].name, "dep");
+        assert_eq!(parsed.packages()[0].files, ["lib.hd", "lib/a.hd"]);
+
+        // A second lock rewrites identical bytes, and --check passes.
+        assert_eq!(cmd_lock_in(&[], &app), std::process::ExitCode::SUCCESS);
+        assert_eq!(fs::read(&lock_path).expect("lockfile re-read"), first);
+        assert_eq!(
+            cmd_lock_in(&argument_vec(&["--check"]), &app),
+            std::process::ExitCode::SUCCESS
+        );
+
+        // Editing a dependency source makes --check fail.
+        fs::write(
+            dep.join("lib").join("a.hd"),
+            "module dep/lib/a\n// changed\n",
+        )
+        .expect("edit dep source");
+        assert_eq!(
+            cmd_lock_in(&argument_vec(&["--check"]), &app),
+            std::process::ExitCode::FAILURE
+        );
+
+        // --manifest names the manifest explicitly from another directory;
+        // its directory still receives the lockfile.
+        assert_eq!(
+            cmd_lock_in(
+                &argument_vec(&["--manifest", &app.join("heddle.json").to_string_lossy()]),
+                &base
+            ),
+            std::process::ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_lock_in(
+                &argument_vec(&[
+                    "--check",
+                    "--manifest",
+                    &app.join("heddle.json").to_string_lossy()
+                ]),
+                &base
+            ),
+            std::process::ExitCode::SUCCESS
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lock_rejects_a_missing_manifest_and_bad_options() {
+        let dir = temp_project("lock-rejects");
+        fs::create_dir_all(&dir).expect("project dir");
+
+        // No heddle.json in the manifest directory.
+        assert_eq!(cmd_lock_in(&[], &dir), std::process::ExitCode::FAILURE);
+        assert_eq!(
+            cmd_lock_in(&argument_vec(&["--check"]), &dir),
+            std::process::ExitCode::FAILURE
+        );
+
+        fs::write(dir.join("heddle.json"), "{}\n").expect("manifest");
+        // Unknown option, valueless --manifest, and a positional argument.
+        assert_eq!(
+            cmd_lock_in(&argument_vec(&["--bogus"]), &dir),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(
+            cmd_lock_in(&argument_vec(&["--manifest"]), &dir),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(
+            cmd_lock_in(&argument_vec(&["somewhere"]), &dir),
+            std::process::ExitCode::FAILURE
+        );
+        assert!(!dir.join("heddle.lock").exists());
+
+        // An empty manifest locks to zero packages.
+        assert_eq!(cmd_lock_in(&[], &dir), std::process::ExitCode::SUCCESS);
+        assert_eq!(
+            fs::read_to_string(dir.join("heddle.lock")).expect("lockfile was written"),
+            "{\n  \"version\": 1,\n  \"packages\": []\n}\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

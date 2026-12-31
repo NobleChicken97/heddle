@@ -39,6 +39,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value as Json;
 
+/// The deterministic `heddle.lock` lockfile: resolution of the manifest's
+/// path dependencies into a byte-identical record (see [`lock`]).
+pub mod lock;
+
 /// The manifest file name a project directory may carry.
 pub const MANIFEST_FILE: &str = "heddle.json";
 

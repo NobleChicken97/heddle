@@ -63,8 +63,22 @@ and backward-compatible fixes bump the patch version.
   MCP `heddle_check`/`heddle_build`/`heddle_run`/`heddle_bench` tools include
   dependency `.hd` files in the source set, so `use dep/lib.{answer}` resolves
   a path dependency. Registry dependencies are still unavailable (`add`
-  without `--path` is an error), and resolution (pubgrub) and a lockfile do
-  not exist yet.
+  without `--path` is an error), and resolution (pubgrub) does not exist yet.
+
+- **Lockfile `heddle.lock` and `heddle lock` (M9 slice 3).** `heddle lock`
+  resolves the manifest's path dependencies into `heddle.lock` next to
+  `heddle.json` (format version 1) and `--check` fails, naming the added,
+  removed and changed packages, when the file is missing or differs from a
+  fresh resolution (`--manifest PATH` selects another manifest). Each package
+  records its manifest path (forward slashes), its `.hd` files relative to
+  the package root (sorted), and a deterministic 16-hex-digit FNV-1a 64
+  source digest over those files, so repeated resolutions are byte-identical
+  on any machine. Resolution rejects a dependency that is a filesystem root
+  or contains the project directory and caps its walk (depth, entries, files,
+  size); Windows drive paths keep a single forward slash in the lockfile.
+  The lockfile is an integrity record only: builds do not
+  require it yet and read path dependencies live, and registry sources and
+  pubgrub resolution are still absent.
 
 ### Fixed
 
@@ -75,6 +89,18 @@ and backward-compatible fixes bump the patch version.
   `heddle_check` paths must stay inside the working directory; and CLI
   `check`/`fmt` reject unknown options while `build`/`decompile` reject a
   valueless `--out`, instead of silently ignoring them.
+
+### Security
+
+- **MCP confinement now covers manifest dependencies.** A dependency path in
+  `heddle.json` inside the working directory can no longer point the MCP
+  `heddle_check`/`heddle_build`/`heddle_run`/`heddle_bench` tools at source
+  trees outside the working directory: dependency roots and every collected
+  file are canonicalised and must stay inside it. Dependency roots that are a
+  filesystem root or contain the project directory are rejected in the driver,
+  and every source walk is capped (depth 32, 20,000 entries, 2,000 files,
+  32 MiB per file, 256 MiB total) so a hostile manifest cannot hang or exhaust
+  memory.
 
 ## [0.1.0] - 2026-12-24
 

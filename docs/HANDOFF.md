@@ -1,9 +1,11 @@
 # Session handoff
 
-> **Wrap-up 2026-12-31 — read this first.**
-> - **Safe state:** code state `77dee05` (`feat(pkg): path dependencies and
->   heddle add`), working tree clean, CI run 53015895390 green. 462 tests. Quick check:
->   `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> **Wrap-up 2027-01-01 — read this first.**
+> - **Safe state:** code state `b664b01` plus two uncommitted slices in the
+>   working tree: the M9 slice 3 lockfile change and the dependency-surface
+>   security fix (MCP cwd confinement for manifest deps, walk caps,
+>   root/ancestor rejection). CI run 53015895390 green at `77dee05`. 483 tests.
+>   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
 >   workflow, annotated tag `v0.1.0` on `eb6fdcd`, and the GitHub Release published as
@@ -32,7 +34,13 @@
 >   `heddle.json` + `src/main.hd` (see What just landed). M9 slice 2 adds
 >   manifest path `dependencies`, `heddle add <name> --path <dir>`, and
 >   dependency source roots in CLI `check`/`build`/`run`/`test`/`bench` and the
->   MCP tools; registry sources, pubgrub resolution and a lockfile remain gaps.
+>   MCP tools. M9 slice 3 adds the deterministic `heddle.lock` lockfile
+>   (format version 1) and `heddle lock [--check] [--manifest PATH]`: each
+>   path dependency records its manifest path (forward slashes), its sorted
+>   relative `.hd` files, and a 16-hex-digit FNV-1a 64 source digest, and
+>   `--check` fails naming added/removed/changed packages when the lockfile
+>   is missing or stale; builds do not require it yet, and registry sources
+>   and pubgrub resolution remain gaps.
 > - **Automation:** none. The `heddle-continuous` automation was deleted on 2026-12-17
 >   and does not run. Development resumes only on user request; do not recreate an
 >   automation without asking first.
@@ -77,6 +85,7 @@ and what to do next. Keep it short enough to read first and specific enough to a
 
 ```sh
 heddle new my-project         # scaffold heddle.json + src/main.hd
+heddle lock [--check]         # resolve path dependencies into heddle.lock
 heddle check std examples     # resolves modules/imports/types, reports spans
 heddle fmt [--check] std      # canonical formatting, idempotent
 heddle build examples --out dist/hello.sb3
@@ -100,9 +109,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 450 tests: 49 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 33 cli, 41 sb3, 11 vmt, 16 driver, 5 pkg,
-  65 lsp (63 unit plus the 2 stdio processes), 37 mcp (36 unit plus the 1 stdio process).
+- 483 tests: 49 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 38 cli, 41 sb3, 11 vmt, 28 driver, 19 pkg,
+  65 lsp (63 unit plus the 2 stdio processes), 39 mcp (38 unit plus the 1 stdio process).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
 - The zip now carries the DOS epoch (1980-01-01), not the wall clock.
@@ -281,6 +290,42 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **Security: MCP dependency confinement, walk caps, root/ancestor rejection.**
+  A diff-mode security review of `77dee05` found that a manifest dependency
+  path could point MCP `heddle_check`/`heddle_build`/`heddle_run`/`heddle_bench`
+  outside the working directory (high) and that dependency walks were unbounded
+  (medium). All four MCP path tools now canonicalise every dependency root and
+  every collected file and require them inside the canonical working directory.
+  `heddle-driver::dependency_source_roots` rejects roots that are a filesystem
+  root or contain the project directory, and `collect_sources` caps walks
+  (depth 32, 20,000 entries, 2,000 files, 32 MiB per file, 256 MiB total);
+  `heddle-pkg::lock` applies the same caps and rejections. The review's low
+  finding (CLI following manifest paths for a project the user chose to run)
+  is documented as trusted build configuration. 10 new driver/MCP tests plus 2
+  lock tests.
+- **M9 slice 3: deterministic lockfile `heddle.lock` and `heddle lock`.**
+  `heddle-pkg::lock` owns the format (version 1): `resolve(manifest, dir)`
+  walks each path dependency in name order, collects `.hd` files recursively,
+  and records the manifest path normalised to forward slashes, the sorted
+  forward-slash relative file list, and `source`, a 16-hex-digit FNV-1a 64
+  digest over each file's relative path + NUL + bytes + NUL in sorted order
+  (names and absolute paths excluded, so the digest is machine-independent;
+  a local FNV-1a because `heddle-pkg` must not depend on compiler crates).
+  A missing/non-directory dependency or one with no `.hd` files is a
+  `LockError` naming the dependency. `Lockfile::to_json` is pretty 2-space
+  JSON (`version` first, LF, trailing newline; the empty lockfile is exactly
+  `"{\n  \"version\": 1,\n  \"packages\": []\n}\n"`) and `parse` is strict
+  (version must be 1, unknown keys and missing fields rejected).
+  `heddle lock [--check] [--manifest PATH]` writes `heddle.lock` next to the
+  manifest, or with `--check` prints `heddle.lock is up to date` (exit 0) or
+  fails (exit 1) naming added/removed/changed packages; a missing manifest
+  mirrors `heddle add`'s error. Builds do not require the lockfile yet and
+  read path dependencies live; `heddle add` does not auto-lock and
+  `heddle new` creates no lockfile. Unit tests cover resolution, digest
+  sensitivity, determinism, strict parsing and the CLI seam (483 tests
+  workspace-wide in the final run), and
+  a manual `new`/`add`/`lock` round-trip rewrote byte-identical lockfiles
+  (matching SHA-256) with `--check` flipping to exit 1 after a dep edit.
 - **M9 slice 2: path dependencies and `heddle add`.** The manifest accepts
   `"dependencies": { "<name>": { "path": "<dir>" } }` in `heddle.json` (only
   `path` inside a dependency object, a non-empty string; anything else is a
@@ -1590,9 +1635,10 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-Lockfile or registry design (next M9 slice): path dependencies and
-`heddle add --path` now exist (see What just landed), so the next M9 question
-is the lockfile shape and registry sources before pubgrub resolution.
+Registry sources and version constraints (next M9 slice): path dependencies,
+`heddle add --path` and the deterministic `heddle.lock` now exist (see What
+just landed), so the next M9 question is the registry source shape and the
+version-constraint/pubgrub design before resolution can pick versions.
 Otherwise pick from Known gaps or user direction.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
@@ -1687,12 +1733,14 @@ it if asynchronous tests become supported.
   edit re-parses only changed or new files from the path+text parse cache, but resolution
   and type checks still rerun over every cached root. Diagnostics latency meets the gate on
   the generated 5,020-line workspace (~21 ms release median on Windows 11 this run).
-- No registry or lockfile yet. `heddle new <dir>` scaffolds `heddle.json` +
-  `src/main.hd` (first M9 slice) and `heddle add <name> --path <dir>` records
+- No registry yet. `heddle new <dir>` scaffolds `heddle.json` +
+  `src/main.hd` (first M9 slice), `heddle add <name> --path <dir>` records
   path dependencies in the manifest `dependencies` key, which
   `check`/`build`/`run`/`test`/`bench` and the MCP tools resolve by adding
-  dependency source roots, but pubgrub resolution, a lockfile and a registry
-  do not exist. MCP is slice 4: `heddle-mcp` answers
+  dependency source roots, and `heddle lock [--check]` (M9 slice 3) records
+  them deterministically in `heddle.lock` (format version 1, FNV-1a source
+  digests); builds do not require the lockfile yet, and pubgrub resolution
+  and a registry do not exist. MCP is slice 4: `heddle-mcp` answers
   `initialize`/`ping`/`tools/list`/`tools/call` over NDJSON stdio with `heddle_check`,
   `heddle_format`, `heddle_build`, `heddle_run` (headless-VM trace JSON; source
   compiled in memory, nothing written, `steps` capped at 1000000), `heddle_diff`
