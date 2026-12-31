@@ -1,11 +1,9 @@
 # Session handoff
 
 > **Wrap-up 2027-01-01 — read this first.**
-> - **Safe state:** code state `5eae20b` plus this slice (`--locked` build
->   enforcement) uncommitted in the working tree, pending push verification.
->   Latest verified push: `5eae20b` CI run 53022826282 green; includes
->   `54a666d` (heddle.lock + `heddle lock`). 487 tests.
->   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
+> - **Safe state:** code state `20e61cd` (`feat(build): --locked enforces a
+>   fresh heddle.lock`), working tree clean, CI run 53024310105 green.
+>   487 tests. Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
 >   workflow, annotated tag `v0.1.0` on `eb6fdcd`, and the GitHub Release published as
