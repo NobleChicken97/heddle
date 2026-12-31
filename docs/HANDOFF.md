@@ -1,10 +1,8 @@
 # Session handoff
 
 > **Wrap-up 2026-12-31 — read this first.**
-> - **Safe state:** code state `c55953f` plus this slice (`heddle add`,
->   manifest `dependencies`, dependency-aware check/build/run/test/bench and
->   MCP) uncommitted in the working tree, pending push verification. Latest
->   verified push: `1f19802` CI run 53010037109 green. 462 tests. Quick check:
+> - **Safe state:** code state `77dee05` (`feat(pkg): path dependencies and
+>   heddle add`), working tree clean, CI run 53015895390 green. 462 tests. Quick check:
 >   `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
