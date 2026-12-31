@@ -24,6 +24,13 @@ and backward-compatible fixes bump the patch version.
   The CLI's build pipeline now lives in `heddle-driver`
   (`build_sources`), shared by the CLI and the MCP server, so both produce
   byte-identical output.
+- **MCP server `heddle-mcp` (slice 3).** A new `heddle_run` tool executes a
+  directory, an `.hd` file or an `.sb3` project inside the working directory in
+  the headless Scratch VM and returns the trace JSON (`targets` with
+  x/y/direction/variables/lists). Source is compiled in memory through the
+  shared driver pipeline (nothing is written) and an `.sb3` runs as-is;
+  `steps` defaults to 60 and is capped at 1000000, `optimize` to true and
+  `hoist` to false.
 - **Language server `textDocument/typeDefinition` on struct names.** A cursor on a
   struct name in a `TypeRef` annotation now resolves to the struct declaration's
   location, the same as following a struct-annotated local or parameter.

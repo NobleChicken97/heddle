@@ -5,8 +5,9 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use heddle_driver::{
-    BuildError, BuildOptions, SourceFile, analyze_files, build_sources, check_workspace_files_with,
-    collect_sources, diagnostics_from_analysis, discover_manifest, formatted, passes_from_manifest,
+    BuildError, BuildOptions, BuiltProject, SourceFile, analyze_files, build_sources,
+    check_workspace_files_with, collect_sources, diagnostics_from_analysis, discover_manifest,
+    formatted, passes_from_manifest,
 };
 use serde_json::{Value, json};
 
@@ -17,6 +18,9 @@ const VIRTUAL_PATH: &str = "<mcp>.hd";
 /// Largest accepted request line: reading stops at this many bytes plus one,
 /// so an unterminated line cannot grow a buffer without bound.
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Largest `steps` a `heddle_run` call may ask for. The VM harness has no
+/// timeout of its own, so this bounds a runaway call.
+const MAX_RUN_STEPS: u32 = 1_000_000;
 
 /// Serves MCP requests read line by line until EOF, returning 0.
 ///
@@ -189,6 +193,44 @@ fn tools_list_result() -> Value {
                     },
                     "required": ["path"]
                 }
+            },
+            {
+                "name": "heddle_run",
+                "description": "Execute a project in the headless Scratch VM and return the trace \
+                    JSON (targets with x/y/direction/variables/lists). `path` (a directory, an .hd \
+                    file, or an .sb3 project) is required and must be inside the current working \
+                    directory. Source is compiled in memory through the same driver pipeline as \
+                    `heddle build` (nothing is written); an .sb3 is run as-is. `steps` defaults to \
+                    60 and is capped at 1000000; `optimize` defaults to true and `hoist` to false; \
+                    an explicit `manifest` must also stay inside the working directory.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Path to a directory, an .hd file, or an .sb3 project inside the current working directory to run."
+                        },
+                        "steps": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 1000000,
+                            "description": "Runtime steps to drive the VM for (default 60, maximum 1000000)."
+                        },
+                        "manifest": {
+                            "type": "string",
+                            "description": "Explicit heddle.json manifest path inside the current working directory (source builds only)."
+                        },
+                        "optimize": {
+                            "type": "boolean",
+                            "description": "Fold constants and apply algebraic identities (default true)."
+                        },
+                        "hoist": {
+                            "type": "boolean",
+                            "description": "Hoist loop-invariant expressions out of loops (default false)."
+                        }
+                    },
+                    "required": ["path"]
+                }
             }
         ]
     })
@@ -208,8 +250,9 @@ fn tools_call_result(params: Option<&Value>) -> Value {
         "heddle_check" => heddle_check(arguments),
         "heddle_format" => heddle_format(arguments),
         "heddle_build" => heddle_build(arguments),
+        "heddle_run" => heddle_run(arguments),
         other => tool_error(&format!(
-            "unknown tool: {other} (available: heddle_check, heddle_format, heddle_build)"
+            "unknown tool: {other} (available: heddle_check, heddle_format, heddle_build, heddle_run)"
         )),
     }
 }
@@ -383,6 +426,61 @@ fn resolve_out_inside_cwd(raw: &str) -> Result<PathBuf, String> {
     Ok(canonical_parent.join(file_name))
 }
 
+/// Collects and reads the sources under `root`, loads the manifest (the
+/// explicit `manifest` when given, already resolved inside the working
+/// directory by the caller, otherwise the discovered one), and runs the
+/// shared driver build pipeline. I/O failures and build failures come back
+/// as the rendered message text the tools return as their error payload.
+fn build_from_root(
+    root: &Path,
+    manifest: Option<&Path>,
+    optimize: bool,
+    hoist: bool,
+) -> Result<BuiltProject, String> {
+    let files = collect_sources(root).map_err(|error| format!("{}: {error}", root.display()))?;
+    if files.is_empty() {
+        return Err("no .hd files found".to_owned());
+    }
+    let mut sources = Vec::with_capacity(files.len());
+    for file_path in &files {
+        let file = SourceFile::read(file_path)
+            .map_err(|error| format!("{}: {error}", file_path.display()))?;
+        sources.push(file);
+    }
+
+    let manifest = match manifest {
+        Some(path) => heddle_pkg::Manifest::load(path).map_err(|error| error.to_string())?,
+        None => discover_manifest(root)?,
+    };
+    let passes = passes_from_manifest(&manifest, hoist);
+
+    match build_sources(
+        &sources,
+        &BuildOptions {
+            optimize,
+            test_mode: false,
+            test_filter: None,
+            passes,
+        },
+    ) {
+        Ok(built) => Ok(built),
+        Err(BuildError::Diagnostics(diagnostics)) => {
+            let rendered: Vec<String> = diagnostics
+                .iter()
+                .map(|diagnostic| {
+                    let text = sources
+                        .iter()
+                        .find(|file| file.path == diagnostic.path)
+                        .map_or("", |file| file.text.as_str());
+                    diagnostic.render(text)
+                })
+                .collect();
+            Err(rendered.join("\n"))
+        }
+        Err(BuildError::Messages(messages)) => Err(messages.join("\n")),
+    }
+}
+
 fn heddle_build(args: Option<&Value>) -> Value {
     let path = match string_argument(args, "path") {
         Ok(path) => path,
@@ -417,63 +515,16 @@ fn heddle_build(args: Option<&Value>) -> Value {
         Err(message) => return tool_error(&message),
     };
 
-    let files = match collect_sources(&source_root) {
-        Ok(files) => files,
-        Err(error) => return tool_error(&format!("{}: {error}", source_root.display())),
-    };
-    if files.is_empty() {
-        return tool_error("no .hd files found");
-    }
-    let mut sources = Vec::with_capacity(files.len());
-    for file_path in &files {
-        match SourceFile::read(file_path) {
-            Ok(file) => sources.push(file),
-            Err(error) => return tool_error(&format!("{}: {error}", file_path.display())),
-        }
-    }
-
-    let manifest = match manifest_arg {
-        Some(manifest_path) => {
-            let resolved = match resolve_inside_cwd(manifest_path, "build") {
-                Ok(path) => path,
-                Err(message) => return tool_error(&message),
-            };
-            match heddle_pkg::Manifest::load(&resolved) {
-                Ok(manifest) => manifest,
-                Err(error) => return tool_error(&error.to_string()),
-            }
-        }
-        None => match discover_manifest(&source_root) {
-            Ok(manifest) => manifest,
+    let manifest_path = match manifest_arg {
+        Some(manifest) => match resolve_inside_cwd(manifest, "build") {
+            Ok(path) => Some(path),
             Err(message) => return tool_error(&message),
         },
+        None => None,
     };
-    let passes = passes_from_manifest(&manifest, hoist);
-
-    let built = match build_sources(
-        &sources,
-        &BuildOptions {
-            optimize,
-            test_mode: false,
-            test_filter: None,
-            passes,
-        },
-    ) {
+    let built = match build_from_root(&source_root, manifest_path.as_deref(), optimize, hoist) {
         Ok(built) => built,
-        Err(BuildError::Diagnostics(diagnostics)) => {
-            let rendered: Vec<String> = diagnostics
-                .iter()
-                .map(|diagnostic| {
-                    let text = sources
-                        .iter()
-                        .find(|file| file.path == diagnostic.path)
-                        .map_or("", |file| file.text.as_str());
-                    diagnostic.render(text)
-                })
-                .collect();
-            return tool_error(&rendered.join("\n"));
-        }
-        Err(BuildError::Messages(messages)) => return tool_error(&messages.join("\n")),
+        Err(message) => return tool_error(&message),
     };
 
     if let Err(error) = built.sb3.write(&out_path) {
@@ -495,6 +546,96 @@ fn heddle_build(args: Option<&Value>) -> Value {
         built.hoisted,
         built.pruned
     ))
+}
+
+fn heddle_run(args: Option<&Value>) -> Value {
+    let path = match string_argument(args, "path") {
+        Ok(path) => path,
+        Err(message) => return tool_error(&message),
+    };
+    let manifest_arg = match string_argument(args, "manifest") {
+        Ok(manifest) => manifest,
+        Err(message) => return tool_error(&message),
+    };
+    let optimize = match bool_argument(args, "optimize", true) {
+        Ok(value) => value,
+        Err(message) => return tool_error(&message),
+    };
+    let hoist = match bool_argument(args, "hoist", false) {
+        Ok(value) => value,
+        Err(message) => return tool_error(&message),
+    };
+    let Some(path) = path else {
+        return tool_error("argument path is required");
+    };
+    let steps = match argument(args, "steps") {
+        None => heddle_vmt::DEFAULT_STEPS,
+        Some(value) => {
+            let Some(steps) = value.as_u64() else {
+                return tool_error("steps must be a non-negative integer");
+            };
+            if steps > u64::from(MAX_RUN_STEPS) {
+                return tool_error("steps exceeds the maximum of 1000000");
+            }
+            match u32::try_from(steps) {
+                Ok(steps) => steps,
+                Err(_) => return tool_error("steps exceeds the maximum of 1000000"),
+            }
+        }
+    };
+    let resolved = match resolve_inside_cwd(path, "run") {
+        Ok(path) => path,
+        Err(message) => return tool_error(&message),
+    };
+    let extension = resolved
+        .extension()
+        .and_then(|extension| extension.to_str());
+
+    // Mirrors the CLI's `run`: an `.sb3` is executed as-is, a directory is
+    // built as a root, and an `.hd` file builds from its parent directory.
+    let bytes = if extension == Some("sb3") {
+        match std::fs::read(&resolved) {
+            Ok(bytes) => bytes,
+            Err(error) => return tool_error(&format!("{path}: {error}")),
+        }
+    } else {
+        let root = if resolved.is_dir() {
+            resolved.clone()
+        } else if extension == Some("hd") {
+            resolved
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        } else {
+            return tool_error(&format!(
+                "`{path}` is not a directory, an .hd file or an .sb3 project"
+            ));
+        };
+        let manifest = match manifest_arg {
+            Some(manifest) => match resolve_inside_cwd(manifest, "run") {
+                Ok(path) => Some(path),
+                Err(message) => return tool_error(&message),
+            },
+            None => None,
+        };
+        let built = match build_from_root(&root, manifest.as_deref(), optimize, hoist) {
+            Ok(built) => built,
+            Err(message) => return tool_error(&message),
+        };
+        match built.sb3.to_bytes() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return tool_error(&format!("could not encode the project: {error}"));
+            }
+        }
+    };
+
+    match heddle_vmt::run(&bytes, steps) {
+        Ok(trace) => match trace.to_json() {
+            Ok(text) => tool_ok(text),
+            Err(error) => tool_error(&format!("{error}")),
+        },
+        Err(error) => tool_error(&format!("{error}")),
+    }
 }
 
 #[cfg(test)]
@@ -582,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_exactly_check_format_and_build() {
+    fn tools_list_has_exactly_check_format_build_and_run() {
         let (code, responses) = run_messages(&[json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/list"
         })]);
@@ -590,10 +731,11 @@ mod tests {
         let tools = responses[0]["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 4);
         assert_eq!(tools[0]["name"], "heddle_check");
         assert_eq!(tools[1]["name"], "heddle_format");
         assert_eq!(tools[2]["name"], "heddle_build");
+        assert_eq!(tools[3]["name"], "heddle_run");
         let check_schema = &tools[0]["inputSchema"];
         assert_eq!(check_schema["type"], "object");
         assert!(check_schema["properties"]["text"].is_object());
@@ -606,6 +748,12 @@ mod tests {
         for key in ["path", "out", "manifest", "optimize", "hoist"] {
             assert!(build_schema["properties"][key].is_object(), "{key}");
         }
+        let run_schema = &tools[3]["inputSchema"];
+        assert_eq!(run_schema["required"], json!(["path"]));
+        for key in ["path", "steps", "manifest", "optimize", "hoist"] {
+            assert!(run_schema["properties"][key].is_object(), "{key}");
+        }
+        assert_eq!(run_schema["properties"]["steps"]["maximum"], json!(1000000));
     }
 
     #[test]
@@ -661,7 +809,16 @@ mod tests {
         assert_eq!(responses[0]["id"], 7);
         assert!(responses[0]["error"].is_null(), "{:?}", responses[0]);
         assert_eq!(responses[0]["result"]["isError"], true);
-        assert!(tool_text(&responses[0]).contains("unknown tool"));
+        let text = tool_text(&responses[0]);
+        assert!(text.contains("unknown tool"), "{text}");
+        for name in [
+            "heddle_check",
+            "heddle_format",
+            "heddle_build",
+            "heddle_run",
+        ] {
+            assert!(text.contains(name), "{text}");
+        }
     }
 
     #[test]
@@ -736,6 +893,9 @@ mod tests {
     }
 
     const HELLO_SOURCE: &str = "sprite Cat {\n    costume \"costume1\"\n\n    fn drift(steps: f64) {\n        change_x(steps)\n    }\n\n    when flag {\n        say(\"hello from heddle\")\n        drift(2.0)\n    }\n}\n";
+
+    /// Like `HELLO_SOURCE`, but drifts by 10 so the traced x is exact.
+    const RUN_SOURCE: &str = "sprite Cat {\n    costume \"costume1\"\n\n    fn drift(steps: f64) {\n        change_x(steps)\n    }\n\n    when flag {\n        say(\"hello from heddle\")\n        drift(10.0)\n    }\n}\n";
 
     /// Creates a tiny project under `target/` in the crate (working) directory and
     /// returns `(relative path for the tool, absolute dir)`.
@@ -879,6 +1039,110 @@ mod tests {
         assert_eq!(
             tool_bytes, driver_bytes,
             "MCP and driver builds are byte-identical"
+        );
+        cleanup(&dir);
+    }
+
+    fn trace_cat_x(text: &str) -> f64 {
+        let trace: Value = serde_json::from_str(text).expect("trace is JSON");
+        trace["targets"]["Cat"]["x"]
+            .as_f64()
+            .expect("Cat x in trace")
+    }
+
+    #[test]
+    fn run_hd_directory_returns_a_trace() {
+        let (relative, dir) = temp_project("run-hd", RUN_SOURCE);
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_run",
+            json!({"path": relative, "steps": 60}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        assert_eq!(trace_cat_x(tool_text(&responses[0])), 10.0);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn run_sb3_returns_a_trace() {
+        let (relative, dir) = temp_project("run-sb3", RUN_SOURCE);
+        let built_relative = format!("{relative}/built.sb3");
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_build",
+            json!({"path": relative, "out": built_relative}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_run",
+            json!({"path": format!("{relative}/built.sb3"), "steps": 60}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        assert_eq!(trace_cat_x(tool_text(&responses[0])), 10.0);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn run_steps_must_be_a_bounded_non_negative_integer() {
+        for steps in [json!("60"), json!(1.5), json!(1000001), json!(-1)] {
+            let (_, responses) =
+                run_messages(&[call(1, "heddle_run", json!({"path": ".", "steps": steps}))]);
+            assert_eq!(
+                responses[0]["result"]["isError"], true,
+                "steps {steps}: {responses:?}"
+            );
+            let expected = if steps == json!(1000001) {
+                "maximum"
+            } else {
+                "non-negative integer"
+            };
+            assert!(tool_text(&responses[0]).contains(expected), "{steps}");
+        }
+    }
+
+    #[test]
+    fn run_missing_path_is_a_tool_error() {
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_run",
+            json!({"path": "target/mcp-run-does-not-exist"}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        assert!(
+            tool_text(&responses[0]).contains("could not run"),
+            "{}",
+            tool_text(&responses[0])
+        );
+    }
+
+    #[test]
+    fn run_outside_current_dir_is_rejected() {
+        let outside = std::env::temp_dir();
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_run",
+            json!({"path": outside.to_string_lossy()}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        assert!(tool_text(&responses[0]).contains("inside the current working directory"));
+    }
+
+    #[test]
+    fn run_bad_extension_is_a_tool_error() {
+        let (relative, dir) = temp_project("run-txt", RUN_SOURCE);
+        std::fs::write(dir.join("notes.txt"), "not a project").expect("write notes.txt");
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_run",
+            json!({"path": format!("{relative}/notes.txt")}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        assert!(
+            tool_text(&responses[0]).contains("not a directory"),
+            "{}",
+            tool_text(&responses[0])
         );
         cleanup(&dir);
     }

@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 heddle-driver = { path = "../heddle-driver" }
 heddle-pkg = { path = "../heddle-pkg" }
+heddle-vmt = { path = "../heddle-vmt" }
 serde_json = "1.0.157"
 
 [lints]

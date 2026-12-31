@@ -11,7 +11,7 @@ and every build is byte-for-byte reproducible.
 
 > **Status:** M0–M2 done; M3 code generation in progress, with M4 (`run`/`test`) and
 > M5 (block-graph IR, optimiser, calibrated cost model) also in tree. M7 decompiler
-> is partial; M8 LSP and M10 MCP (check/format/build) are in progress.
+> is partial; M8 LSP and M10 MCP (check/format/build/run) are in progress.
 > See [`docs/PLAN.md`](docs/PLAN.md) for gates and [`docs/HANDOFF.md`](docs/HANDOFF.md)
 > for what works today.
 
@@ -35,7 +35,7 @@ and stop. Heddle treats Scratch the way a real compiler backend treats a CPU:
 - `check` / `fmt` / `build` — modules, types, effects; `.sb3` + source map, VM-verified.
 - `run` / `test` — headless execution and source-level `test` blocks (`--filter`, `--json`).
 - `bench` / `diff` / `decompile` — measured (not assumed) size/speed; `.sb3` back to source.
-- `heddle-lsp`, `heddle-mcp` — stdio language server; MCP (`heddle_check`, `heddle_format`, `heddle_build`).
+- `heddle-lsp`, `heddle-mcp` — stdio language server; MCP (`heddle_check`, `heddle_format`, `heddle_build`, `heddle_run`).
 
 Full feature matrix and phase gates: [`docs/PLAN.md`](docs/PLAN.md).
 

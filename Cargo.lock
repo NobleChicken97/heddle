@@ -133,6 +133,7 @@ version = "0.1.0"
 dependencies = [
  "heddle-driver",
  "heddle-pkg",
+ "heddle-vmt",
  "serde_json",
 ]
 
