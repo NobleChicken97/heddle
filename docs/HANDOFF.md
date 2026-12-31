@@ -1,10 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-31 — read this first.**
-> - **Safe state:** code state `59ee739` plus this slice (`heddle_diff` +
->   `heddle_bench`) uncommitted in the working tree, pending push verification.
->   Latest verified pushes: `7cda4f8` CI run 53006649641 green, `59ee739` CI
->   run 53006895043 green. 446 tests. Quick check:
+> - **Safe state:** code state `55f42bf` (`feat(mcp): heddle_diff and
+>   heddle_bench complete the M10 tool set`), working tree clean, CI run
+>   53009044923 green. Earlier verified pushes: `7cda4f8` run 53006649641
+>   green, `59ee739` run 53006895043 green. 446 tests. Quick check:
 >   `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
