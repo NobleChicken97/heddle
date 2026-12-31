@@ -32,7 +32,7 @@ and stop. Heddle treats Scratch the way a real compiler backend treats a CPU:
 
 ## What works today
 
-- `check` / `fmt` / `build` — modules, types, effects; `.sb3` + source map, VM-verified.
+- `new` / `check` / `fmt` / `build` — scaffold a project; modules, types, effects; `.sb3` + source map, VM-verified.
 - `run` / `test` — headless execution and source-level `test` blocks (`--filter`, `--json`).
 - `bench` / `diff` / `decompile` — measured (not assumed) size/speed; `.sb3` back to source.
 - `heddle-lsp`, `heddle-mcp` — stdio language server; MCP (`heddle_check`, `heddle_format`, `heddle_build`, `heddle_run`, `heddle_diff`, `heddle_bench`).

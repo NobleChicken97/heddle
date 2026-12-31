@@ -38,9 +38,9 @@ fn main() -> ExitCode {
         Some("build") => cmd_build(&args[1..]),
         Some("run") => cmd_run(&args[1..]),
         Some("test") => cmd_test(&args[1..]),
-        Some("new" | "add") => {
-            let command = args.first().map_or("", String::as_str);
-            eprintln!("heddle: `{command}` is not implemented yet (see docs/PLAN.md)");
+        Some("new") => cmd_new(&args[1..]),
+        Some("add") => {
+            eprintln!("heddle: `add` is not implemented yet (see docs/PLAN.md)");
             ExitCode::from(NOT_IMPLEMENTED)
         }
         Some(other) => {
@@ -57,6 +57,7 @@ fn print_help() {
     println!("usage: heddle <command> [options] [paths...]");
     println!();
     println!("commands:");
+    println!("  new         scaffold a project (heddle.json, src/main.hd)");
     println!("  check       parse and type-check files, reporting diagnostics");
     println!("    --effects list each function's inferred effects");
     println!("  fmt         rewrite files in canonical format");
@@ -87,8 +88,103 @@ fn print_help() {
     println!("  diff        compare two .sb3 projects structurally");
     println!();
     println!("planned:");
-    println!("  new         scaffold a project");
     println!("  add         add a dependency");
+}
+
+/// The `src/main.hd` a new project starts with: the shape of `examples/hello.hd`
+/// (a sprite that says hello and drifts) plus one `test` block copied from the
+/// `double` fixture shape, so `heddle check`, `build`, `run` and `test` all pass
+/// on a freshly scaffolded project.
+const SCAFFOLD_MAIN: &str = r#"//! A starting Heddle project. Run `heddle check .`, `heddle build .` and
+//! `heddle test .` from this directory.
+
+sprite Cat {
+    costume "costume1"
+
+    fn double(n: f64) -> f64 {
+        n * 2.0
+    }
+
+    when flag {
+        say("hello from heddle")
+        forever {
+            change_x(2.0)
+            wait(0.05)
+        }
+    }
+
+    test "double doubles" {
+        assert_eq(double(21.0), 42.0)
+    }
+}
+"#;
+
+fn cmd_new(args: &[String]) -> ExitCode {
+    let mut dir: Option<&String> = None;
+    for arg in args {
+        if arg.starts_with("--") {
+            eprintln!("heddle: unknown option `{arg}`");
+            return ExitCode::FAILURE;
+        }
+        if dir.is_some() {
+            eprintln!("usage: heddle new <dir>");
+            return ExitCode::FAILURE;
+        }
+        dir = Some(arg);
+    }
+    let Some(dir) = dir else {
+        eprintln!("usage: heddle new <dir>");
+        return ExitCode::FAILURE;
+    };
+    if dir.is_empty() {
+        eprintln!("usage: heddle new <dir>");
+        return ExitCode::FAILURE;
+    }
+    let dir = Path::new(dir);
+
+    if dir.exists() {
+        if !dir.is_dir() {
+            eprintln!(
+                "heddle: {} already exists and is not a directory",
+                dir.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        match fs::read_dir(dir) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    eprintln!("heddle: {} already exists and is not empty", dir.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(error) => {
+                eprintln!("heddle: {}: {error}", dir.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if let Err(error) = fs::create_dir_all(dir) {
+        eprintln!("heddle: {}: {error}", dir.display());
+        return ExitCode::FAILURE;
+    }
+
+    let src = dir.join("src");
+    if let Err(error) = fs::create_dir_all(&src) {
+        eprintln!("heddle: {}: {error}", src.display());
+        return ExitCode::FAILURE;
+    }
+    let files = [
+        (dir.join(heddle_pkg::MANIFEST_FILE), "{}\n"),
+        (src.join("main.hd"), SCAFFOLD_MAIN),
+    ];
+    for (path, text) in &files {
+        if let Err(error) = fs::write(path, text) {
+            eprintln!("heddle: {}: {error}", path.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    println!("created {} (heddle.json, src/main.hd)", dir.display());
+    ExitCode::SUCCESS
 }
 
 fn cmd_build(args: &[String]) -> ExitCode {
@@ -1480,7 +1576,7 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        BenchRow, TestSpec, bench_json, cmd_build, cmd_check, cmd_decompile, cmd_fmt,
+        BenchRow, TestSpec, bench_json, cmd_build, cmd_check, cmd_decompile, cmd_fmt, cmd_new,
         interpret_tests, json_string, optimize_ir, passes_from_manifest, run_steps, select_tests,
         unknown_manifest_marks,
     };
@@ -1488,6 +1584,8 @@ mod tests {
     use heddle_hir::{Source as HirSource, analyze};
     use heddle_vmt::{TargetTrace, Trace};
     use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
 
     /// Compiles one inline module the way `build` does, stopping before the IR pipeline,
     /// and hands back the graph and the source map codegen made for it.
@@ -1893,5 +1991,76 @@ mod tests {
             bench_json(Some(&bench)),
             "{\"steps\":30,\"elapsed_ms\":3.2,\"executed_blocks\":26,\"operators\":{\"operator_multiply\":1}}"
         );
+    }
+
+    /// A unique scratch project path under the system temp dir, cleared first so a
+    /// crashed earlier run cannot leak state into this one. Tests remove it again.
+    fn temp_project(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("heddle-new-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn dir_arg(dir: &std::path::Path) -> Vec<String> {
+        vec![dir.to_string_lossy().into_owned()]
+    }
+
+    #[test]
+    fn new_scaffolds_a_project_that_checks() {
+        let dir = temp_project("creates");
+        assert_eq!(cmd_new(&dir_arg(&dir)), std::process::ExitCode::SUCCESS);
+
+        let manifest_text =
+            fs::read_to_string(dir.join("heddle.json")).expect("heddle.json was written");
+        heddle_pkg::Manifest::parse(&manifest_text).expect("scaffolded manifest parses");
+        let main =
+            fs::read_to_string(dir.join("src").join("main.hd")).expect("src/main.hd was written");
+        assert!(main.contains("sprite Cat"), "{main}");
+        assert_eq!(cmd_check(&dir_arg(&dir)), std::process::ExitCode::SUCCESS);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_refuses_a_non_empty_dir_without_clobbering_it() {
+        let dir = temp_project("non-empty");
+        fs::create_dir_all(&dir).expect("fixture dir");
+        fs::write(dir.join("keep.txt"), "keep").expect("fixture file");
+
+        assert_eq!(cmd_new(&dir_arg(&dir)), std::process::ExitCode::FAILURE);
+        assert_eq!(
+            fs::read_to_string(dir.join("keep.txt")).expect("keep.txt survives"),
+            "keep"
+        );
+        assert!(!dir.join("heddle.json").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_uses_an_existing_empty_dir() {
+        let dir = temp_project("empty");
+        fs::create_dir_all(&dir).expect("fixture dir");
+
+        assert_eq!(cmd_new(&dir_arg(&dir)), std::process::ExitCode::SUCCESS);
+        assert!(dir.join("heddle.json").exists());
+        assert!(dir.join("src").join("main.hd").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_rejects_missing_extra_and_option_arguments() {
+        assert_eq!(cmd_new(&[]), std::process::ExitCode::FAILURE);
+        assert_eq!(
+            cmd_new(&argument_vec(&["--bogus"])),
+            std::process::ExitCode::FAILURE
+        );
+
+        let dir = temp_project("extra");
+        let mut two = dir_arg(&dir);
+        two.push("second".to_owned());
+        assert_eq!(cmd_new(&two), std::process::ExitCode::FAILURE);
+        assert!(!dir.exists());
     }
 }

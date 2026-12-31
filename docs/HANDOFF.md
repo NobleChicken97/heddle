@@ -1,10 +1,9 @@
 # Session handoff
 
 > **Wrap-up 2026-12-31 — read this first.**
-> - **Safe state:** code state `55f42bf` (`feat(mcp): heddle_diff and
->   heddle_bench complete the M10 tool set`), working tree clean, CI run
->   53009044923 green. Earlier verified pushes: `7cda4f8` run 53006649641
->   green, `59ee739` run 53006895043 green. 446 tests. Quick check:
+> - **Safe state:** code state `91e1ea7` plus this slice (`heddle new`
+>   scaffold) uncommitted in the working tree, pending push verification.
+>   Latest verified push: `55f42bf` CI run 53009044923 green. 450 tests. Quick check:
 >   `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
@@ -30,7 +29,9 @@
 >   diagnostic ordering differs from the driver's, so folding it in would not
 >   have been byte-identical. Deferred from that audit: LSP file-list caching,
 >   LineIndex reuse in hot paths, shared JSON-RPC envelope, dead-API deletion,
->   VM harness timeout.
+>   VM harness timeout. M9's first slice adds `heddle new <dir>` scaffolding
+>   `heddle.json` + `src/main.hd` (see What just landed); `heddle add` and
+>   dependency resolution remain gaps.
 > - **Automation:** none. The `heddle-continuous` automation was deleted on 2026-12-17
 >   and does not run. Development resumes only on user request; do not recreate an
 >   automation without asking first.
@@ -74,6 +75,7 @@ and what to do next. Keep it short enough to read first and specific enough to a
 ## What works today
 
 ```sh
+heddle new my-project         # scaffold heddle.json + src/main.hd
 heddle check std examples     # resolves modules/imports/types, reports spans
 heddle fmt [--check] std      # canonical formatting, idempotent
 heddle build examples --out dist/hello.sb3
@@ -97,8 +99,8 @@ cargo run --release -p heddle-driver --example diagnostics_latency
                                           # 5,020-line workspace analysis latency
 ```
 
-- 446 tests: 49 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
-  23 opt (22 unit plus the cost-table doctest), 29 cli, 41 sb3, 11 vmt, 16 driver, 5 pkg,
+- 450 tests: 49 syntax, 35 hir, 108 codegen (106 unit plus the 2 IR round-trip), 27 ir,
+  23 opt (22 unit plus the cost-table doctest), 33 cli, 41 sb3, 11 vmt, 16 driver, 5 pkg,
   65 lsp (63 unit plus the 2 stdio processes), 37 mcp (36 unit plus the 1 stdio process).
 - `cargo clippy --workspace --all-targets --all-features` is clean under `-D warnings`.
 - Builds are byte-for-byte reproducible: two builds two seconds apart hash identically.
@@ -278,6 +280,18 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M9 first slice: `heddle new <dir>`.** `heddle new <dir>` scaffolds
+  `<dir>/heddle.json` (`{}` — the empty manifest `heddle-pkg` already parses) and
+  `<dir>/src/main.hd` (the `examples/hello.hd` shape: `Cat` says hello and drifts
+  under `forever`, plus a `double` fn and one passing `test` block), so
+  `check`/`build`/`run`/`test` pass on the fresh project (verified in the VM: Cat
+  reaches x=24). No project README is scaffolded — it is the user's project, not
+  Heddle's. An existing non-empty target is refused (`already exists and is not
+  empty`) without clobbering it; missing/extra arguments print
+  `usage: heddle new <dir>` and unknown `--` options are rejected like the other
+  commands. `heddle add` stays not-implemented: the manifest has no `dependencies`
+  key, so there is nothing honest for it to write yet. Four CLI unit tests cover
+  create/non-empty/empty-dir/missing-extra-option (450 tests).
 - **M10 slice 4: `heddle-mcp` gains `heddle_diff` and `heddle_bench`; the M10 gate
   is met.** `heddle_diff` takes two required in-cwd `.sb3` paths (`a`/`b`, both
   resolved through the existing cwd confinement), parses them with
@@ -1549,7 +1563,10 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-None queued — pick from Known gaps (package resolver) or user direction.
+`heddle add` + manifest dependencies design (next M9 slice): the manifest today
+accepts only `private_variables`/`private_lists`, so `add` needs a `dependencies`
+shape and resolution semantics decided before it can write anything honest.
+Otherwise pick from Known gaps or user direction.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
 documented requirement) and can mislabel a failure if a test yields before asserting.
@@ -1643,7 +1660,10 @@ it if asynchronous tests become supported.
   edit re-parses only changed or new files from the path+text parse cache, but resolution
   and type checks still rerun over every cached root. Diagnostics latency meets the gate on
   the generated 5,020-line workspace (~21 ms release median on Windows 11 this run).
-- No package manager. MCP is slice 4: `heddle-mcp` answers
+- No package manager yet. `heddle new <dir>` scaffolds `heddle.json` +
+  `src/main.hd` (first M9 slice), but `heddle add` is still not implemented and
+  the manifest has no `dependencies` key, so resolution (pubgrub), a lockfile and
+  a registry do not exist. MCP is slice 4: `heddle-mcp` answers
   `initialize`/`ping`/`tools/list`/`tools/call` over NDJSON stdio with `heddle_check`,
   `heddle_format`, `heddle_build`, `heddle_run` (headless-VM trace JSON; source
   compiled in memory, nothing written, `steps` capped at 1000000), `heddle_diff`

@@ -44,6 +44,13 @@ and backward-compatible fixes bump the patch version.
 - **Language server `textDocument/typeDefinition` on struct names.** A cursor on a
   struct name in a `TypeRef` annotation now resolves to the struct declaration's
   location, the same as following a struct-annotated local or parameter.
+- **Project scaffolding `heddle new <dir>` (first M9 slice).** Creates
+  `<dir>/heddle.json` (`{}`) and `<dir>/src/main.hd` — a sprite that says hello,
+  drifts, and carries one passing `test` block — so `heddle check`, `build`, `run`
+  and `test` all pass on a freshly scaffolded project. An existing non-empty target
+  is refused rather than overwritten, and missing/extra arguments or unknown `--`
+  options are usage errors. `heddle add` and dependency resolution are still
+  pending: the manifest has no `dependencies` key yet.
 
 ### Fixed
 
