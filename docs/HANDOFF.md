@@ -1,9 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2026-12-31 — read this first.**
-> - **Safe state:** code state `1f19802` (`feat(cli): heddle new scaffolds a
->   runnable project`), working tree clean, CI run 53010037109 green.
->   450 tests. Quick check:
+> - **Safe state:** code state `c55953f` plus this slice (`heddle add`,
+>   manifest `dependencies`, dependency-aware check/build/run/test/bench and
+>   MCP) uncommitted in the working tree, pending push verification. Latest
+>   verified push: `1f19802` CI run 53010037109 green. 462 tests. Quick check:
 >   `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
@@ -30,8 +31,10 @@
 >   have been byte-identical. Deferred from that audit: LSP file-list caching,
 >   LineIndex reuse in hot paths, shared JSON-RPC envelope, dead-API deletion,
 >   VM harness timeout. M9's first slice adds `heddle new <dir>` scaffolding
->   `heddle.json` + `src/main.hd` (see What just landed); `heddle add` and
->   dependency resolution remain gaps.
+>   `heddle.json` + `src/main.hd` (see What just landed). M9 slice 2 adds
+>   manifest path `dependencies`, `heddle add <name> --path <dir>`, and
+>   dependency source roots in CLI `check`/`build`/`run`/`test`/`bench` and the
+>   MCP tools; registry sources, pubgrub resolution and a lockfile remain gaps.
 > - **Automation:** none. The `heddle-continuous` automation was deleted on 2026-12-17
 >   and does not run. Development resumes only on user request; do not recreate an
 >   automation without asking first.
@@ -280,6 +283,32 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M9 slice 2: path dependencies and `heddle add`.** The manifest accepts
+  `"dependencies": { "<name>": { "path": "<dir>" } }` in `heddle.json` (only
+  `path` inside a dependency object, a non-empty string; anything else is a
+  `ManifestError::Parse`) and now serialises deterministically with
+  `Manifest::to_json` (pretty 2-space JSON, sorted keys, empty sections
+  omitted, trailing newline, so the empty manifest is `"{}\n"` and
+  `parse(to_json(m)) == m`). `heddle add <name> --path <dir>` records a
+  dependency in `./heddle.json`: the stored path is relative when the
+  directory canonicalises under the project directory and the plain absolute
+  path otherwise, re-adding a name replaces it, and a missing `heddle.json`,
+  an invalid name (`[A-Za-z0-9_-]+`), a valueless `--path`, an unknown
+  option, a nonexistent/non-directory `--path`, or omitting `--path`
+  (registry dependencies are not available yet) are errors. Resolution is
+  deliberately simple: `heddle-driver::dependency_source_roots` resolves each
+  path against the manifest directory (lexically normalised, deduplicated by
+  canonical identity, missing/non-directory paths are errors naming the
+  dependency) and `collect_with_dependencies` adds those roots' `.hd` files
+  to the project's, so `use dep/lib.{answer}` resolves exactly like a local
+  module. `check` (per-root discovery), `build`, `run` and `test` (appended
+  roots), `bench` (dependency files join its inline compile) and the MCP
+  `heddle_check`/`heddle_build`/`heddle_run`/`heddle_bench` tools (shared
+  `collect_sources_and_manifest`, plus a dependency-aware `heddle_check`
+  path branch) all include them; `fmt` is unchanged and never rewrites
+  dependency files. Unit tests cover the manifest shape/round-trip/errors,
+  driver resolution/collection, CLI `add` plus a check+build against a
+  sibling dependency, and an MCP build/check/bench against one.
 - **M9 first slice: `heddle new <dir>`.** `heddle new <dir>` scaffolds
   `<dir>/heddle.json` (`{}` — the empty manifest `heddle-pkg` already parses) and
   `<dir>/src/main.hd` (the `examples/hello.hd` shape: `Cat` says hello and drifts
@@ -289,8 +318,8 @@ cargo run --release -p heddle-driver --example diagnostics_latency
   Heddle's. An existing non-empty target is refused (`already exists and is not
   empty`) without clobbering it; missing/extra arguments print
   `usage: heddle new <dir>` and unknown `--` options are rejected like the other
-  commands. `heddle add` stays not-implemented: the manifest has no `dependencies`
-  key, so there is nothing honest for it to write yet. Four CLI unit tests cover
+  commands. (`heddle add` and the manifest `dependencies` key landed in the
+  slice above.) Four CLI unit tests cover
   create/non-empty/empty-dir/missing-extra-option (450 tests).
 - **M10 slice 4: `heddle-mcp` gains `heddle_diff` and `heddle_bench`; the M10 gate
   is met.** `heddle_diff` takes two required in-cwd `.sb3` paths (`a`/`b`, both
@@ -1563,9 +1592,9 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## Next slice
 
-`heddle add` + manifest dependencies design (next M9 slice): the manifest today
-accepts only `private_variables`/`private_lists`, so `add` needs a `dependencies`
-shape and resolution semantics decided before it can write anything honest.
+Lockfile or registry design (next M9 slice): path dependencies and
+`heddle add --path` now exist (see What just landed), so the next M9 question
+is the lockfile shape and registry sources before pubgrub resolution.
 Otherwise pick from Known gaps or user direction.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
@@ -1660,10 +1689,12 @@ it if asynchronous tests become supported.
   edit re-parses only changed or new files from the path+text parse cache, but resolution
   and type checks still rerun over every cached root. Diagnostics latency meets the gate on
   the generated 5,020-line workspace (~21 ms release median on Windows 11 this run).
-- No package manager yet. `heddle new <dir>` scaffolds `heddle.json` +
-  `src/main.hd` (first M9 slice), but `heddle add` is still not implemented and
-  the manifest has no `dependencies` key, so resolution (pubgrub), a lockfile and
-  a registry do not exist. MCP is slice 4: `heddle-mcp` answers
+- No registry or lockfile yet. `heddle new <dir>` scaffolds `heddle.json` +
+  `src/main.hd` (first M9 slice) and `heddle add <name> --path <dir>` records
+  path dependencies in the manifest `dependencies` key, which
+  `check`/`build`/`run`/`test`/`bench` and the MCP tools resolve by adding
+  dependency source roots, but pubgrub resolution, a lockfile and a registry
+  do not exist. MCP is slice 4: `heddle-mcp` answers
   `initialize`/`ping`/`tools/list`/`tools/call` over NDJSON stdio with `heddle_check`,
   `heddle_format`, `heddle_build`, `heddle_run` (headless-VM trace JSON; source
   compiled in memory, nothing written, `steps` capped at 1000000), `heddle_diff`

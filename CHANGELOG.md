@@ -49,8 +49,22 @@ and backward-compatible fixes bump the patch version.
   drifts, and carries one passing `test` block — so `heddle check`, `build`, `run`
   and `test` all pass on a freshly scaffolded project. An existing non-empty target
   is refused rather than overwritten, and missing/extra arguments or unknown `--`
-  options are usage errors. `heddle add` and dependency resolution are still
-  pending: the manifest has no `dependencies` key yet.
+  options are usage errors. `heddle add` and dependency resolution land in the
+  next bullet.
+
+- **Path dependencies: manifest `dependencies` and `heddle add` (M9 slice 2).**
+  `heddle.json` may carry
+  `"dependencies": { "<name>": { "path": "<dir>" } }` (only `path` is allowed
+  inside a dependency object); paths resolve relative to the directory
+  containing `heddle.json`, and absolute paths are used as written.
+  `heddle add <name> --path <dir>` records one in `./heddle.json` (stored
+  relative when the directory is under the project, absolute otherwise;
+  re-adding replaces), and `check`, `build`, `run`, `test`, `bench` and the
+  MCP `heddle_check`/`heddle_build`/`heddle_run`/`heddle_bench` tools include
+  dependency `.hd` files in the source set, so `use dep/lib.{answer}` resolves
+  a path dependency. Registry dependencies are still unavailable (`add`
+  without `--path` is an error), and resolution (pubgrub) and a lockfile do
+  not exist yet.
 
 ### Fixed
 

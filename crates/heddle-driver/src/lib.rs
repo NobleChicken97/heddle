@@ -728,6 +728,109 @@ pub fn discover_manifest(root: &Path) -> Result<heddle_pkg::Manifest, String> {
     heddle_pkg::Manifest::discover(&manifest_dir_for(root)).map_err(|error| error.to_string())
 }
 
+/// Normalises `.` and `..` components lexically, without touching the file
+/// system, so a dependency written as `app/../vec` collects files as `vec/...`
+/// (deterministic and portable, unlike a canonicalised absolute path, whose
+/// verbatim `\\?\` form would otherwise leak into diagnostics and source maps).
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    let mut rooted = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => {
+                rooted = true;
+                out.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let last_is_normal =
+                    matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if last_is_normal {
+                    out.pop();
+                } else if !rooted {
+                    out.push("..");
+                }
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// Resolves the source roots of a manifest's path dependencies.
+///
+/// Each dependency path resolves against `manifest_dir` (the directory
+/// containing `heddle.json`); an absolute dependency path is used as written.
+/// Roots come back deduplicated (by canonical identity, keeping the first
+/// lexically normalised spelling encountered in dependency-name order) and
+/// sorted, so collection order is deterministic.
+///
+/// # Errors
+///
+/// Returns `dependency `<name>`: <path> does not exist` when a dependency
+/// directory is missing and `... is not a directory` when it names a file.
+pub fn dependency_source_roots(
+    manifest: &heddle_pkg::Manifest,
+    manifest_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut seen: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for (name, dependency) in manifest.dependencies() {
+        let resolved = normalize_lexically(&manifest_dir.join(&dependency.path));
+        if !resolved.exists() {
+            return Err(format!(
+                "dependency `{name}`: {} does not exist",
+                resolved.display()
+            ));
+        }
+        if !resolved.is_dir() {
+            return Err(format!(
+                "dependency `{name}`: {} is not a directory",
+                resolved.display()
+            ));
+        }
+        // Canonical identity only deduplicates spellings (`../vec` vs
+        // `./../vec` vs a symlink); the returned root keeps the normalised
+        // spelling the user wrote, so emitted paths stay portable.
+        let key = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        seen.entry(key).or_insert(resolved);
+    }
+    let mut roots: Vec<PathBuf> = seen.into_values().collect();
+    roots.sort();
+    roots.dedup();
+    Ok(roots)
+}
+
+/// Collects `.hd` files under `root` plus every path-dependency root of
+/// `manifest`, sorted and deduplicated.
+///
+/// # Errors
+///
+/// Returns the first dependency-resolution error from
+/// [`dependency_source_roots`] or the first I/O error encountered while
+/// walking, as a message string.
+pub fn collect_with_dependencies(
+    root: &Path,
+    manifest: &heddle_pkg::Manifest,
+    manifest_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut files =
+        collect_sources(root).map_err(|error| format!("{}: {error}", root.display()))?;
+    for dep_root in dependency_source_roots(manifest, manifest_dir)? {
+        let dep_files = collect_sources(&dep_root)
+            .map_err(|error| format!("{}: {error}", dep_root.display()))?;
+        files.extend(dep_files);
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Diagnostic, LineIndex};
@@ -934,6 +1037,86 @@ mod tests {
             }
             other => panic!("expected messages, got {other:?}"),
         }
+    }
+
+    fn temp_tree(tag: &str) -> PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("heddle-driver-deps-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("app/src")).expect("app dir");
+        std::fs::create_dir_all(base.join("dep")).expect("dep dir");
+        std::fs::write(
+            base.join("app/src/main.hd"),
+            "module app\nuse dep/lib.{answer}\nfn main_answer() -> f64 {\n    answer()\n}\n",
+        )
+        .expect("write main.hd");
+        std::fs::write(
+            base.join("dep/lib.hd"),
+            "module dep/lib\nfn answer() -> f64 {\n    42.0\n}\n",
+        )
+        .expect("write lib.hd");
+        base
+    }
+
+    #[test]
+    fn dependency_source_roots_resolve_against_the_manifest_dir_and_dedupe() {
+        let base = temp_tree("roots");
+        let app = base.join("app");
+        let mut manifest = heddle_pkg::Manifest::default();
+        manifest.set_dependency("dep", "../dep");
+        manifest.set_dependency("alias", "./../dep");
+        let roots = super::dependency_source_roots(&manifest, &app).expect("dep roots");
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert!(roots[0].ends_with("dep"), "{roots:?}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn dependency_source_roots_report_missing_and_file_paths() {
+        let base = temp_tree("missing");
+        let app = base.join("app");
+        let mut manifest = heddle_pkg::Manifest::default();
+        manifest.set_dependency("gone", "../gone");
+        let error =
+            super::dependency_source_roots(&manifest, &app).expect_err("missing dep must fail");
+        assert!(error.contains("dependency `gone`"), "{error}");
+        assert!(error.contains("does not exist"), "{error}");
+
+        let mut manifest = heddle_pkg::Manifest::default();
+        manifest.set_dependency("file", "../dep/lib.hd");
+        let error =
+            super::dependency_source_roots(&manifest, &app).expect_err("file dep must fail");
+        assert!(error.contains("dependency `file`"), "{error}");
+        assert!(error.contains("is not a directory"), "{error}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn collect_with_dependencies_picks_up_dependency_files() {
+        let base = temp_tree("collect");
+        let app = base.join("app");
+        let mut manifest = heddle_pkg::Manifest::default();
+        manifest.set_dependency("dep", "../dep");
+        let files =
+            super::collect_with_dependencies(&app, &manifest, &app).expect("collect with deps");
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(
+            files.iter().any(|path| path.ends_with("main.hd")),
+            "{files:?}"
+        );
+        assert!(
+            files.iter().any(|path| path.ends_with("lib.hd")),
+            "{files:?}"
+        );
+        // And analysis over that set resolves the imported module.
+        let sources: Vec<super::SourceFile> = files
+            .iter()
+            .map(|path| super::SourceFile::read(path).expect("read"))
+            .collect();
+        let analysis = super::analyze_files(&sources);
+        let diagnostics = super::diagnostics_from_analysis(&sources, &analysis);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]

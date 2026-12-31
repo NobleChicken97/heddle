@@ -15,9 +15,17 @@
 //!   },
 //!   "private_lists": {
 //!     "Cat": ["scratch_queue"]
+//!   },
+//!   "dependencies": {
+//!     "vec": { "path": "../vec" }
 //!   }
 //! }
 //! ```
+//!
+//! A `dependencies` entry names a path dependency: a directory of Heddle source
+//! (resolved relative to the directory containing `heddle.json`) whose `.hd`
+//! files join the project's source set, so `use dep/lib.{answer}` resolves a
+//! dependency module the same way it resolves a local one.
 //!
 //! Target, variable and list names are the names Scratch stores in `project.json`: `Stage`
 //! for the stage, the sprite's name for a sprite, and the declared name (a scalarised
@@ -34,11 +42,20 @@ use serde_json::Value as Json;
 /// The manifest file name a project directory may carry.
 pub const MANIFEST_FILE: &str = "heddle.json";
 
+/// One path dependency of a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dependency {
+    /// Directory of the dependency's source, as written in the manifest.
+    /// Relative paths resolve against the directory containing `heddle.json`.
+    pub path: PathBuf,
+}
+
 /// A parsed project manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Manifest {
     private_variables: BTreeMap<String, BTreeSet<String>>,
     private_lists: BTreeMap<String, BTreeSet<String>>,
+    dependencies: BTreeMap<String, Dependency>,
 }
 
 /// Parses one `{"<target>": ["<name>", ...]}` map from the manifest object.
@@ -74,6 +91,53 @@ fn parse_marks(
     Ok(marks)
 }
 
+/// Parses the `dependencies` object from the manifest object.
+fn parse_dependencies(
+    object: &serde_json::Map<String, Json>,
+) -> Result<BTreeMap<String, Dependency>, ManifestError> {
+    let mut dependencies = BTreeMap::new();
+    let Some(entry) = object.get("dependencies") else {
+        return Ok(dependencies);
+    };
+    let deps = entry.as_object().ok_or_else(|| {
+        ManifestError::Parse(
+            "`dependencies` must be an object mapping dependency names to path objects".to_owned(),
+        )
+    })?;
+    for (name, value) in deps {
+        let dep_object = value.as_object().ok_or_else(|| {
+            ManifestError::Parse(format!(
+                "`dependencies.{name}` must be an object with a `path` key"
+            ))
+        })?;
+        for key in dep_object.keys() {
+            if key != "path" {
+                return Err(ManifestError::Parse(format!(
+                    "unknown dependency key `{key}` in `{name}`"
+                )));
+            }
+        }
+        let path_value = dep_object.get("path").ok_or_else(|| {
+            ManifestError::Parse(format!("`dependencies.{name}` must have a `path`"))
+        })?;
+        let path = path_value.as_str().ok_or_else(|| {
+            ManifestError::Parse(format!("`dependencies.{name}.path` must be a string"))
+        })?;
+        if path.is_empty() {
+            return Err(ManifestError::Parse(format!(
+                "`dependencies.{name}.path` must not be empty"
+            )));
+        }
+        dependencies.insert(
+            name.clone(),
+            Dependency {
+                path: PathBuf::from(path),
+            },
+        );
+    }
+    Ok(dependencies)
+}
+
 impl Manifest {
     /// Parses a manifest from JSON text.
     ///
@@ -91,7 +155,7 @@ impl Manifest {
             .as_object()
             .ok_or_else(|| ManifestError::Parse("the manifest must be a JSON object".to_owned()))?;
         for key in object.keys() {
-            if key != "private_variables" && key != "private_lists" {
+            if key != "private_variables" && key != "private_lists" && key != "dependencies" {
                 return Err(ManifestError::Parse(format!(
                     "unknown manifest key `{key}`"
                 )));
@@ -100,9 +164,11 @@ impl Manifest {
 
         let private_variables = parse_marks(object, "private_variables", "variable")?;
         let private_lists = parse_marks(object, "private_lists", "list")?;
+        let dependencies = parse_dependencies(object)?;
         Ok(Self {
             private_variables,
             private_lists,
+            dependencies,
         })
     }
 
@@ -176,10 +242,82 @@ impl Manifest {
             .is_some_and(|names| names.contains(list))
     }
 
-    /// Whether the manifest marks no variable or list private.
+    /// Every path dependency by name, in deterministic (name) order.
+    #[must_use]
+    pub fn dependencies(&self) -> &BTreeMap<String, Dependency> {
+        &self.dependencies
+    }
+
+    /// Records (or replaces) a path dependency.
+    pub fn set_dependency(&mut self, name: impl Into<String>, path: impl Into<PathBuf>) {
+        self.dependencies
+            .insert(name.into(), Dependency { path: path.into() });
+    }
+
+    /// Whether the manifest marks nothing private and declares no dependency.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.private_variables.is_empty() && self.private_lists.is_empty()
+        self.private_variables.is_empty()
+            && self.private_lists.is_empty()
+            && self.dependencies.is_empty()
+    }
+
+    /// Serialises the manifest as pretty 2-space JSON with sorted keys and a
+    /// trailing newline, so `heddle add` can rewrite `heddle.json`
+    /// deterministically. Empty sections are omitted, so the empty manifest
+    /// serialises as `"{}\n"`.
+    ///
+    /// `Manifest::parse(&manifest.to_json()) == manifest` for every manifest
+    /// whose marks and dependency paths are non-empty (the only shape
+    /// [`Self::parse`] produces).
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        fn marks_value(
+            marks: &BTreeMap<String, BTreeSet<String>>,
+        ) -> serde_json::Map<String, Json> {
+            let mut object = serde_json::Map::new();
+            for (target, names) in marks {
+                if names.is_empty() {
+                    continue;
+                }
+                let list: Vec<Json> = names
+                    .iter()
+                    .map(|name| Json::String(name.clone()))
+                    .collect();
+                object.insert(target.clone(), Json::Array(list));
+            }
+            object
+        }
+
+        let mut root = serde_json::Map::new();
+        if !self.dependencies.is_empty() {
+            let mut deps = serde_json::Map::new();
+            for (name, dependency) in &self.dependencies {
+                let mut dep_object = serde_json::Map::new();
+                dep_object.insert(
+                    "path".to_owned(),
+                    Json::String(dependency.path.to_string_lossy().into_owned()),
+                );
+                deps.insert(name.clone(), Json::Object(dep_object));
+            }
+            root.insert("dependencies".to_owned(), Json::Object(deps));
+        }
+        let private_lists = marks_value(&self.private_lists);
+        if !private_lists.is_empty() {
+            root.insert("private_lists".to_owned(), Json::Object(private_lists));
+        }
+        let private_variables = marks_value(&self.private_variables);
+        if !private_variables.is_empty() {
+            root.insert(
+                "private_variables".to_owned(),
+                Json::Object(private_variables),
+            );
+        }
+        // `serde_json::to_string_pretty` cannot fail for a `Value`; fall back
+        // to the empty object rather than panic (AGENTS.md invariant 6).
+        let pretty =
+            serde_json::to_string_pretty(&Json::Object(root)).unwrap_or_else(|_| "{}".to_owned());
+        format!("{pretty}\n")
     }
 }
 
@@ -282,6 +420,77 @@ mod tests {
                 "`{text}` must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn a_manifest_parses_path_dependencies() {
+        let manifest = Manifest::parse(
+            r#"{"dependencies":{"vec":{"path":"../vec"},"lib":{"path":"libs/lib"}}}"#,
+        )
+        .expect("valid manifest");
+        assert_eq!(manifest.dependencies().len(), 2);
+        assert_eq!(
+            manifest.dependencies()["vec"].path,
+            std::path::PathBuf::from("../vec")
+        );
+        assert_eq!(
+            manifest.dependencies()["lib"].path,
+            std::path::PathBuf::from("libs/lib")
+        );
+        assert!(!manifest.is_empty());
+    }
+
+    #[test]
+    fn malformed_dependencies_are_rejected() {
+        for text in [
+            r#"{"dependencies":[]}"#,
+            r#"{"dependencies":{"vec":"../vec"}}"#,
+            r#"{"dependencies":{"vec":{"path":"../vec","extra":true}}}"#,
+            r#"{"dependencies":{"vec":{"path":1}}}"#,
+            r#"{"dependencies":{"vec":{"path":""}}}"#,
+            r#"{"dependencies":{"vec":{}}}"#,
+            r#"{"dependencies":{"vec":{"other":"../vec"}}}"#,
+        ] {
+            assert!(
+                matches!(Manifest::parse(text), Err(ManifestError::Parse(_))),
+                "`{text}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manifest_round_trips_through_to_json() {
+        let manifest = Manifest::parse(
+            r#"{"private_variables":{"Cat":["scratch"],"Stage":["counter"]},"private_lists":{"Cat":["queue"]},"dependencies":{"vec":{"path":"../vec"}}}"#,
+        )
+        .expect("valid manifest");
+        let reparsed = Manifest::parse(&manifest.to_json()).expect("to_json output parses");
+        assert_eq!(reparsed, manifest);
+    }
+
+    #[test]
+    fn the_empty_manifest_serialises_as_an_empty_object() {
+        assert_eq!(Manifest::default().to_json(), "{}\n");
+        let with_dep = Manifest::parse(r#"{"dependencies":{"vec":{"path":"../vec"}}}"#)
+            .expect("valid manifest");
+        assert_eq!(
+            with_dep.to_json(),
+            "{\n  \"dependencies\": {\n    \"vec\": {\n      \"path\": \"../vec\"\n    }\n  }\n}\n"
+        );
+    }
+
+    #[test]
+    fn set_dependency_replaces_and_appears_in_to_json() {
+        let mut manifest = Manifest::default();
+        manifest.set_dependency("vec", "../vec");
+        manifest.set_dependency("vec", "libs/vec");
+        assert_eq!(manifest.dependencies().len(), 1);
+        assert_eq!(
+            manifest.dependencies()["vec"].path,
+            std::path::PathBuf::from("libs/vec")
+        );
+        let reparsed = Manifest::parse(&manifest.to_json()).expect("to_json output parses");
+        assert_eq!(reparsed, manifest);
     }
 
     #[test]

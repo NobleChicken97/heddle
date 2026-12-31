@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use heddle_driver::{
     BuildError, BuildOptions, BuiltProject, SourceFile, analyze_files, bench_sources,
-    build_sources, check_workspace_files_with, collect_sources, diagnostics_from_analysis,
-    discover_manifest, formatted, passes_from_manifest,
+    build_sources, check_workspace_files_with, collect_with_dependencies, dependency_source_roots,
+    diagnostics_from_analysis, discover_manifest, formatted, manifest_dir_for,
+    passes_from_manifest,
 };
 use serde_json::{Value, json};
 
@@ -376,6 +377,57 @@ fn heddle_check(args: Option<&Value>) -> Value {
     if let Err(message) = path_inside_current_dir(path) {
         return tool_error(&message);
     }
+    // Path dependencies join the checked set. With none declared, the
+    // workspace check below is unchanged; with some, the same sources are
+    // gathered with `collect_with_dependencies` and analysed here so the
+    // imported dependency modules resolve.
+    let root_path = PathBuf::from(path);
+    let manifest = match discover_manifest(&root_path) {
+        Ok(manifest) => manifest,
+        Err(message) => return tool_error(&message),
+    };
+    let manifest_dir = manifest_dir_for(&root_path);
+    let dep_roots = match dependency_source_roots(&manifest, &manifest_dir) {
+        Ok(roots) => roots,
+        Err(message) => return tool_error(&format!("could not check {path}: {message}")),
+    };
+    if !dep_roots.is_empty() {
+        let files = match collect_with_dependencies(&root_path, &manifest, &manifest_dir) {
+            Ok(files) => files,
+            Err(message) => return tool_error(&format!("could not check {path}: {message}")),
+        };
+        let mut sources = Vec::with_capacity(files.len());
+        for file_path in &files {
+            match SourceFile::read(file_path) {
+                Ok(file) => sources.push(file),
+                Err(error) => {
+                    return tool_error(&format!(
+                        "could not check {path}: {}: {error}",
+                        file_path.display()
+                    ));
+                }
+            }
+        }
+        let analysis = analyze_files(&sources);
+        let mut by_path: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        for diagnostic in diagnostics_from_analysis(&sources, &analysis) {
+            let text = sources
+                .iter()
+                .find(|file| file.path == diagnostic.path)
+                .map_or("", |file| file.text.as_str());
+            by_path
+                .entry(diagnostic.path.clone())
+                .or_default()
+                .push(diagnostic.render(text));
+        }
+        let mut rendered = Vec::new();
+        for source in &sources {
+            if let Some(lines) = by_path.get(&source.path) {
+                rendered.extend(lines.iter().cloned());
+            }
+        }
+        return tool_ok(join_diagnostics(rendered));
+    }
     match check_workspace_files_with(PathBuf::from(path), &BTreeMap::new()) {
         Ok(files) => {
             let mut rendered = Vec::new();
@@ -486,16 +538,28 @@ fn resolve_out_inside_cwd(raw: &str) -> Result<PathBuf, String> {
     Ok(canonical_parent.join(file_name))
 }
 
-/// Collects and reads the sources under `root` and loads its manifest (the
-/// explicit `manifest` when given, already resolved inside the working
-/// directory by the caller, otherwise the discovered one). I/O and manifest
-/// failures come back as the message text the tools return as their error
-/// payload.
+/// Collects and reads the sources under `root` (plus its manifest's path
+/// dependencies) and loads its manifest (the explicit `manifest` when given,
+/// already resolved inside the working directory by the caller, otherwise the
+/// discovered one). I/O and manifest failures come back as the message text
+/// the tools return as their error payload.
 fn collect_sources_and_manifest(
     root: &Path,
     manifest: Option<&Path>,
 ) -> Result<(Vec<SourceFile>, heddle_pkg::Manifest), String> {
-    let files = collect_sources(root).map_err(|error| format!("{}: {error}", root.display()))?;
+    let manifest_obj = match manifest {
+        Some(path) => heddle_pkg::Manifest::load(path).map_err(|error| error.to_string())?,
+        None => discover_manifest(root)?,
+    };
+    let manifest_dir = match manifest {
+        Some(path) => path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+        None => manifest_dir_for(root),
+    };
+    let files = collect_with_dependencies(root, &manifest_obj, &manifest_dir)?;
     if files.is_empty() {
         return Err("no .hd files found".to_owned());
     }
@@ -506,11 +570,7 @@ fn collect_sources_and_manifest(
         sources.push(file);
     }
 
-    let manifest = match manifest {
-        Some(path) => heddle_pkg::Manifest::load(path).map_err(|error| error.to_string())?,
-        None => discover_manifest(root)?,
-    };
-    Ok((sources, manifest))
+    Ok((sources, manifest_obj))
 }
 
 /// Renders a driver build failure as the text the tools return as their error
@@ -1552,6 +1612,45 @@ mod tests {
             tool_text(&responses[0])
         );
         cleanup(&dir);
+    }
+
+    #[test]
+    fn build_check_and_bench_resolve_a_path_dependency() {
+        let (dep_relative, dep_dir) = temp_project(
+            "dep-lib",
+            "module dep/lib\nfn answer() -> f64 {\n    42.0\n}\n",
+        );
+        let app_source = "module app\nuse dep/lib.{answer}\nsprite Cat {\n    costume \"costume1\"\n\n    var total: f64 = 0.0\n\n    when flag {\n        total = answer()\n    }\n}\n";
+        let (app_relative, app_dir) = temp_project("dep-app", app_source);
+        let dep_basename = dep_relative.rsplit('/').next().expect("dep basename");
+        std::fs::write(
+            app_dir.join("heddle.json"),
+            format!("{{\"dependencies\":{{\"dep\":{{\"path\":\"../{dep_basename}\"}}}}}}"),
+        )
+        .expect("write app heddle.json");
+
+        let (_, responses) =
+            run_messages(&[call(1, "heddle_check", json!({"path": app_relative}))]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        assert_eq!(tool_text(&responses[0]), "no errors");
+
+        let out_relative = format!("{app_relative}/out.sb3");
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_build",
+            json!({"path": app_relative, "out": out_relative}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        assert!(app_dir.join("out.sb3").exists(), "built .sb3 exists");
+
+        let (_, responses) =
+            run_messages(&[call(1, "heddle_bench", json!({"path": app_relative}))]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        let report: Value = serde_json::from_str(tool_text(&responses[0])).expect("bench JSON");
+        assert!(report["blocks"].as_u64().expect("blocks") > 0, "{report}");
+
+        cleanup(&app_dir);
+        cleanup(&dep_dir);
     }
 
     #[test]

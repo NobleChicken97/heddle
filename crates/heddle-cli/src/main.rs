@@ -15,9 +15,6 @@ mod calibrate;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Exit code for a command that is recognised but not implemented yet.
-const NOT_IMPLEMENTED: u8 = 2;
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -39,10 +36,7 @@ fn main() -> ExitCode {
         Some("run") => cmd_run(&args[1..]),
         Some("test") => cmd_test(&args[1..]),
         Some("new") => cmd_new(&args[1..]),
-        Some("add") => {
-            eprintln!("heddle: `add` is not implemented yet (see docs/PLAN.md)");
-            ExitCode::from(NOT_IMPLEMENTED)
-        }
+        Some("add") => cmd_add(&args[1..]),
         Some(other) => {
             eprintln!("heddle: unknown command `{other}`");
             eprintln!("run `heddle help` for a list of commands");
@@ -58,6 +52,7 @@ fn print_help() {
     println!();
     println!("commands:");
     println!("  new         scaffold a project (heddle.json, src/main.hd)");
+    println!("  add         add a dependency (--path <dir>)");
     println!("  check       parse and type-check files, reporting diagnostics");
     println!("    --effects list each function's inferred effects");
     println!("  fmt         rewrite files in canonical format");
@@ -86,9 +81,6 @@ fn print_help() {
     println!("  decompile   turn an .sb3 back into Heddle source");
     println!("    --out     write to a file instead of stdout");
     println!("  diff        compare two .sb3 projects structurally");
-    println!();
-    println!("planned:");
-    println!("  add         add a dependency");
 }
 
 /// The `src/main.hd` a new project starts with: the shape of `examples/hello.hd`
@@ -187,6 +179,173 @@ fn cmd_new(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Command `add`: record a path dependency in `./heddle.json`.
+///
+/// The registry does not exist yet, so `--path <dir>` is required; the stored
+/// path is relative to the manifest directory when the dependency lives under
+/// it, and the absolute (verbatim-prefix-stripped) path otherwise. Adding a
+/// name that is already present replaces its path.
+fn cmd_add(args: &[String]) -> ExitCode {
+    cmd_add_in(args, Path::new("."))
+}
+
+fn cmd_add_in(args: &[String], manifest_dir: &Path) -> ExitCode {
+    let mut name: Option<String> = None;
+    let mut path_arg: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--path" => match args.get(index + 1) {
+                Some(value) => {
+                    path_arg = Some(PathBuf::from(value));
+                    index += 1;
+                }
+                None => {
+                    eprintln!("heddle: --path expects a path");
+                    return ExitCode::FAILURE;
+                }
+            },
+            other if other.starts_with("--") => {
+                eprintln!("heddle: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+            other => {
+                if name.is_some() {
+                    eprintln!("usage: heddle add <name> [--path <dir>]");
+                    return ExitCode::FAILURE;
+                }
+                name = Some(other.to_owned());
+            }
+        }
+        index += 1;
+    }
+    let Some(name) = name else {
+        eprintln!("usage: heddle add <name> [--path <dir>]");
+        return ExitCode::FAILURE;
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        eprintln!("heddle: invalid dependency name `{name}`");
+        return ExitCode::FAILURE;
+    }
+
+    let manifest_path = manifest_dir.join(heddle_pkg::MANIFEST_FILE);
+    if !manifest_path.exists() {
+        eprintln!("heddle: no heddle.json in the current directory");
+        return ExitCode::FAILURE;
+    }
+    let Some(dep_dir) = path_arg else {
+        eprintln!("heddle: registry dependencies are not available yet; pass --path <dir>");
+        return ExitCode::FAILURE;
+    };
+    if !dep_dir.exists() {
+        eprintln!("heddle: --path {} does not exist", dep_dir.display());
+        return ExitCode::FAILURE;
+    }
+    if !dep_dir.is_dir() {
+        eprintln!("heddle: --path {} is not a directory", dep_dir.display());
+        return ExitCode::FAILURE;
+    }
+
+    let mut manifest = match heddle_pkg::Manifest::load(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            eprintln!("heddle: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let stored = stored_dependency_path(manifest_dir, &dep_dir);
+    manifest.set_dependency(name.clone(), stored.clone());
+    if let Err(error) = fs::write(&manifest_path, manifest.to_json()) {
+        eprintln!("heddle: {}: {error}", manifest_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!("added dependency `{name}` -> {}", stored.display());
+    ExitCode::SUCCESS
+}
+
+/// The path written into `heddle.json` for a dependency at `dep_dir`.
+///
+/// Relative to `manifest_dir` when the dependency canonicalises underneath
+/// it, otherwise the absolute canonical path with any Windows verbatim
+/// (`\\?\`) prefix stripped so the manifest stays a usable plain path.
+fn stored_dependency_path(manifest_dir: &Path, dep_dir: &Path) -> PathBuf {
+    let canonical_dir = fs::canonicalize(manifest_dir).ok();
+    let canonical_dep = fs::canonicalize(dep_dir).ok();
+    match (canonical_dir, canonical_dep) {
+        (Some(dir), Some(dep)) => match dep.strip_prefix(&dir) {
+            Ok(relative) => {
+                if relative.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    relative.to_path_buf()
+                }
+            }
+            Err(_) => strip_verbatim_prefix(&dep),
+        },
+        _ => dep_dir.to_path_buf(),
+    }
+}
+
+/// Drops a Windows verbatim path prefix (`\\?\` or `\\?\UNC\`) if present.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        PathBuf::from(format!("\\\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// The directory an explicit `--manifest` path lives in, or [`manifest_root`]
+/// when no manifest was named.
+fn manifest_dir_for(explicit: Option<&Path>, roots: &[String]) -> PathBuf {
+    match explicit {
+        Some(path) => path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+        None => manifest_root(roots),
+    }
+}
+
+/// A manifest's dependency source roots as root strings, or `ExitCode::FAILURE`
+/// after printing the resolution error the way `load_manifest` prints its own.
+fn dependency_roots_for(
+    manifest: &heddle_pkg::Manifest,
+    manifest_dir: &Path,
+) -> Result<Vec<String>, ExitCode> {
+    heddle_driver::dependency_source_roots(manifest, manifest_dir)
+        .map(|roots| {
+            roots
+                .iter()
+                .map(|root| root.display().to_string())
+                .collect()
+        })
+        .map_err(|message| {
+            eprintln!("heddle: {message}");
+            ExitCode::FAILURE
+        })
+}
+
+/// `roots` plus the manifest's dependency roots, in that order.
+fn roots_with_dependencies(
+    roots: &[String],
+    manifest: &heddle_pkg::Manifest,
+    explicit_manifest: Option<&Path>,
+) -> Result<Vec<String>, ExitCode> {
+    let manifest_dir = manifest_dir_for(explicit_manifest, roots);
+    let mut extended = roots.to_vec();
+    extended.extend(dependency_roots_for(manifest, &manifest_dir)?);
+    Ok(extended)
+}
+
 fn cmd_build(args: &[String]) -> ExitCode {
     let mut out = PathBuf::from("dist/heddle.sb3");
     let mut optimize = true;
@@ -226,6 +385,10 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
     let manifest = match load_manifest(manifest_path.as_deref(), &roots) {
         Ok(manifest) => manifest,
+        Err(code) => return code,
+    };
+    let roots = match roots_with_dependencies(&roots, &manifest, manifest_path.as_deref()) {
+        Ok(roots) => roots,
         Err(code) => return code,
     };
     let passes = passes_from_manifest(&manifest, hoist);
@@ -550,8 +713,9 @@ fn project_bytes(path: &Path) -> Result<Vec<u8>, ExitCode> {
         return Err(ExitCode::FAILURE);
     };
 
-    let roots = [root.display().to_string()];
+    let roots = vec![root.display().to_string()];
     let manifest = load_manifest(None, &roots)?;
+    let roots = roots_with_dependencies(&roots, &manifest, None)?;
     let passes = passes_from_manifest(&manifest, false);
     let built = build_project(&roots, true, false, None, passes)?;
     built.sb3.to_bytes().map_err(|error| {
@@ -788,6 +952,10 @@ fn cmd_test(args: &[String]) -> ExitCode {
         Ok(manifest) => manifest,
         Err(code) => return code,
     };
+    let roots = match roots_with_dependencies(&roots, &manifest, None) {
+        Ok(roots) => roots,
+        Err(code) => return code,
+    };
     let passes = passes_from_manifest(&manifest, false);
     let built = match build_project(&roots, true, true, filter.as_deref(), passes) {
         Ok(built) => built,
@@ -950,7 +1118,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let mut rows: Vec<BenchRow> = Vec::new();
 
     for root in &roots {
-        let files = match collect_sources(root) {
+        let mut files = match collect_sources(root) {
             Ok(files) => files,
             Err(error) => {
                 eprintln!("heddle: {root}: {error}");
@@ -961,6 +1129,30 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             eprintln!("heddle: {root}: no .hd files");
             continue;
         }
+
+        let manifest = match load_manifest(manifest_path.as_deref(), std::slice::from_ref(root)) {
+            Ok(manifest) => manifest,
+            Err(code) => return code,
+        };
+        let manifest_dir = manifest_dir_for(manifest_path.as_deref(), std::slice::from_ref(root));
+        let dep_roots = match heddle_driver::dependency_source_roots(&manifest, &manifest_dir) {
+            Ok(roots) => roots,
+            Err(message) => {
+                eprintln!("heddle: {message}");
+                return ExitCode::FAILURE;
+            }
+        };
+        for dep_root in &dep_roots {
+            match collect_sources(dep_root) {
+                Ok(mut dep_files) => files.append(&mut dep_files),
+                Err(error) => {
+                    eprintln!("heddle: {}: {error}", dep_root.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        files.sort();
+        files.dedup();
 
         let mut sources = Vec::with_capacity(files.len());
         for path in &files {
@@ -1020,10 +1212,6 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        let manifest = match load_manifest(manifest_path.as_deref(), std::slice::from_ref(root)) {
-            Ok(manifest) => manifest,
-            Err(code) => return code,
-        };
         let passes = passes_from_manifest(&manifest, true);
         let unknown = unknown_manifest_marks(&optimised.project, &passes);
         if !unknown.is_empty() {
@@ -1450,7 +1638,31 @@ fn cmd_check(args: &[String]) -> ExitCode {
         }
     }
 
-    let files = match collect(&roots) {
+    // Path dependencies join the checked set: discover each root's manifest
+    // (an absent one is empty; a malformed one is an error, as in `build`)
+    // and append its dependency roots before collecting.
+    let effective_roots: Vec<String> = if roots.is_empty() {
+        vec![".".to_owned()]
+    } else {
+        roots.clone()
+    };
+    let mut extended_roots = effective_roots.clone();
+    for root in &effective_roots {
+        let manifest_dir = heddle_driver::manifest_dir_for(Path::new(root));
+        let manifest = match heddle_pkg::Manifest::discover(&manifest_dir) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                eprintln!("heddle: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match dependency_roots_for(&manifest, &manifest_dir) {
+            Ok(dep_roots) => extended_roots.extend(dep_roots),
+            Err(code) => return code,
+        }
+    }
+
+    let files = match collect(&extended_roots) {
         Ok(files) => files,
         Err(message) => {
             eprintln!("heddle: {message}");
@@ -1576,9 +1788,9 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        BenchRow, TestSpec, bench_json, cmd_build, cmd_check, cmd_decompile, cmd_fmt, cmd_new,
-        interpret_tests, json_string, optimize_ir, passes_from_manifest, run_steps, select_tests,
-        unknown_manifest_marks,
+        BenchRow, TestSpec, bench_json, cmd_add_in, cmd_build, cmd_check, cmd_decompile, cmd_fmt,
+        cmd_new, interpret_tests, json_string, optimize_ir, passes_from_manifest, run_steps,
+        select_tests, unknown_manifest_marks,
     };
     use heddle_codegen::{Options, compile_with};
     use heddle_hir::{Source as HirSource, analyze};
@@ -2062,5 +2274,137 @@ mod tests {
         two.push("second".to_owned());
         assert_eq!(cmd_new(&two), std::process::ExitCode::FAILURE);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn add_writes_a_relative_path_dependency_and_replaces_it() {
+        let dir = temp_project("add-writes");
+        let dep = dir.join("libs").join("vec");
+        let other = dir.join("libs").join("other");
+        fs::create_dir_all(&dep).expect("dep dir");
+        fs::create_dir_all(&other).expect("other dir");
+        fs::write(dir.join("heddle.json"), "{}\n").expect("manifest");
+
+        let args = vec![
+            "vec".to_owned(),
+            "--path".to_owned(),
+            dep.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(cmd_add_in(&args, &dir), std::process::ExitCode::SUCCESS);
+        let manifest =
+            heddle_pkg::Manifest::load(&dir.join("heddle.json")).expect("manifest parses");
+        assert_eq!(
+            manifest.dependencies()["vec"].path,
+            PathBuf::from("libs").join("vec"),
+            "a dependency under the project stores a relative path"
+        );
+
+        let args = vec![
+            "vec".to_owned(),
+            "--path".to_owned(),
+            other.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(cmd_add_in(&args, &dir), std::process::ExitCode::SUCCESS);
+        let manifest =
+            heddle_pkg::Manifest::load(&dir.join("heddle.json")).expect("manifest parses");
+        assert_eq!(manifest.dependencies().len(), 1);
+        assert_eq!(
+            manifest.dependencies()["vec"].path,
+            PathBuf::from("libs").join("other")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_rejects_missing_manifest_bad_names_and_bad_paths() {
+        let dir = temp_project("add-rejects");
+        fs::create_dir_all(&dir).expect("project dir");
+        let dep = dir.join("dep");
+        fs::create_dir_all(&dep).expect("dep dir");
+
+        // No heddle.json in the manifest directory.
+        let args = argument_vec(&["vec", "--path", &dep.to_string_lossy()]);
+        assert_eq!(cmd_add_in(&args, &dir), std::process::ExitCode::FAILURE);
+
+        fs::write(dir.join("heddle.json"), "{}\n").expect("manifest");
+        // Registry form is not available yet.
+        assert_eq!(
+            cmd_add_in(&argument_vec(&["vec"]), &dir),
+            std::process::ExitCode::FAILURE
+        );
+        // --path without a value, and an unknown option.
+        assert_eq!(
+            cmd_add_in(&argument_vec(&["vec", "--path"]), &dir),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(
+            cmd_add_in(&argument_vec(&["vec", "--bogus", "x"]), &dir),
+            std::process::ExitCode::FAILURE
+        );
+        // Invalid names.
+        for bad in ["", "bad.name", "bad/name", "bad name"] {
+            let args = vec![
+                bad.to_owned(),
+                "--path".to_owned(),
+                dep.to_string_lossy().into_owned(),
+            ];
+            assert_eq!(
+                cmd_add_in(&args, &dir),
+                std::process::ExitCode::FAILURE,
+                "name `{bad}`"
+            );
+        }
+        // Nonexistent path, and a path that is a file.
+        let missing = dir.join("missing");
+        let args = argument_vec(&["vec", "--path", &missing.to_string_lossy()]);
+        assert_eq!(cmd_add_in(&args, &dir), std::process::ExitCode::FAILURE);
+        let file = dir.join("heddle.json");
+        let args = argument_vec(&["vec", "--path", &file.to_string_lossy()]);
+        assert_eq!(cmd_add_in(&args, &dir), std::process::ExitCode::FAILURE);
+
+        // Nothing was recorded by the rejected calls.
+        let manifest =
+            heddle_pkg::Manifest::load(&dir.join("heddle.json")).expect("manifest parses");
+        assert!(manifest.dependencies().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_and_build_resolve_a_path_dependency() {
+        let base = temp_project("dep-project");
+        let app = base.join("app");
+        let dep = base.join("dep");
+        fs::create_dir_all(app.join("src")).expect("app src");
+        fs::create_dir_all(&dep).expect("dep dir");
+        fs::write(
+            app.join("heddle.json"),
+            "{\"dependencies\":{\"dep\":{\"path\":\"../dep\"}}}\n",
+        )
+        .expect("app manifest");
+        fs::write(
+            app.join("src").join("main.hd"),
+            "module app\n\nuse dep/lib.{answer}\n\nsprite Cat {\n    costume \"costume1\"\n\n    var total: f64 = 0.0\n\n    when flag {\n        total = answer()\n    }\n\n    test \"answer is 42\" {\n        assert_eq(answer(), 42.0)\n    }\n}\n",
+        )
+        .expect("app source");
+        fs::write(
+            dep.join("lib.hd"),
+            "module dep/lib\n\nfn answer() -> f64 {\n    42.0\n}\n",
+        )
+        .expect("dep source");
+
+        assert_eq!(cmd_check(&dir_arg(&app)), std::process::ExitCode::SUCCESS);
+
+        let out = base.join("out.sb3");
+        let build_args = vec![
+            app.to_string_lossy().into_owned(),
+            "--out".to_owned(),
+            out.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(cmd_build(&build_args), std::process::ExitCode::SUCCESS);
+        assert!(out.exists(), "built .sb3 exists");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
