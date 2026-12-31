@@ -80,6 +80,19 @@ and backward-compatible fixes bump the patch version.
   require it yet and read path dependencies live, and registry sources and
   pubgrub resolution are still absent.
 
+- **Locked builds (M9 slice 4).** The lockfile is now enforceable on
+  demand: `heddle build --locked` and the MCP `heddle_build` tool's
+  `locked: true` resolve a fresh lockfile and refuse to build — before
+  compiling or writing any output — when `heddle.lock` next to the manifest
+  is missing (`heddle.lock is missing; run \`heddle lock\``) or stale
+  (`heddle.lock is out of date`, naming the added/removed/changed packages
+  exactly as `heddle lock --check` does). All three share the one
+  comparison in `heddle_pkg::lock::differences`, so `lock --check` output
+  is unchanged. Ordinary builds stay unlocked and read path dependencies
+  live; `heddle run`/`test` and the MCP `heddle_run`/`heddle_bench`/
+  `heddle_diff` tools take no locked mode. A fresh lockfile builds exactly
+  as before.
+
 ### Fixed
 
 - **Untrusted input no longer crashes the tools.** Deeply nested `.hd` expressions

@@ -1,9 +1,10 @@
 # Session handoff
 
 > **Wrap-up 2027-01-01 — read this first.**
-> - **Safe state:** code state `5eae20b` (`fix(security): confine MCP manifest
->   dependencies and bound walks`), working tree clean, CI run 53022826282
->   green. Includes `54a666d` (heddle.lock + `heddle lock`). 483 tests.
+> - **Safe state:** code state `5eae20b` plus this slice (`--locked` build
+>   enforcement) uncommitted in the working tree, pending push verification.
+>   Latest verified push: `5eae20b` CI run 53022826282 green; includes
+>   `54a666d` (heddle.lock + `heddle lock`). 487 tests.
 >   Quick check: `cargo test --workspace`; the full gate is `AGENTS.md` §4.
 > - **Shipped in this slice:** release `v0.1.0` — release policy in `AGENTS.md` §6,
 >   `CHANGELOG.md`, release version/prerelease gate wired into CI and the release
@@ -38,8 +39,12 @@
 >   path dependency records its manifest path (forward slashes), its sorted
 >   relative `.hd` files, and a 16-hex-digit FNV-1a 64 source digest, and
 >   `--check` fails naming added/removed/changed packages when the lockfile
->   is missing or stale; builds do not require it yet, and registry sources
->   and pubgrub resolution remain gaps.
+>   is missing or stale; ordinary builds still do not require it, but slice 4
+>   makes it enforceable: `heddle build --locked` and MCP `heddle_build` with
+>   `locked: true` refuse a missing or stale lockfile before compiling or
+>   writing output, sharing `heddle_pkg::lock::differences` with
+>   `lock --check` (whose output is unchanged); registry sources and pubgrub
+>   resolution remain gaps.
 > - **Automation:** none. The `heddle-continuous` automation was deleted on 2026-12-17
 >   and does not run. Development resumes only on user request; do not recreate an
 >   automation without asking first.
@@ -289,6 +294,27 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 
 ## What just landed
 
+- **M9 slice 4: locked builds (`heddle build --locked`, MCP `locked: true`).**
+  `heddle_pkg::lock::differences(current, fresh)` is the one comparison
+  (`  added: name` / `  removed: name` / `  changed: name`, name order within
+  each group) now shared by `heddle lock --check` (output byte-identical: it
+  still byte-compares first and keeps its `  existing heddle.lock: ...` line
+  for an unparseable file), `heddle build --locked`, and the MCP
+  `heddle_build` tool's new `locked` argument (default false, parsed with
+  `bool_argument`). The CLI gate runs after manifest load and before
+  compilation/output: missing -> `heddle: heddle.lock is missing; run
+  \`heddle lock\``, resolve/parse errors -> `heddle: {error}`, stale ->
+  `heddle: heddle.lock is out of date` plus the difference lines, all exit 1
+  with nothing written. MCP mirrors it without the `heddle:` prefix
+  (`heddle.lock is missing (run \`heddle lock\`)` / `heddle.lock is out of
+  date` + lines) and confines dependency roots inside the working directory
+  before resolving, like its source collection. `heddle run`/`test` and MCP
+  `heddle_run`/`heddle_bench`/`heddle_diff` deliberately take no locked mode,
+  and unlocked builds are unaffected. 4 new tests (2 `heddle-pkg` differences,
+  1 CLI build-locked, 1 MCP build-locked; 487 workspace-wide), and a manual
+  `%TEMP%` `new`/`add`/`lock`/`build --locked` round-trip: missing and stale
+  (`changed: dep`) locked builds exit 1 with no output written, a fresh one
+  succeeds, and `lock --check` messages are unchanged.
 - **Security: MCP dependency confinement, walk caps, root/ancestor rejection.**
   A diff-mode security review of `77dee05` found that a manifest dependency
   path could point MCP `heddle_check`/`heddle_build`/`heddle_run`/`heddle_bench`
@@ -1635,9 +1661,10 @@ cargo run --release -p heddle-driver --example diagnostics_latency
 ## Next slice
 
 Registry sources and version constraints (next M9 slice): path dependencies,
-`heddle add --path` and the deterministic `heddle.lock` now exist (see What
-just landed), so the next M9 question is the registry source shape and the
-version-constraint/pubgrub design before resolution can pick versions.
+`heddle add --path`, the deterministic `heddle.lock` and locked builds now
+exist (see What just landed), so the next M9 question is the registry source
+shape and the version-constraint/pubgrub design before resolution can pick
+versions.
 Otherwise pick from Known gaps or user direction.
 
 Known deferral: the name in `heddle_test_current` is exact for a synchronous test (the
@@ -1738,8 +1765,10 @@ it if asynchronous tests become supported.
   `check`/`build`/`run`/`test`/`bench` and the MCP tools resolve by adding
   dependency source roots, and `heddle lock [--check]` (M9 slice 3) records
   them deterministically in `heddle.lock` (format version 1, FNV-1a source
-  digests); builds do not require the lockfile yet, and pubgrub resolution
-  and a registry do not exist. MCP is slice 4: `heddle-mcp` answers
+  digests); builds do not require it by default, but `heddle build --locked`
+  and MCP `heddle_build` with `locked: true` enforce a fresh lockfile
+  (slice 4), and pubgrub resolution and a registry do not exist. MCP is
+  slice 4: `heddle-mcp` answers
   `initialize`/`ping`/`tools/list`/`tools/call` over NDJSON stdio with `heddle_check`,
   `heddle_format`, `heddle_build`, `heddle_run` (headless-VM trace JSON; source
   compiled in memory, nothing written, `steps` capped at 1000000), `heddle_diff`

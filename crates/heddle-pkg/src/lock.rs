@@ -13,9 +13,12 @@
 //! same tree are byte-identical.
 //!
 //! The lockfile is an integrity and reproducibility record only: `heddle
-//! lock --check` proves it still matches the dependency sources, but
-//! `check`/`build` do not require one yet and read path dependencies live.
+//! lock --check` proves it still matches the dependency sources, and
+//! ordinary builds do not require one yet (they read path dependencies
+//! live), but `heddle build --locked` and the MCP `heddle_build` tool with
+//! `locked: true` refuse to build when it is missing or stale.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -324,6 +327,48 @@ pub fn resolve(manifest: &Manifest, manifest_dir: &Path) -> Result<Lockfile, Loc
     Ok(Lockfile { packages })
 }
 
+/// Concise `added:`/`removed:`/`changed:` lines comparing an existing
+/// lockfile (`current`) with a freshly resolved one (`fresh`), in name
+/// order within each group (added first, then removed, then changed).
+/// Identical lockfiles yield no lines. This is the one comparison shared
+/// by `heddle lock --check`, `heddle build --locked` and the MCP
+/// `heddle_build` tool's `locked` mode, so all three name the same
+/// packages the same way.
+#[must_use]
+pub fn differences(current: &Lockfile, fresh: &Lockfile) -> Vec<String> {
+    let current_by_name: BTreeMap<&str, &LockedPackage> = current
+        .packages
+        .iter()
+        .map(|package| (package.name.as_str(), package))
+        .collect();
+    let fresh_by_name: BTreeMap<&str, &LockedPackage> = fresh
+        .packages
+        .iter()
+        .map(|package| (package.name.as_str(), package))
+        .collect();
+
+    let mut lines = Vec::new();
+    for name in fresh_by_name.keys() {
+        if !current_by_name.contains_key(name) {
+            lines.push(format!("  added: {name}"));
+        }
+    }
+    for name in current_by_name.keys() {
+        if !fresh_by_name.contains_key(name) {
+            lines.push(format!("  removed: {name}"));
+        }
+    }
+    for (name, package) in &fresh_by_name {
+        if current_by_name
+            .get(name)
+            .is_some_and(|old| *old != *package)
+        {
+            lines.push(format!("  changed: {name}"));
+        }
+    }
+    lines
+}
+
 /// FNV-1a 64 over `bytes`, continuing `hash`. Local to this crate on
 /// purpose: `heddle-pkg` must not depend on compiler crates, and this is the
 /// same digest `heddle-ir`'s id space uses.
@@ -525,7 +570,7 @@ impl std::error::Error for LockError {}
 
 #[cfg(test)]
 mod tests {
-    use super::{LOCK_FILE, LockError, Lockfile, resolve};
+    use super::{LOCK_FILE, LockError, LockedPackage, Lockfile, differences, resolve};
     use crate::Manifest;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -772,5 +817,64 @@ mod tests {
         );
         assert_eq!(Lockfile::default().to_json(), lock.to_json());
         assert_eq!(LOCK_FILE, "heddle.lock");
+    }
+
+    fn locked_package(name: &str, source: &str) -> LockedPackage {
+        LockedPackage {
+            name: name.to_owned(),
+            path: "../dep".to_owned(),
+            source: source.to_owned(),
+            files: vec!["lib.hd".to_owned()],
+        }
+    }
+
+    #[test]
+    fn differences_is_empty_for_identical_lockfiles() {
+        let lock = Lockfile {
+            packages: vec![locked_package("dep", "aaaa")],
+        };
+        assert!(differences(&lock, &lock.clone()).is_empty());
+        assert!(differences(&Lockfile::default(), &Lockfile::default()).is_empty());
+    }
+
+    #[test]
+    fn differences_names_added_removed_and_changed_in_name_order() {
+        let current = Lockfile {
+            packages: vec![
+                locked_package("changed", "old"),
+                locked_package("removed-b", "x"),
+                locked_package("removed-a", "x"),
+                locked_package("same", "keep"),
+            ],
+        };
+        let fresh = Lockfile {
+            packages: vec![
+                locked_package("added-b", "x"),
+                locked_package("added-a", "x"),
+                locked_package("changed", "new"),
+                locked_package("same", "keep"),
+            ],
+        };
+        assert_eq!(
+            differences(&current, &fresh),
+            [
+                "  added: added-a",
+                "  added: added-b",
+                "  removed: removed-a",
+                "  removed: removed-b",
+                "  changed: changed",
+            ]
+        );
+        // The mirror image swaps added and removed; changed stays changed.
+        assert_eq!(
+            differences(&fresh, &current),
+            [
+                "  added: removed-a",
+                "  added: removed-b",
+                "  removed: added-a",
+                "  removed: added-b",
+                "  changed: changed",
+            ]
+        );
     }
 }

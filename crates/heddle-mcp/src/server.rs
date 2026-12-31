@@ -167,7 +167,7 @@ fn tools_list_result() -> Value {
             },
             {
                 "name": "heddle_build",
-                "description": "Build Heddle source into a Scratch .sb3 (plus a .map.json source map),                     using the same driver pipeline as `heddle build`, and return the build summary.                     `path` (a .hd file or directory) is required and must be inside the current working                     directory; `out` (default dist/heddle.sb3) and an explicit `manifest` must also stay                     inside it. `optimize` defaults to true and `hoist` to false. Build diagnostics come                     back as isError true (the build failed); a successful build returns isError false                     with the `wrote ...` summary.",
+                "description": "Build Heddle source into a Scratch .sb3 (plus a .map.json source map),                     using the same driver pipeline as `heddle build`, and return the build summary.                     `path` (a .hd file or directory) is required and must be inside the current working                     directory; `out` (default dist/heddle.sb3) and an explicit `manifest` must also stay                     inside it. `optimize` defaults to true and `hoist` to false; `locked` defaults to false and,                     when true, the build refuses when heddle.lock next to the manifest is missing or                     does not match a fresh resolution. Build diagnostics come                     back as isError true (the build failed); a successful build returns isError false                     with the `wrote ...` summary.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -190,6 +190,10 @@ fn tools_list_result() -> Value {
                         "hoist": {
                             "type": "boolean",
                             "description": "Hoist loop-invariant expressions out of loops (default false)."
+                        },
+                        "locked": {
+                            "type": "boolean",
+                            "description": "Require heddle.lock next to the manifest to match a fresh resolution (default false)."
                         }
                     },
                     "required": ["path"]
@@ -735,6 +739,53 @@ fn steps_argument(args: Option<&Value>) -> Result<u32, String> {
     }
 }
 
+/// The `locked` gate for `heddle_build`: the manifest for `root` (the
+/// explicit `manifest` when given, already confined by the caller,
+/// otherwise the discovered one) must have a `heddle.lock` next to it that
+/// matches a fresh resolution. Dependency roots are confined to the
+/// working directory before resolution walks them, exactly as
+/// [`collect_sources_and_manifest`] confines them before reading sources.
+/// On failure the returned message is the tool's error text: the shared
+/// [`heddle_pkg::lock::differences`] lines name the stale packages the same
+/// way the CLI's `lock --check` and `build --locked` do.
+fn check_locked_for_build(root: &Path, manifest: Option<&Path>) -> Result<(), String> {
+    let manifest_obj = match manifest {
+        Some(path) => heddle_pkg::Manifest::load(path).map_err(|error| error.to_string())?,
+        None => discover_manifest(root)?,
+    };
+    let manifest_dir = match manifest {
+        Some(path) => path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+        None => manifest_dir_for(root),
+    };
+    let dep_roots = dependency_source_roots(&manifest_obj, &manifest_dir)?;
+    let canonical_cwd = canonical_current_dir()?;
+    for dep_root in &dep_roots {
+        ensure_inside_cwd(dep_root, &canonical_cwd, "dependency root")?;
+    }
+    let fresh = heddle_pkg::lock::resolve(&manifest_obj, &manifest_dir)
+        .map_err(|error| error.to_string())?;
+    let lock_path = manifest_dir.join(heddle_pkg::lock::LOCK_FILE);
+    let existing_text = match std::fs::read_to_string(&lock_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err("heddle.lock is missing (run `heddle lock`)".to_owned());
+        }
+        Err(error) => return Err(format!("{}: {error}", lock_path.display())),
+    };
+    let existing =
+        heddle_pkg::lock::Lockfile::parse(&existing_text).map_err(|error| error.to_string())?;
+    if existing_text != fresh.to_json() {
+        let mut lines = vec!["heddle.lock is out of date".to_owned()];
+        lines.extend(heddle_pkg::lock::differences(&existing, &fresh));
+        return Err(lines.join("\n"));
+    }
+    Ok(())
+}
+
 fn heddle_build(args: Option<&Value>) -> Value {
     let path = match string_argument(args, "path") {
         Ok(path) => path,
@@ -753,6 +804,10 @@ fn heddle_build(args: Option<&Value>) -> Value {
         Err(message) => return tool_error(&message),
     };
     let hoist = match bool_argument(args, "hoist", false) {
+        Ok(value) => value,
+        Err(message) => return tool_error(&message),
+    };
+    let locked = match bool_argument(args, "locked", false) {
         Ok(value) => value,
         Err(message) => return tool_error(&message),
     };
@@ -776,6 +831,13 @@ fn heddle_build(args: Option<&Value>) -> Value {
         },
         None => None,
     };
+    // The lockfile gate runs before compilation, so a failed locked build
+    // never reaches the pipeline or writes output.
+    if locked {
+        if let Err(message) = check_locked_for_build(&source_root, manifest_path.as_deref()) {
+            return tool_error(&message);
+        }
+    }
     let built = match build_from_root(&source_root, manifest_path.as_deref(), optimize, hoist) {
         Ok(built) => built,
         Err(message) => return tool_error(&message),
@@ -1386,6 +1448,107 @@ mod tests {
             "{}",
             tool_text(&responses[0])
         );
+    }
+
+    #[test]
+    fn build_locked_requires_a_fresh_lockfile() {
+        let app_source = "module app\n\nuse dep/lib.{answer}\n\nsprite Cat {\n    costume \"costume1\"\n\n    var total: f64 = 0.0\n\n    when flag {\n        total = answer()\n    }\n}\n";
+        let (relative, dir) = temp_project("locked", app_source);
+        let dep_name = format!("mcp-build-test-locked-dep-{}", std::process::id());
+        let dep_dir = dir.parent().expect("project parent").join(&dep_name);
+        let _ = std::fs::remove_dir_all(&dep_dir);
+        std::fs::create_dir_all(&dep_dir).expect("dep dir");
+        std::fs::write(
+            dep_dir.join("lib.hd"),
+            "module dep/lib\n\nfn answer() -> f64 {\n    42.0\n}\n",
+        )
+        .expect("dep source");
+        std::fs::write(
+            dir.join("heddle.json"),
+            format!("{{\"dependencies\":{{\"dep\":{{\"path\":\"../{dep_name}\"}}}}}}\n"),
+        )
+        .expect("app manifest");
+
+        // No lockfile: locked refuses (and writes nothing); the default
+        // unlocked build is unaffected.
+        let missing_out = format!("{relative}/missing.sb3");
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_build",
+            json!({"path": relative, "out": missing_out, "locked": true}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], true, "{responses:?}");
+        assert!(
+            tool_text(&responses[0]).contains("heddle.lock is missing"),
+            "{}",
+            tool_text(&responses[0])
+        );
+        assert!(
+            !dir.join("missing.sb3").exists(),
+            "no output without a lockfile"
+        );
+
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_build",
+            json!({"path": relative, "out": format!("{relative}/unlocked.sb3")}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        assert!(dir.join("unlocked.sb3").exists());
+
+        // A fresh lockfile lets the locked build through.
+        let manifest = heddle_pkg::Manifest::load(&dir.join("heddle.json")).expect("manifest");
+        let fresh = heddle_pkg::lock::resolve(&manifest, &dir).expect("resolve");
+        std::fs::write(dir.join("heddle.lock"), fresh.to_json()).expect("write lockfile");
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_build",
+            json!({"path": relative, "out": format!("{relative}/locked.sb3"), "locked": true}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        assert!(dir.join("locked.sb3").exists());
+
+        // Editing the dependency makes the lockfile stale: locked refuses
+        // naming the changed package; unlocked still builds.
+        std::fs::write(
+            dep_dir.join("lib.hd"),
+            "module dep/lib\n\nfn answer() -> f64 {\n    43.0\n}\n",
+        )
+        .expect("edit dep source");
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_build",
+            json!({"path": relative, "out": format!("{relative}/stale.sb3"), "locked": true}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], true, "{responses:?}");
+        let text = tool_text(&responses[0]);
+        assert!(text.contains("heddle.lock is out of date"), "{text}");
+        assert!(text.contains("changed: dep"), "{text}");
+        assert!(!dir.join("stale.sb3").exists(), "no output when stale");
+
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_build",
+            json!({"path": relative, "out": format!("{relative}/stale.sb3"), "locked": false}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], false, "{responses:?}");
+        assert!(dir.join("stale.sb3").exists());
+
+        // A non-boolean `locked` is a tool error naming the argument.
+        let (_, responses) = run_messages(&[call(
+            1,
+            "heddle_build",
+            json!({"path": relative, "locked": "yes"}),
+        )]);
+        assert_eq!(responses[0]["result"]["isError"], true, "{responses:?}");
+        assert!(
+            tool_text(&responses[0]).contains("boolean"),
+            "{}",
+            tool_text(&responses[0])
+        );
+
+        cleanup(&dir);
+        cleanup(&dep_dir);
     }
 
     #[test]

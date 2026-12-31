@@ -65,6 +65,7 @@ fn print_help() {
     println!("    --out     output path (default dist/heddle.sb3)");
     println!("    --no-opt  disable constant folding and algebraic identities");
     println!("    --hoist   evaluate loop-invariant expressions once (experimental)");
+    println!("    --locked  require heddle.lock to match a fresh resolution");
     println!("    --manifest  project manifest (default: heddle.json in the source root)");
     println!("  run         execute a built project in the headless Scratch VM");
     println!("    --steps   runtime steps to execute (default 60)");
@@ -275,8 +276,9 @@ fn cmd_add_in(args: &[String], manifest_dir: &Path) -> ExitCode {
 /// `heddle.lock` next to the manifest.
 ///
 /// The lockfile is a deterministic integrity record (name-ordered packages,
-/// sorted file lists, an FNV-1a source digest per package); builds do not
-/// require it yet and read path dependencies live. With `--check` nothing is
+/// sorted file lists, an FNV-1a source digest per package); ordinary builds
+/// do not require it and read path dependencies live, while `build --locked`
+/// refuses a missing or stale one. With `--check` nothing is
 /// written: a missing or byte-different lockfile is a failure naming the
 /// added, removed and changed packages, and an identical one prints
 /// `heddle.lock is up to date`.
@@ -387,47 +389,15 @@ fn cmd_lock_in(args: &[String], manifest_dir: &Path) -> ExitCode {
 
 /// Concise `added:`/`removed:`/`changed:` lines comparing an existing
 /// lockfile's text with a freshly resolved one, in name order within each
-/// group. An unparseable existing lockfile yields one explanatory line;
-/// a formatting-only difference yields no lines (the caller still reports
+/// group, via the shared [`heddle_pkg::lock::differences`] helper. An
+/// unparseable existing lockfile yields one explanatory line; a
+/// formatting-only difference yields no lines (the caller still reports
 /// the lockfile out of date, because the bytes differ).
 fn lock_diff_lines(existing_text: &str, fresh: &heddle_pkg::lock::Lockfile) -> Vec<String> {
-    use std::collections::BTreeMap;
-
-    let existing = match heddle_pkg::lock::Lockfile::parse(existing_text) {
-        Ok(existing) => existing,
-        Err(error) => return vec![format!("  existing heddle.lock: {error}")],
-    };
-    let existing_by_name: BTreeMap<&str, &heddle_pkg::lock::LockedPackage> = existing
-        .packages()
-        .iter()
-        .map(|package| (package.name.as_str(), package))
-        .collect();
-    let fresh_by_name: BTreeMap<&str, &heddle_pkg::lock::LockedPackage> = fresh
-        .packages()
-        .iter()
-        .map(|package| (package.name.as_str(), package))
-        .collect();
-
-    let mut lines = Vec::new();
-    for name in fresh_by_name.keys() {
-        if !existing_by_name.contains_key(name) {
-            lines.push(format!("  added: {name}"));
-        }
+    match heddle_pkg::lock::Lockfile::parse(existing_text) {
+        Ok(existing) => heddle_pkg::lock::differences(&existing, fresh),
+        Err(error) => vec![format!("  existing heddle.lock: {error}")],
     }
-    for name in existing_by_name.keys() {
-        if !fresh_by_name.contains_key(name) {
-            lines.push(format!("  removed: {name}"));
-        }
-    }
-    for (name, package) in &fresh_by_name {
-        if existing_by_name
-            .get(name)
-            .is_some_and(|old| *old != *package)
-        {
-            lines.push(format!("  changed: {name}"));
-        }
-    }
-    lines
 }
 
 /// The path written into `heddle.json` for a dependency at `dep_dir`.
@@ -509,10 +479,53 @@ fn roots_with_dependencies(
     Ok(extended)
 }
 
+/// The `--locked` gate for `build`: resolves a fresh lockfile for
+/// `manifest` and refuses (after printing why) when `heddle.lock` next to
+/// the manifest is missing, unparseable, or differs from that fresh
+/// resolution. The difference lines are the shared
+/// [`heddle_pkg::lock::differences`] ones, so they match `lock --check`.
+fn check_locked(manifest: &heddle_pkg::Manifest, manifest_dir: &Path) -> Result<(), ExitCode> {
+    let fresh = match heddle_pkg::lock::resolve(manifest, manifest_dir) {
+        Ok(fresh) => fresh,
+        Err(error) => {
+            eprintln!("heddle: {error}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    let lock_path = manifest_dir.join(heddle_pkg::lock::LOCK_FILE);
+    let existing_text = match fs::read_to_string(&lock_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("heddle: heddle.lock is missing; run `heddle lock`");
+            return Err(ExitCode::FAILURE);
+        }
+        Err(error) => {
+            eprintln!("heddle: {}: {error}", lock_path.display());
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    let existing = match heddle_pkg::lock::Lockfile::parse(&existing_text) {
+        Ok(existing) => existing,
+        Err(error) => {
+            eprintln!("heddle: {error}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    if existing_text != fresh.to_json() {
+        eprintln!("heddle: heddle.lock is out of date");
+        for line in heddle_pkg::lock::differences(&existing, &fresh) {
+            eprintln!("{line}");
+        }
+        return Err(ExitCode::FAILURE);
+    }
+    Ok(())
+}
+
 fn cmd_build(args: &[String]) -> ExitCode {
     let mut out = PathBuf::from("dist/heddle.sb3");
     let mut optimize = true;
     let mut hoist = false;
+    let mut locked = false;
     let mut manifest_path = None;
     let mut roots = Vec::new();
     let mut index = 0;
@@ -541,6 +554,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
             },
             "--no-opt" => optimize = false,
             "--hoist" => hoist = true,
+            "--locked" => locked = true,
             other => roots.push(other.to_owned()),
         }
         index += 1;
@@ -550,6 +564,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
         Ok(manifest) => manifest,
         Err(code) => return code,
     };
+    // The lockfile gate runs before any compilation or output, so a failed
+    // `--locked` build never writes a partial project.
+    if locked {
+        let manifest_dir = manifest_dir_for(manifest_path.as_deref(), &roots);
+        if let Err(code) = check_locked(&manifest, &manifest_dir) {
+            return code;
+        }
+    }
     let roots = match roots_with_dependencies(&roots, &manifest, manifest_path.as_deref()) {
         Ok(roots) => roots,
         Err(code) => return code,
@@ -1960,7 +1982,7 @@ mod tests {
     use heddle_vmt::{TargetTrace, Trace};
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// Compiles one inline module the way `build` does, stopping before the IR pipeline,
     /// and hands back the graph and the source map codegen made for it.
@@ -2643,6 +2665,84 @@ mod tests {
             ),
             std::process::ExitCode::SUCCESS
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_locked_requires_a_fresh_lockfile() {
+        let base = temp_project("build-locked");
+        let app = base.join("app");
+        let dep = base.join("dep");
+        fs::create_dir_all(app.join("src")).expect("app src");
+        fs::create_dir_all(&dep).expect("dep dir");
+        fs::write(
+            app.join("heddle.json"),
+            "{\"dependencies\":{\"dep\":{\"path\":\"../dep\"}}}\n",
+        )
+        .expect("app manifest");
+        fs::write(
+            app.join("src").join("main.hd"),
+            "module app\n\nuse dep/lib.{answer}\n\nsprite Cat {\n    costume \"costume1\"\n\n    var total: f64 = 0.0\n\n    when flag {\n        total = answer()\n    }\n}\n",
+        )
+        .expect("app source");
+        fs::write(
+            dep.join("lib.hd"),
+            "module dep/lib\n\nfn answer() -> f64 {\n    42.0\n}\n",
+        )
+        .expect("dep source");
+
+        let build = |out: &Path, locked: bool| {
+            let mut args = vec![
+                app.to_string_lossy().into_owned(),
+                "--out".to_owned(),
+                out.to_string_lossy().into_owned(),
+            ];
+            if locked {
+                args.push("--locked".to_owned());
+            }
+            cmd_build(&args)
+        };
+
+        // No lockfile: `--locked` refuses and writes nothing, while an
+        // ordinary build is unaffected.
+        let missing_out = base.join("missing.sb3");
+        assert_eq!(build(&missing_out, true), std::process::ExitCode::FAILURE);
+        assert!(
+            !missing_out.exists(),
+            "no output written without a lockfile"
+        );
+        let unlocked_out = base.join("unlocked.sb3");
+        assert_eq!(build(&unlocked_out, false), std::process::ExitCode::SUCCESS);
+        assert!(unlocked_out.exists(), "unlocked build still writes");
+
+        // A fresh lockfile lets the locked build through.
+        assert_eq!(cmd_lock_in(&[], &app), std::process::ExitCode::SUCCESS);
+        let locked_out = base.join("locked.sb3");
+        assert_eq!(build(&locked_out, true), std::process::ExitCode::SUCCESS);
+        assert!(locked_out.exists(), "locked build writes when fresh");
+
+        // Editing a dependency source makes the lockfile stale: `--locked`
+        // refuses and writes nothing; an unlocked build still succeeds.
+        fs::write(
+            dep.join("lib.hd"),
+            "module dep/lib\n\nfn answer() -> f64 {\n    43.0\n}\n",
+        )
+        .expect("edit dep source");
+        let stale_out = base.join("stale.sb3");
+        assert_eq!(build(&stale_out, true), std::process::ExitCode::FAILURE);
+        assert!(!stale_out.exists(), "no output written when stale");
+        assert_eq!(build(&stale_out, false), std::process::ExitCode::SUCCESS);
+        assert!(
+            stale_out.exists(),
+            "unlocked build ignores a stale lockfile"
+        );
+
+        // An unparseable lockfile also refuses.
+        fs::write(app.join("heddle.lock"), "not a lockfile\n").expect("corrupt lockfile");
+        let corrupt_out = base.join("corrupt.sb3");
+        assert_eq!(build(&corrupt_out, true), std::process::ExitCode::FAILURE);
+        assert!(!corrupt_out.exists(), "no output written when corrupt");
 
         let _ = fs::remove_dir_all(&base);
     }

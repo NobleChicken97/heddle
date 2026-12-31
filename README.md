@@ -32,7 +32,7 @@ and stop. Heddle treats Scratch the way a real compiler backend treats a CPU:
 
 ## What works today
 
-- `new` / `add` / `lock` / `check` / `fmt` / `build` — scaffold a project, add path dependencies, and lock them deterministically into `heddle.lock` (`heddle lock --check` proves it is fresh); modules, types, effects; `.sb3` + source map, VM-verified.
+- `new` / `add` / `lock` / `check` / `fmt` / `build` — scaffold a project, add path dependencies, and lock them deterministically into `heddle.lock` (`heddle lock --check` proves it is fresh and `heddle build --locked` enforces it); modules, types, effects; `.sb3` + source map, VM-verified.
 - `run` / `test` — headless execution and source-level `test` blocks (`--filter`, `--json`).
 - `bench` / `diff` / `decompile` — measured (not assumed) size/speed; `.sb3` back to source.
 - `heddle-lsp`, `heddle-mcp` — stdio language server; MCP (`heddle_check`, `heddle_format`, `heddle_build`, `heddle_run`, `heddle_diff`, `heddle_bench`).
