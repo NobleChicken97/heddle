@@ -122,12 +122,14 @@ jobs:
       - name: the LSP server runs over stdio, publishes diagnostics and shuts down
         run: cargo test -p heddle-lsp --test stdio
 
-      - name: the MCP server runs over stdio and lists its tools
-        run: cargo test -p heddle-mcp
-
       - name: install the VM harness
         run: npm ci
         working-directory: tools/vm-probe
+
+      # After npm ci: the heddle_run tests execute the real VM and skip
+      # themselves where scratch-vm is not installed (the gate job).
+      - name: the MCP server runs over stdio and lists its tools
+        run: cargo test -p heddle-mcp
 
       - name: the source map names blocks the project has
         run: node tools/vm-probe/check-map.js dist/hello.sb3

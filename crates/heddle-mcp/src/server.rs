@@ -1043,6 +1043,16 @@ mod tests {
         cleanup(&dir);
     }
 
+    /// Whether the scratch-vm harness dependencies are installed. The gate job
+    /// runs `cargo test --workspace` without `npm ci`, and heddle-vmt's own unit
+    /// tests never spawn Node; these run tests are the exception, so they skip
+    /// there and execute for real in the e2e job after `npm ci`.
+    fn vm_harness_ready() -> bool {
+        heddle_vmt::harness_dir()
+            .ok()
+            .is_some_and(|dir| dir.join("node_modules").join("scratch-vm").exists())
+    }
+
     fn trace_cat_x(text: &str) -> f64 {
         let trace: Value = serde_json::from_str(text).expect("trace is JSON");
         trace["targets"]["Cat"]["x"]
@@ -1052,6 +1062,10 @@ mod tests {
 
     #[test]
     fn run_hd_directory_returns_a_trace() {
+        if !vm_harness_ready() {
+            eprintln!("skipping: scratch-vm not installed (npm ci in tools/vm-probe)");
+            return;
+        }
         let (relative, dir) = temp_project("run-hd", RUN_SOURCE);
         let (_, responses) = run_messages(&[call(
             1,
@@ -1065,6 +1079,10 @@ mod tests {
 
     #[test]
     fn run_sb3_returns_a_trace() {
+        if !vm_harness_ready() {
+            eprintln!("skipping: scratch-vm not installed (npm ci in tools/vm-probe)");
+            return;
+        }
         let (relative, dir) = temp_project("run-sb3", RUN_SOURCE);
         let built_relative = format!("{relative}/built.sb3");
         let (_, responses) = run_messages(&[call(
