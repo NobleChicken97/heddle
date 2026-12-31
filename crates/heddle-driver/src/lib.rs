@@ -282,46 +282,160 @@ pub fn formatted(text: &str) -> String {
     format(text)
 }
 
+/// Deepest directory nesting [`collect_sources`] will walk below its root.
+const MAX_WALK_DEPTH: usize = 32;
+/// Most entries (directories and files together) [`collect_sources`] will visit.
+const MAX_WALK_ENTRIES: usize = 20_000;
+/// Most `.hd` files [`collect_sources`] will return for one root.
+const MAX_SOURCE_FILES: usize = 2_000;
+/// Largest single `.hd` file [`collect_sources`] accepts, in bytes.
+const MAX_SOURCE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Largest total size of the `.hd` files under one root, in bytes.
+const MAX_SOURCE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Bounds for one [`collect_sources`] walk (see [`collect_sources_with_limits`]).
+#[derive(Debug, Clone, Copy)]
+struct CollectLimits {
+    max_depth: usize,
+    max_entries: usize,
+    max_files: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+}
+
+impl Default for CollectLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: MAX_WALK_DEPTH,
+            max_entries: MAX_WALK_ENTRIES,
+            max_files: MAX_SOURCE_FILES,
+            max_file_bytes: MAX_SOURCE_FILE_BYTES,
+            max_total_bytes: MAX_SOURCE_TOTAL_BYTES,
+        }
+    }
+}
+
+/// Counters threaded through one bounded walk.
+#[derive(Default)]
+struct WalkState {
+    entries: usize,
+    files: usize,
+    total_bytes: u64,
+}
+
+fn limit_error(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
 /// Recursively collects `.hd` files under `root`.
 ///
 /// Directories that never hold source (`target`, `.git`, `node_modules`, `dist`) are
-/// skipped, so running a command at a repository root stays fast.
+/// skipped, so running a command at a repository root stays fast. The walk is
+/// bounded (depth, visited entries, file count and sizes; see the `MAX_*`
+/// constants) so a hostile or stray root — a filesystem root or a huge tree
+/// named by a manifest dependency — fails fast instead of walking a whole disk.
 ///
 /// # Errors
 ///
-/// Returns the first I/O error encountered while walking.
+/// Returns the first I/O error encountered while walking, or an
+/// [`io::ErrorKind::InvalidData`] error when a walk limit is exceeded.
 pub fn collect_sources(root: impl AsRef<Path>) -> io::Result<Vec<PathBuf>> {
-    fn skip(name: &str) -> bool {
-        matches!(
-            name,
-            "target" | ".git" | "node_modules" | "dist" | ".heddle"
-        )
+    collect_sources_with_limits(root.as_ref(), CollectLimits::default())
+}
+
+fn skip_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "target" | ".git" | "node_modules" | "dist" | ".heddle"
+    )
+}
+
+/// [`collect_sources`] with explicit limits, so tests can exercise each cap
+/// with small fixtures instead of huge trees.
+fn collect_sources_with_limits(root: &Path, limits: CollectLimits) -> io::Result<Vec<PathBuf>> {
+    fn check_file_size(
+        path: &Path,
+        root: &Path,
+        limits: CollectLimits,
+        state: &mut WalkState,
+    ) -> io::Result<()> {
+        let len = fs::metadata(path)?.len();
+        if len > limits.max_file_bytes {
+            return Err(limit_error(format!(
+                "source file too large: {} ({} bytes, limit {} bytes)",
+                path.display(),
+                len,
+                limits.max_file_bytes
+            )));
+        }
+        state.total_bytes = state.total_bytes.saturating_add(len);
+        if state.total_bytes > limits.max_total_bytes {
+            return Err(limit_error(format!(
+                "total source size too large under {} (limit {} bytes)",
+                root.display(),
+                limits.max_total_bytes
+            )));
+        }
+        Ok(())
     }
 
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        root: &Path,
+        limits: CollectLimits,
+        state: &mut WalkState,
+        out: &mut Vec<PathBuf>,
+    ) -> io::Result<()> {
         let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
         entries.sort_by_key(|entry| entry.path());
 
         for entry in entries {
+            state.entries += 1;
+            if state.entries > limits.max_entries {
+                return Err(limit_error(format!(
+                    "too many entries under {} (limit {})",
+                    root.display(),
+                    limits.max_entries
+                )));
+            }
             let path = entry.path();
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
-                if !skip(&entry.file_name().to_string_lossy()) {
-                    walk(&path, out)?;
+                if !skip_dir(&entry.file_name().to_string_lossy()) {
+                    if depth + 1 > limits.max_depth {
+                        return Err(limit_error(format!(
+                            "directory nesting too deep under {} (limit {})",
+                            root.display(),
+                            limits.max_depth
+                        )));
+                    }
+                    walk(&path, depth + 1, root, limits, state, out)?;
                 }
             } else if path.extension().is_some_and(|ext| ext == "hd") {
+                state.files += 1;
+                if state.files > limits.max_files {
+                    return Err(limit_error(format!(
+                        "too many files under {} (limit {})",
+                        root.display(),
+                        limits.max_files
+                    )));
+                }
+                check_file_size(&path, root, limits, state)?;
                 out.push(path);
             }
         }
         Ok(())
     }
 
-    let root = root.as_ref();
     if root.is_file() {
+        let mut state = WalkState::default();
+        check_file_size(root, root, limits, &mut state)?;
         return Ok(vec![root.to_path_buf()]);
     }
     let mut out = Vec::new();
-    walk(root, &mut out)?;
+    let mut state = WalkState::default();
+    walk(root, 0, root, limits, &mut state, &mut out)?;
     Ok(out)
 }
 
@@ -763,6 +877,46 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
+/// Whether `path` is a filesystem root: nothing beyond a prefix and the
+/// root directory (`C:\` on Windows, `/` on Unix, `\\?\C:\` verbatim).
+fn is_filesystem_root(path: &Path) -> bool {
+    use std::path::Component;
+
+    let mut components = path.components();
+    let first = components.next();
+    first.is_some()
+        && first
+            .is_some_and(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+        && components
+            .all(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+}
+
+/// Rejects dependency roots that would make collection walk the whole disk
+/// or pull the project itself back in: a filesystem root, or a directory
+/// containing (or equal to) the manifest directory — the latter also rejects
+/// a self-dependency (`.`), which would just re-collect the project as its
+/// own "dependency".
+fn validate_dependency_root(
+    name: &str,
+    resolved: &Path,
+    canonical_root: &Path,
+    canonical_manifest_dir: &Path,
+) -> Result<(), String> {
+    if is_filesystem_root(canonical_root) {
+        return Err(format!(
+            "dependency `{name}`: {} is a filesystem root",
+            resolved.display()
+        ));
+    }
+    if canonical_manifest_dir.starts_with(canonical_root) {
+        return Err(format!(
+            "dependency `{name}`: {} contains the project directory",
+            resolved.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves the source roots of a manifest's path dependencies.
 ///
 /// Each dependency path resolves against `manifest_dir` (the directory
@@ -774,11 +928,16 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 /// # Errors
 ///
 /// Returns `dependency `<name>`: <path> does not exist` when a dependency
-/// directory is missing and `... is not a directory` when it names a file.
+/// directory is missing, `... is not a directory` when it names a file,
+/// `... is a filesystem root` for a root path, and
+/// `... contains the project directory` when the root contains or equals
+/// `manifest_dir`.
 pub fn dependency_source_roots(
     manifest: &heddle_pkg::Manifest,
     manifest_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
+    let canonical_manifest_dir =
+        fs::canonicalize(manifest_dir).unwrap_or_else(|_| manifest_dir.to_path_buf());
     let mut seen: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for (name, dependency) in manifest.dependencies() {
         let resolved = normalize_lexically(&manifest_dir.join(&dependency.path));
@@ -798,6 +957,7 @@ pub fn dependency_source_roots(
         // `./../vec` vs a symlink); the returned root keeps the normalised
         // spelling the user wrote, so emitted paths stay portable.
         let key = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        validate_dependency_root(name, &resolved, &key, &canonical_manifest_dir)?;
         seen.entry(key).or_insert(resolved);
     }
     let mut roots: Vec<PathBuf> = seen.into_values().collect();
@@ -1116,6 +1276,184 @@ mod tests {
         let analysis = super::analyze_files(&sources);
         let diagnostics = super::diagnostics_from_analysis(&sources, &analysis);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    fn temp_walk_tree(tag: &str) -> PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("heddle-driver-walk-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("walk tree dir");
+        base
+    }
+
+    fn write_file(path: &std::path::Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("parent dir");
+        }
+        std::fs::write(path, text).expect("write file");
+    }
+
+    #[test]
+    fn collect_sources_finds_nested_files_and_skips_non_source_dirs() {
+        let base = temp_walk_tree("nested");
+        write_file(&base.join("src/main.hd"), "module app\n");
+        write_file(&base.join("src/nested/lib.hd"), "module app/nested/lib\n");
+        write_file(&base.join("target/skip.hd"), "module skip\n");
+        write_file(&base.join("notes.txt"), "not source");
+        let files = super::collect_sources(&base).expect("collect");
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(
+            files.iter().any(|path| path.ends_with("main.hd")),
+            "{files:?}"
+        );
+        assert!(
+            files.iter().any(|path| path.ends_with("lib.hd")),
+            "{files:?}"
+        );
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn collect_sources_rejects_nesting_beyond_the_depth_limit() {
+        let base = temp_walk_tree("depth");
+        write_file(&base.join("top.hd"), "module top\n");
+        write_file(&base.join("a/b/c/deep.hd"), "module deep\n");
+        let limits = super::CollectLimits {
+            max_depth: 1,
+            ..Default::default()
+        };
+        let error =
+            super::collect_sources_with_limits(&base, limits).expect_err("too-deep tree must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains("too deep"), "{error}");
+        let limits = super::CollectLimits {
+            max_depth: 3,
+            ..Default::default()
+        };
+        let files = super::collect_sources_with_limits(&base, limits).expect("within depth");
+        assert_eq!(files.len(), 2, "{files:?}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn collect_sources_rejects_more_entries_than_the_entry_limit() {
+        let base = temp_walk_tree("entries");
+        write_file(&base.join("a.hd"), "module a\n");
+        write_file(&base.join("b.hd"), "module b\n");
+        write_file(&base.join("c.hd"), "module c\n");
+        let limits = super::CollectLimits {
+            max_entries: 2,
+            ..Default::default()
+        };
+        let error = super::collect_sources_with_limits(&base, limits)
+            .expect_err("too many entries must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains("too many entries"), "{error}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn collect_sources_rejects_more_files_than_the_file_limit() {
+        let base = temp_walk_tree("files");
+        write_file(&base.join("a.hd"), "module a\n");
+        write_file(&base.join("b.hd"), "module b\n");
+        write_file(&base.join("c.hd"), "module c\n");
+        write_file(&base.join("notes.txt"), "not counted as a source file");
+        let limits = super::CollectLimits {
+            max_files: 2,
+            ..Default::default()
+        };
+        let error = super::collect_sources_with_limits(&base, limits)
+            .expect_err("too many files must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains("too many files"), "{error}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn collect_sources_rejects_a_file_over_the_size_limit() {
+        let base = temp_walk_tree("bigfile");
+        write_file(&base.join("big.hd"), "module big\n");
+        let limits = super::CollectLimits {
+            max_file_bytes: 4,
+            ..Default::default()
+        };
+        let error = super::collect_sources_with_limits(&base, limits)
+            .expect_err("oversized file must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains("too large"), "{error}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn collect_sources_rejects_a_total_size_over_the_limit() {
+        let base = temp_walk_tree("bigtotal");
+        write_file(&base.join("a.hd"), "module a\n");
+        write_file(&base.join("b.hd"), "module b\n");
+        let limits = super::CollectLimits {
+            max_total_bytes: 10,
+            ..Default::default()
+        };
+        let error = super::collect_sources_with_limits(&base, limits)
+            .expect_err("oversized total must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains("total"), "{error}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    fn filesystem_root() -> PathBuf {
+        PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" })
+    }
+
+    #[test]
+    fn validate_dependency_root_rejects_a_filesystem_root() {
+        let root = filesystem_root();
+        let manifest_dir = root.join("project");
+        let error = super::validate_dependency_root("dep", &root, &root, &manifest_dir)
+            .expect_err("filesystem root must fail");
+        assert!(error.contains("dependency `dep`"), "{error}");
+        assert!(error.contains("is a filesystem root"), "{error}");
+    }
+
+    #[test]
+    fn validate_dependency_root_rejects_ancestors_and_self_but_allows_siblings() {
+        let base = filesystem_root().join("work");
+        let project = base.join("app");
+        for dep_root in [&base, &project] {
+            let error = super::validate_dependency_root("dep", dep_root, dep_root, &project)
+                .expect_err("ancestor/self dep must fail");
+            assert!(error.contains("dependency `dep`"), "{error}");
+            assert!(error.contains("contains the project directory"), "{error}");
+        }
+        // A sibling and a subdirectory of the project are both fine.
+        let sibling = base.join("dep");
+        super::validate_dependency_root("dep", &sibling, &sibling, &project).expect("sibling dep");
+        let nested = project.join("dep");
+        super::validate_dependency_root("dep", &nested, &nested, &project).expect("nested dep");
+    }
+
+    #[test]
+    fn dependency_source_roots_reject_ancestors_self_and_filesystem_roots() {
+        let base = temp_tree("rejectroot");
+        let app = base.join("app");
+        for (dep_path, expected) in [
+            ("..", "contains the project directory"),
+            (".", "contains the project directory"),
+        ] {
+            let mut manifest = heddle_pkg::Manifest::default();
+            manifest.set_dependency("dep", dep_path);
+            let error = super::dependency_source_roots(&manifest, &app)
+                .expect_err("ancestor/self dep must fail");
+            assert!(error.contains("dependency `dep`"), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
+        let mut manifest = heddle_pkg::Manifest::default();
+        manifest.set_dependency("dep", filesystem_root().to_string_lossy().into_owned());
+        let error =
+            super::dependency_source_roots(&manifest, &app).expect_err("root dep must fail");
+        assert!(error.contains("dependency `dep`"), "{error}");
+        assert!(error.contains("is a filesystem root"), "{error}");
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
 

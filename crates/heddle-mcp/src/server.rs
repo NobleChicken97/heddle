@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use heddle_driver::{
     BuildError, BuildOptions, BuiltProject, SourceFile, analyze_files, bench_sources,
-    build_sources, check_workspace_files_with, collect_with_dependencies, dependency_source_roots,
+    build_sources, check_workspace_files_with, collect_sources, dependency_source_roots,
     diagnostics_from_analysis, discover_manifest, formatted, manifest_dir_for,
     passes_from_manifest,
 };
@@ -379,8 +379,9 @@ fn heddle_check(args: Option<&Value>) -> Value {
     }
     // Path dependencies join the checked set. With none declared, the
     // workspace check below is unchanged; with some, the same sources are
-    // gathered with `collect_with_dependencies` and analysed here so the
-    // imported dependency modules resolve.
+    // gathered from each dependency root (confined to the working
+    // directory first) and analysed here so the imported dependency
+    // modules resolve.
     let root_path = PathBuf::from(path);
     let manifest = match discover_manifest(&root_path) {
         Ok(manifest) => manifest,
@@ -391,11 +392,48 @@ fn heddle_check(args: Option<&Value>) -> Value {
         Ok(roots) => roots,
         Err(message) => return tool_error(&format!("could not check {path}: {message}")),
     };
+    let canonical_cwd = match canonical_current_dir() {
+        Ok(cwd) => cwd,
+        Err(message) => return tool_error(&format!("could not check {path}: {message}")),
+    };
     if !dep_roots.is_empty() {
-        let files = match collect_with_dependencies(&root_path, &manifest, &manifest_dir) {
+        // Dependency roots are not covered by the direct-path confinement
+        // above: require each inside the working directory before walking
+        // it, and collect from exactly those validated roots.
+        for dep_root in &dep_roots {
+            if let Err(message) = ensure_inside_cwd(dep_root, &canonical_cwd, "dependency root") {
+                return tool_error(&format!("could not check {path}: {message}"));
+            }
+        }
+        let mut files = match collect_sources(&root_path) {
             Ok(files) => files,
-            Err(message) => return tool_error(&format!("could not check {path}: {message}")),
+            Err(error) => {
+                return tool_error(&format!(
+                    "could not check {path}: {}: {error}",
+                    root_path.display()
+                ));
+            }
         };
+        for dep_root in &dep_roots {
+            match collect_sources(dep_root) {
+                Ok(mut dep_files) => files.append(&mut dep_files),
+                Err(error) => {
+                    return tool_error(&format!(
+                        "could not check {path}: {}: {error}",
+                        dep_root.display()
+                    ));
+                }
+            }
+        }
+        files.sort();
+        files.dedup();
+        // A symlinked `.hd` file inside a validated root can still point
+        // outside the working directory; reject it before reading sources.
+        for file_path in &files {
+            if let Err(message) = ensure_inside_cwd(file_path, &canonical_cwd, "source file") {
+                return tool_error(&format!("could not check {path}: {message}"));
+            }
+        }
         let mut sources = Vec::with_capacity(files.len());
         for file_path in &files {
             match SourceFile::read(file_path) {
@@ -427,6 +465,18 @@ fn heddle_check(args: Option<&Value>) -> Value {
             }
         }
         return tool_ok(join_diagnostics(rendered));
+    }
+    // No dependencies: still reject symlinked `.hd` files whose canonical
+    // target escapes the working directory before the workspace check
+    // reads them (the direct-path check above only sees `path` itself).
+    let root_files = match collect_sources(&root_path) {
+        Ok(files) => files,
+        Err(error) => return tool_error(&format!("could not check {path}: {error}")),
+    };
+    for file_path in &root_files {
+        if let Err(message) = ensure_inside_cwd(file_path, &canonical_cwd, "source file") {
+            return tool_error(&format!("could not check {path}: {message}"));
+        }
     }
     match check_workspace_files_with(PathBuf::from(path), &BTreeMap::new()) {
         Ok(files) => {
@@ -511,6 +561,33 @@ fn resolve_inside_cwd(raw: &str, verb: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// The canonical current working directory, for [`ensure_inside_cwd`]
+/// confinement checks.
+fn canonical_current_dir() -> Result<PathBuf, String> {
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    std::fs::canonicalize(&cwd).map_err(|error| error.to_string())
+}
+
+/// Requires `path` (a manifest dependency root or a collected source file,
+/// neither of which the direct-argument confinement in
+/// [`resolve_inside_cwd`] ever sees) to canonicalise inside
+/// `canonical_cwd`. Without this, a manifest inside the working directory
+/// could name `../../outside` — or an absolute path — and the tools would
+/// read, compile and run arbitrary `.hd` trees outside it. `what` labels the
+/// path in the error (`dependency root`, `source file`).
+fn ensure_inside_cwd(path: &Path, canonical_cwd: &Path, what: &str) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|error| format!("{what} {}: {error}", path.display()))?;
+    if canonical.starts_with(canonical_cwd) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} {} resolves outside the working directory",
+            path.display()
+        ))
+    }
+}
+
 /// Resolves the `out` path: creates its parent directories, requires the
 /// canonical parent inside the current working directory, then joins the file
 /// name (which must be present). Returns the path to write and the display
@@ -541,7 +618,9 @@ fn resolve_out_inside_cwd(raw: &str) -> Result<PathBuf, String> {
 /// Collects and reads the sources under `root` (plus its manifest's path
 /// dependencies) and loads its manifest (the explicit `manifest` when given,
 /// already resolved inside the working directory by the caller, otherwise the
-/// discovered one). I/O and manifest failures come back as the message text
+/// discovered one). Dependency roots and collected source files are confined
+/// to the working directory (see [`ensure_inside_cwd`]) before anything is
+/// read. I/O and manifest failures come back as the message text
 /// the tools return as their error payload.
 fn collect_sources_and_manifest(
     root: &Path,
@@ -559,7 +638,29 @@ fn collect_sources_and_manifest(
             .to_path_buf(),
         None => manifest_dir_for(root),
     };
-    let files = collect_with_dependencies(root, &manifest_obj, &manifest_dir)?;
+    // The manifest itself is inside the working directory (resolved by the
+    // caller), but its path dependencies need not be: confine every
+    // dependency root inside the working directory before walking it, then
+    // collect from exactly those validated roots (not a second resolution).
+    let dep_roots = dependency_source_roots(&manifest_obj, &manifest_dir)?;
+    let canonical_cwd = canonical_current_dir()?;
+    for dep_root in &dep_roots {
+        ensure_inside_cwd(dep_root, &canonical_cwd, "dependency root")?;
+    }
+    let mut files =
+        collect_sources(root).map_err(|error| format!("{}: {error}", root.display()))?;
+    for dep_root in &dep_roots {
+        let dep_files = collect_sources(dep_root)
+            .map_err(|error| format!("{}: {error}", dep_root.display()))?;
+        files.extend(dep_files);
+    }
+    files.sort();
+    files.dedup();
+    // A symlinked `.hd` file inside a validated root can still point
+    // outside the working directory; reject it before reading any source.
+    for file_path in &files {
+        ensure_inside_cwd(file_path, &canonical_cwd, "source file")?;
+    }
     if files.is_empty() {
         return Err("no .hd files found".to_owned());
     }
@@ -1651,6 +1752,98 @@ mod tests {
 
         cleanup(&app_dir);
         cleanup(&dep_dir);
+    }
+
+    #[test]
+    fn dependency_outside_current_dir_is_rejected_by_all_path_tools() {
+        let outside_dir =
+            std::env::temp_dir().join(format!("heddle-mcp-dep-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        std::fs::create_dir_all(&outside_dir).expect("create outside dep dir");
+        std::fs::write(
+            outside_dir.join("lib.hd"),
+            "module dep/lib\nfn secret_answer() -> f64 {\n    42.0\n}\n",
+        )
+        .expect("write outside lib.hd");
+        let app_source = "module app\nuse dep/lib.{secret_answer}\nsprite Cat {\n    costume \"costume1\"\n\n    var total: f64 = 0.0\n\n    when flag {\n        total = secret_answer()\n    }\n}\n";
+        let (app_relative, app_dir) = temp_project("dep-escape-app", app_source);
+        std::fs::write(
+            app_dir.join("heddle.json"),
+            json!({"dependencies": {"dep": {"path": outside_dir.to_string_lossy().into_owned()}}})
+                .to_string(),
+        )
+        .expect("write app heddle.json");
+
+        for (tool, arguments) in [
+            ("heddle_check", json!({"path": app_relative})),
+            (
+                "heddle_build",
+                json!({"path": app_relative, "out": format!("{app_relative}/out.sb3")}),
+            ),
+            ("heddle_run", json!({"path": app_relative})),
+            ("heddle_bench", json!({"path": app_relative})),
+        ] {
+            let (_, responses) = run_messages(&[call(1, tool, arguments.clone())]);
+            assert_eq!(
+                responses[0]["result"]["isError"], true,
+                "{tool} {arguments}: {responses:?}"
+            );
+            let text = tool_text(&responses[0]);
+            assert!(
+                text.contains("outside the working directory"),
+                "{tool} {arguments}: {text}"
+            );
+            assert!(!text.contains("secret_answer"), "{tool}: {text}");
+        }
+        assert!(
+            !app_dir.join("out.sb3").exists(),
+            "escape dep must not build"
+        );
+        cleanup(&app_dir);
+        cleanup(&outside_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_source_file_outside_current_dir_is_rejected() {
+        let outside_file = std::env::temp_dir().join(format!(
+            "heddle-mcp-symlink-escape-{}.hd",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&outside_file);
+        std::fs::write(
+            &outside_file,
+            "module linked\nfn f() -> f64 {\n    1.0\n}\n",
+        )
+        .expect("write outside file");
+        let (app_relative, app_dir) = temp_project(
+            "symlink-escape-app",
+            "module app\nfn g() -> f64 {\n    0.0\n}\n",
+        );
+        std::fs::remove_file(app_dir.join("main.hd")).expect("remove main.hd");
+        std::os::unix::fs::symlink(&outside_file, app_dir.join("linked.hd"))
+            .expect("symlink outside source into app");
+
+        for (tool, arguments) in [
+            ("heddle_check", json!({"path": app_relative})),
+            (
+                "heddle_build",
+                json!({"path": app_relative, "out": format!("{app_relative}/out.sb3")}),
+            ),
+        ] {
+            let (_, responses) = run_messages(&[call(1, tool, arguments.clone())]);
+            assert_eq!(
+                responses[0]["result"]["isError"], true,
+                "{tool}: {responses:?}"
+            );
+            let text = tool_text(&responses[0]);
+            assert!(
+                text.contains("outside the working directory"),
+                "{tool}: {text}"
+            );
+        }
+        cleanup(&app_dir);
+        let _ = std::fs::remove_file(&outside_file);
     }
 
     #[test]
